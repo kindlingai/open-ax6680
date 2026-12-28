@@ -1,0 +1,8 @@
+[package]
+name = "ax-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Functional and latency simulator for verified AX8860P (Neutron v7) SDMA hfm_dec and CONV weight_lut0..7 behavior"
+
+[lib]
+path = "src/lib.rs"

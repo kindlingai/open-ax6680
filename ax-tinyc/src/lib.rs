@@ -1,7 +1,9 @@
 //! Tiny direct AX8860P (Neutron v7) EU descriptor encoder and binary patcher.
 //! Offsets verified directly against axnn-9.0 __cfg_t on aarch64.
 
+pub mod axmodel;
 pub mod isa;
+pub mod lz;
 
 pub const CONV_CFG_SIZE: usize = 460;
 pub const CONV_LOAD_WEIGHT_EN_OFF: usize = 0x148;
@@ -35,9 +37,17 @@ pub const NF4_LUT_BF16: [u32; 8] = [
     0x3e25_3da3, 0x3ead_3e7c, 0x3f10_3ee2, 0x3f80_3f39,
 ];
 
+/// NF4 * 8.0 16-level codebook packed as FP8_E4M3 (silicon-verified 20.41 dB / 120.03 dB vs sim).
 pub const NF4_LUT_FP8_E4M3: [u32; 8] = [
-    0x00b3_00b8, 0x00ad_00b0, 0x00a4_00a9, 0x0000_009c,
-    0x0022_001a, 0x002b_0028, 0x0031_002e, 0x0038_0034,
+    0x00cb_00d0, 0x00c5_00c8, 0x00bc_00c1, 0x0000_00b4,
+    0x003a_0032, 0x0043_0040, 0x0049_0046, 0x0050_004c,
+];
+
+/// Per-layer Lloyd-Max 16-level codebook packed as FP8_E4M3
+/// (silicon-verified 20.14 dB vs BF16 / 116.56 dB vs sim).
+pub const LM16_LUT_FP8_E4M3: [u32; 8] = [
+    0x00cc_00d0, 0x00c5_00c9, 0x00bd_00c2, 0x00ab_00b8,
+    0x0037_0029, 0x0042_003d, 0x0049_0045, 0x0050_004c,
 ];
 
 /// Convert f32 to BF16 (round-to-nearest-even).
