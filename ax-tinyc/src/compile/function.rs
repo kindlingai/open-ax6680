@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Function {
     Silu,
+    Sigmoid,
 }
 
 const SEGMENTS: usize = 16;
@@ -35,15 +36,26 @@ fn real(fixed: i64) -> f64 {
 }
 
 impl Function {
+    /// The function with this name in the kernel language.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "silu" => Some(Self::Silu),
+            "sigmoid" => Some(Self::Sigmoid),
+            _ => None,
+        }
+    }
+
     fn value(self, x: f64) -> f64 {
         match self {
             Self::Silu => x / (1.0 + (-x).exp()),
+            Self::Sigmoid => 1.0 / (1.0 + (-x).exp()),
         }
     }
 
     pub fn outside(self) -> Outside {
         let slopes = match self {
             Self::Silu => [0.0, 1.0],
+            Self::Sigmoid => [0.0, 0.0],
         };
         // The table does not include its high limit.
         let high = f32::from_bits((RANGE as f32).to_bits() - 16);
@@ -140,14 +152,16 @@ mod tests {
 
     #[test]
     fn interpolation_agrees_with_the_function() {
-        let table = Function::Silu.table();
-        assert_eq!(table.len(), TABLE_BYTES as usize);
-        let mut worst = 0.0f64;
-        for step in 0..100_000 {
-            let x = -RANGE + step as f64 * RANGE / 50_000.0;
-            let error = interpolate(&table, x) - Function::Silu.value(x);
-            worst = worst.max(error.abs());
+        for function in [Function::Silu, Function::Sigmoid] {
+            let table = function.table();
+            assert_eq!(table.len(), TABLE_BYTES as usize);
+            let mut worst = 0.0f64;
+            for step in 0..100_000 {
+                let x = -RANGE + step as f64 * RANGE / 50_000.0;
+                let error = interpolate(&table, x) - function.value(x);
+                worst = worst.max(error.abs());
+            }
+            assert!(worst < 1e-4, "{function:?}: {worst}");
         }
-        assert!(worst < 1e-4, "{worst}");
     }
 }

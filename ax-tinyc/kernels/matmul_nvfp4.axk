@@ -10,9 +10,9 @@ param outputs = 1024 in 256..=1048576 step 256
 # Products that have their own weight buffers. More buffers let loads start earlier.
 param buffers = 16 in 1..=1024
 # Products that have their weights in one load.
-param joined = 1 in [1, 2, 4, 8]
+param joined = 2 in [1, 2, 4, 8]
 # Buffers for partial sums. The units use them in turn.
-param sum_buffers = 8 in 1..=1024
+param sum_buffers = 4 in 1..=1024
 
 cores n_cores
 input a bf16[batch, inputs]

@@ -1,6 +1,7 @@
 //! The sum of gated experts for one token: `y += out_scale * down(silu(s * gate(x)) * s * up(x))`.
 //! Each core calculates complete experts, and then the cores add their sums.
 
+use super::function::Function;
 use super::fused::{exchange, pointers, shared_regions};
 use super::kernel::{
     Job, Kernel, Read, Tensor, VectorJob, VectorOp, View, BEAT_BYTES, OCM_END, OCM_START,
@@ -9,7 +10,7 @@ use super::matmul::{
     pick, place, CodeTable, Format, Input, Keep, MatMul, Places, Rows, SDMA_UNITS, TENG_UNITS,
 };
 use super::schedule::schedule;
-use super::vector::{load_silu_table, read, silu_table, write, SiluGate};
+use super::vector::{function_table, load_silu_table, read, write, SiluGate};
 use crate::asm::{Argument, ElementType, Module, PARAMS};
 
 const BF16_BYTES: u32 = 2;
@@ -140,7 +141,7 @@ impl Experts {
             outputs.push(bf16("sums", vec![self.cores, self.hidden]));
         }
         let mut constants = self.constants();
-        constants.extend(silu_table());
+        constants.extend(function_table(Function::Silu));
         Ok(Module {
             name: "experts".into(),
             ocm: OCM_START..OCM_END,

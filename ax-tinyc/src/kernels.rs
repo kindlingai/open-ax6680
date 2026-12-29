@@ -4,3 +4,5 @@
 pub const MATMUL_NVFP4: &str = include_str!("../kernels/matmul_nvfp4.axk");
 /// The sum of gated experts for one token.
 pub const EXPERTS_NVFP4: &str = include_str!("../kernels/experts_nvfp4.axk");
+/// The down and up projections of a low-rank mix of streams, with the gate and the mean.
+pub const HYPER_MIX_NVFP4: &str = include_str!("../kernels/hyper_mix_nvfp4.axk");
