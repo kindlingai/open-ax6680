@@ -4,6 +4,8 @@
 pub const LIBRARY: &[(&str, &str)] = &[
     ("nvfp4.axk", include_str!("../kernels/nvfp4.axk")),
     ("hyper_mix.axk", include_str!("../kernels/hyper_mix.axk")),
+    ("hyper_step.axk", include_str!("../kernels/hyper_step.axk")),
+    ("gated_ffn.axk", include_str!("../kernels/gated_ffn.axk")),
     ("experts.axk", include_str!("../kernels/experts.axk")),
 ];
 

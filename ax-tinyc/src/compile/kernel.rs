@@ -1,7 +1,7 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
 use super::function::Function;
-use super::matmul::Format;
+use super::matmul::{FloatType, Format};
 use crate::isa::EuId;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -139,6 +139,12 @@ pub enum VectorOp {
     Add,
     /// Port 0 times port 1, plus port 2.
     MultiplyAdd,
+    SquareRoot,
+    Reciprocal,
+    /// The sum of the elements or of the squares in each row. The view of the input gives one
+    /// beat of each row before the next beat of the first row.
+    Sum,
+    SumSquares,
 }
 
 impl VectorOp {
@@ -148,17 +154,33 @@ impl VectorOp {
             Self::Multiply => &[0, 1],
             Self::Add => &[0, 2],
             Self::MultiplyAdd => &[0, 1, 2],
+            Self::SquareRoot | Self::Reciprocal | Self::Sum | Self::SumSquares => &[0],
         }
+    }
+
+    pub fn is_sum(self) -> bool {
+        matches!(self, Self::Sum | Self::SumSquares)
     }
 }
 
-/// Calculates one BF16 output from the BF16 elements at the same position of the inputs. An
-/// input with only one element has the same value at all positions.
+/// Calculates one output from the elements at the same position of the inputs. An input with
+/// only one element has the same value at all positions.
 #[derive(Clone, Debug)]
 pub struct VectorJob {
     pub op: VectorOp,
-    pub inputs: Vec<Read>,
-    pub output: Write,
+    pub inputs: Vec<(FloatType, Read)>,
+    pub output: (FloatType, Write),
+}
+
+impl VectorJob {
+    pub fn bf16(op: VectorOp, inputs: Vec<Read>, output: Write) -> Self {
+        let inputs = inputs.into_iter().map(|read| (FloatType::Bf16, read));
+        Self {
+            op,
+            inputs: inputs.collect(),
+            output: (FloatType::Bf16, output),
+        }
+    }
 }
 
 /// Replaces each BF16 element with the value of a function.

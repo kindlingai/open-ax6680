@@ -49,6 +49,10 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
             let beat = BEAT_BYTES as usize / size_of::<u16>();
             Ok((bits.to_le_bytes().repeat(beat), BF16, vec![1]))
         }
+        ("teng.fp32", [value]) => {
+            let beat = BEAT_BYTES as usize / size_of::<f32>();
+            Ok((value.to_le_bytes().repeat(beat), FP32, vec![1]))
+        }
         ("sdma.words", [_, ..]) => {
             let mut data = Vec::new();
             for &operand in operands {
@@ -121,6 +125,14 @@ impl Machine<'_> {
             ("teng.add", _) => self.vector(call, VectorOp::Add, &operands, target, keep),
             ("teng.mul_add", _) => {
                 self.vector(call, VectorOp::MultiplyAdd, &operands, target, keep)
+            }
+            ("teng.sqrt", _) => self.vector(call, VectorOp::SquareRoot, &operands, target, keep),
+            ("teng.reciprocal", _) => {
+                self.vector(call, VectorOp::Reciprocal, &operands, target, keep)
+            }
+            ("teng.sum", _) => self.sum(call, VectorOp::Sum, &operands, target, keep),
+            ("teng.sum_squares", _) => {
+                self.sum(call, VectorOp::SumSquares, &operands, target, keep)
             }
             ("teng.silu", [table, input]) => {
                 self.function(call, Function::Silu, [table, input], target, keep)
@@ -364,15 +376,67 @@ impl Machine<'_> {
         let largest = inputs.iter().max_by_key(|i| i.elements());
         let largest = target.as_ref().or(largest);
         let shape = largest.ok_or("a job needs an operand")?.shape();
+        let to = match target {
+            Some(target) => target,
+            None if inputs.iter().all(|i| i.element == BF16) => {
+                self.allocate(BF16, &shape, keep)?
+            }
+            None => return Err("a job with fp32 operands needs a target".into()),
+        };
+        let row_bytes = to.rows()?.line_bytes;
+        let whole = |slice: &Slice| slice.elements() == to.elements() && slice.line().is_ok();
+        let single = |slice: &Slice| slice.elements() == 1;
+        // Data without gaps is one row, because the unit reads full beats.
+        let joined = row_bytes < BEAT_BYTES
+            && whole(&to)
+            && inputs.iter().all(|input| whole(input) || single(input));
         let mut reads = Vec::new();
         for input in inputs {
-            reads.push(vector_operand(input, &shape)?);
+            let read = match joined && whole(input) {
+                true => read(input, input.line()?)?,
+                false => vector_operand(input, &shape)?,
+            };
+            reads.push((float(input)?, read));
         }
-        let to = self.target(target, BF16, &shape, keep)?;
+        let view = if joined { to.line()? } else { to.rows()? };
         let job = VectorJob {
             op,
             inputs: reads,
-            output: write(&to, to.rows()?)?,
+            output: (float(&to)?, write(&to, view)?),
+        };
+        let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
+        self.kernel.push(unit, Job::Vector(job));
+        Ok(to)
+    }
+
+    /// One sum for each row.
+    fn sum(
+        &mut self,
+        call: &Call,
+        op: VectorOp,
+        inputs: &[Slice],
+        target: Option<Slice>,
+        keep: bool,
+    ) -> Result<Slice> {
+        let [input] = inputs else {
+            return Err(format!("{} needs one operand", call.op));
+        };
+        let mut view = input.rows()?;
+        let lines = view.lines();
+        let beats = Loop {
+            stride: BEAT_BYTES,
+            count: view.line_bytes / BEAT_BYTES,
+        };
+        if view.loops.len() != 1 || beats.count == 0 {
+            return Err("a sum needs two rows or more of full beats".into());
+        }
+        view.line_bytes = BEAT_BYTES;
+        view.loops.push(beats);
+        let to = self.target(target, FP32, &[lines, 1], keep)?;
+        let job = VectorJob {
+            op,
+            inputs: vec![(float(input)?, read(input, view)?)],
+            output: (FloatType::Fp32, write(&to, to.line()?)?),
         };
         let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
         self.kernel.push(unit, Job::Vector(job));
@@ -390,11 +454,19 @@ impl Machine<'_> {
         expect_shape("the table", table, U8, &[TABLE_BYTES])?;
         expect_shape("the input", input, BF16, &input.shape())?;
         let to = self.target(target, BF16, &input.shape(), keep)?;
+        let mut views = [input.rows()?, to.rows()?];
+        // Data without gaps is one row, because the unit reads full beats.
+        if let (true, Ok(from), Ok(into)) =
+            (views[0].line_bytes < BEAT_BYTES, input.line(), to.line())
+        {
+            views = [from, into];
+        }
+        let [from, into] = views;
         let job = FunctionJob {
             function,
             table: read(table, table.line()?)?,
-            input: read(input, input.rows()?)?,
-            output: write(&to, to.rows()?)?,
+            input: read(input, from)?,
+            output: write(&to, into)?,
         };
         let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
         self.kernel.push(unit, Job::Function(job));
@@ -528,12 +600,17 @@ fn vector_operand(input: &Slice, shape: &[u32]) -> Result<Read> {
             count: rows,
         });
     } else if own != (rows, 1) && own != (1, 1) {
-        expect_shape("an operand", input, BF16, shape)?;
-    }
-    if input.element != BF16 {
-        return Err(format!("an operand is {}, not bf16", input.element.name()));
+        expect_shape("an operand", input, input.element, shape)?;
     }
     read(input, view)
+}
+
+fn float(slice: &Slice) -> Result<FloatType> {
+    match slice.element {
+        BF16 => Ok(FloatType::Bf16),
+        FP32 => Ok(FloatType::Fp32),
+        other => Err(format!("a vector job cannot use {}", other.name())),
+    }
 }
 
 fn group128(results: FloatType) -> Format {

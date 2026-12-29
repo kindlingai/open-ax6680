@@ -237,6 +237,21 @@ fn a_vector_operand_can_have_one_element_for_each_row() {
 }
 
 #[test]
+fn a_sum_gives_one_value_for_each_row() {
+    let build = |rows: &str, shape: &str| {
+        let source = format!(
+            "kernel k\ninput x fp32[4, 64]\noutput y fp32[{shape}]\nsegment {{\n a = load x\n \
+             buffer b fp32[{shape}]\n b[:] = teng.sum_squares(a[{rows}, :])\n y[:] = store b\n}}"
+        );
+        Source::parse(&source)?.module(&[]).map(|_| ())
+    };
+    build("..2", "2, 1").expect("two rows");
+    build(":", "4, 1").expect("four rows");
+    let error = build("0", "1, 1").expect_err("one row");
+    assert!(error.contains("a sum needs two rows or more"), "{error}");
+}
+
+#[test]
 fn microcode_does_not_replace_the_pointers_of_many_inputs() {
     let source = "kernel k
 for i in 0..200 {

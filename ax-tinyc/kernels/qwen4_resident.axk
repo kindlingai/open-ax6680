@@ -16,7 +16,11 @@
 #   10 to 16  the experts in the groups of 1, 2, 4, 8, 16 and 32 slots, and in the last group
 #   17 to 21  the products of the drafter, in the order below
 #   22 one or more products of the drafter
+#   23 a step of hyper-connections: add the results of the last block, normalize, and mix
+#   24 the same step, and the router scores
+#   25 the gated block of the drafter
 #   32 to 53  addresses of the tables for elements 3 and 4, 5, 6, 7, 8, 9 and 17 to 21
+#   54 to 57  addresses of the tables for elements 23 and 24, and 25
 # The operations run in this order, so a product can use the result of the mix.
 # An address is the physical address divided by 32, in two elements, with the low half first.
 #
@@ -56,7 +60,9 @@ cores n_cores
 compress compressed
 include "nvfp4.axk"
 include "hyper_mix.axk"
+include "hyper_step.axk"
 include "experts.axk"
+include "gated_ffn.axk"
 
 input unused s32[8]
 output command s32[64]
@@ -69,6 +75,11 @@ const sigmoid = teng.sigmoid_table()
 const mean = teng.value(1.0 / streams)
 const zero = teng.value(0.0)
 const unity = teng.value(1.0)
+const unity32 = teng.fp32(1.0)
+const two32 = teng.fp32(2.0)
+const mean32 = teng.fp32(1.0 / streams)
+const share32 = teng.fp32(1.0 / hidden)
+const epsilon32 = teng.fp32(0.000001)
 
 assert hidden % (cores * 16) == 0, "the cores cannot divide the channels into full beats"
 
@@ -109,6 +120,22 @@ when words[3] {
 }
 when words[4] {
     mix(words[32..34], 1)
+}
+
+# Rows of the table: the rows for the mix, and then hyper, last, gains, norm, inject, next_gains,
+# gain_parts.
+def step(at, with_router) {
+    let table = s32[20, 2] at at
+    segment {
+        keep a = load table
+    }
+    hyper_step(a, with_router)
+}
+when words[23] {
+    step(words[54..56], 0)
+}
+when words[24] {
+    step(words[54..56], 1)
 }
 
 # out[batch, outputs] = in[batch, inputs] * w[outputs, inputs] * factors[outputs]
@@ -211,6 +238,15 @@ if drafter {
         }
         when words[21] {
             command_product(words[52..54], 6144, 2048)
+        }
+        # Rows of the table: in, gate_up, gate_up_scales, gate_up_factors, down, down_scales,
+        # down_factors, out, parts.
+        when words[25] {
+            segment {
+                let table = s32[12, 2] at words[56..58]
+                keep a = load table
+            }
+            gated_ffn(a, 2048, 6144)
         }
     }
 }

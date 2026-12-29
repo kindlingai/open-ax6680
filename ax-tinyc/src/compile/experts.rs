@@ -229,14 +229,11 @@ impl Experts {
             let next = kernel.tensor(self.hidden * BF16_BYTES)?;
             let mut inputs = vec![whole(result), scale(1)];
             inputs.extend(sum.map(whole));
-            let job = VectorJob {
-                op: match sum {
-                    Some(_) => VectorOp::MultiplyAdd,
-                    None => VectorOp::Multiply,
-                },
-                inputs,
-                output: write(next, whole(next).view),
+            let op = match sum {
+                Some(_) => VectorOp::MultiplyAdd,
+                None => VectorOp::Multiply,
             };
+            let job = VectorJob::bf16(op, inputs, write(next, whole(next).view));
             kernel.push(pick(&TENG_UNITS, index as u32), Job::Vector(job));
             sum = Some(next);
         }
@@ -319,11 +316,9 @@ impl Experts {
                 continue;
             };
             let next = kernel.tensor(bytes)?;
-            let add = VectorJob {
-                op: VectorOp::Add,
-                inputs: vec![self.part_of(old, 0, width), self.part_of(part, 0, width)],
-                output: write(next, View::line(next.address, bytes)),
-            };
+            let parts = vec![self.part_of(old, 0, width), self.part_of(part, 0, width)];
+            let output = write(next, View::line(next.address, bytes));
+            let add = VectorJob::bf16(VectorOp::Add, parts, output);
             kernel.push(TENG_UNITS[0], Job::Vector(add));
             sum = Some(next);
         }
