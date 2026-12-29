@@ -12,6 +12,9 @@ param routes = 512 in 128..=4096 step 128
 param vocabulary = 27648 in 512..=1048576 step 512
 # Slots for different experts in one command.
 param experts = 65 in 1..=1048576
+# Rows in the cache of full attention, and channels that its rope turns.
+param context = 2048 in 256..=1048576 step 256
+param turned = 64 in 32..=256 step 32
 # 1 adds the kernels of the drafter.
 param drafter = 1 in [0, 1]
 # The device decodes microcode without compression in less time, but the file is 5 times larger.
@@ -37,6 +40,8 @@ resident {
     # The input of `block_out`, from the results of the three kernels before it.
     if batch % 2 == 0 && batch <= 128 {
         run gdn_solve = "recurrent_solve_bf16.axk" (n_cores, batch)
+        # The host writes the keys and values from the result of `qsa_in` to the cache first.
+        run qsa_attend = "full_attention_bf16.axk" (n_cores, batch, context, turned)
     }
     run block_out = "product_nvfp4.axk" (n_cores, batch, inputs = 4096, outputs = hidden)
     run mix_router = "hyper_mix_nvfp4.axk" (n_cores, batch, hidden, routes)

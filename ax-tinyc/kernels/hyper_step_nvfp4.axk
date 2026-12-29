@@ -49,7 +49,9 @@ let step_rows = batch + batch % 2
 let step_units = step_rows / 2
 let own_streams = streams / cores
 
-# out = normalized(h + p * g) * w, and `added` before the normalization.
+# out = normalized(h + p * g) * w, and `added` before the normalization. A job waits for all
+# earlier writes of the buffers that it reads, also of other rows. Thus each step has its own loop,
+# and the units operate at the same time.
 def add_norm(out, added, h, p, g, w, share, small) {
     buffer squares fp32[step_rows, 1]
     buffer mean_square fp32[step_rows, 1]
@@ -59,6 +61,9 @@ def add_norm(out, added, h, p, g, w, share, small) {
     for u in 0..step_units {
         let own = 2 * u..+2
         added[own, :] = teng.mul_add(p[own, :], g[own, :], h[own, :]) on teng[u % 4]
+    }
+    for u in 0..step_units {
+        let own = 2 * u..+2
         squares[own, :] = teng.sum_squares(added[own, :]) on teng[u % 4]
     }
     mean_square[:] = teng.mul_add(squares, share, small) on teng[0]
@@ -67,6 +72,9 @@ def add_norm(out, added, h, p, g, w, share, small) {
     for u in 0..step_units {
         let own = 2 * u..+2
         level[own, :] = teng.mul(added[own, :], rate[own, :]) on teng[u % 4]
+    }
+    for u in 0..step_units {
+        let own = 2 * u..+2
         out[own, :] = teng.mul(level[own, :], w) on teng[u % 4]
     }
 }
@@ -80,34 +88,37 @@ segment {
     small = load epsilon32
     unit32 = load unity32
     buffer p bf16[step_rows, hidden]
-    p[..batch, :] = load last
+    p[..batch, :] = load last on sdma[0]
     if batch % 2 == 1 {
         p[batch, :] = load last[batch - 1, :]
     }
     # The streams of this core are next to each other in a row, for the product.
     buffer xs bf16[step_rows, own_streams * hidden]
-    buffer added[own_streams] fp32[step_rows, hidden]
+    keep buffer added[own_streams] fp32[step_rows, hidden]
     buffer dots[own_streams] fp32[streams, step_rows, 1]
     for k in 0..own_streams {
         let s = core * own_streams + k
         buffer h fp32[step_rows, hidden]
         buffer g fp32[step_rows, 1]
-        h[..batch, :] = load hyper[:, s, :]
-        g[..batch, :] = load gains[s, ..batch, :]
+        h[..batch, :] = load hyper[:, s, :] on sdma[1]
+        g[..batch, :] = load gains[s, ..batch, :] on sdma[0]
         if batch % 2 == 1 {
             h[batch, :] = load hyper[batch - 1, s, :]
             g[batch, :] = load gains[s, batch - 1, :]
         }
-        w = load norm[s, :]
+        w = load norm[s, :] on sdma[0]
         let own_x = xs[:, k * hidden..+hidden]
         add_norm(own_x, added[k], h, p, g, w, share, small)
 
-        weights = load inject[:, s * hidden..+hidden]
+        weights = load inject[:, s * hidden..+hidden] on sdma[0]
         buffer terms[streams] fp32[step_rows, hidden]
-        for u in 0..step_units {
-            let own = 2 * u..+2
-            for q in 0..streams {
+        for q in 0..streams {
+            for u in 0..step_units {
+                let own = 2 * u..+2
                 terms[q][own, :] = teng.mul(own_x[own, :], weights[q, :]) on teng[u % 4]
+            }
+            for u in 0..step_units {
+                let own = 2 * u..+2
                 dots[k][q, own, :] = teng.sum(terms[q][own, :]) on teng[u % 4]
             }
         }
@@ -124,15 +135,11 @@ segment {
     }
 
     split_down(xs[..batch, :], part)
-    load_up(up_w, up_s)
     for k in 0..own_streams {
-        let s = core * own_streams + k
-        x[:, s, :] = store xs[..batch, k * hidden..+hidden]
-        hyper[:, s, :] = store added[k][..batch, :]
+        x[:, core * own_streams + k, :] = store xs[..batch, k * hidden..+hidden] on sdma[0]
     }
-    for q in 0..streams {
-        gain_parts[core, q, ..batch, :] = store own_dots[own_streams - 1][q, ..batch, :]
-    }
+    load_up(up_w, up_s)
+    gain_parts[core, :, ..batch, :] = store own_dots[own_streams - 1][:, ..batch, :]
     if cores > 1 {
         parts[core, :] = store part
     }
@@ -141,33 +148,43 @@ segment {
     if cores > 1 {
         exchange
     }
+    buffer d bf16[batch, rank]
+    mix_middle(d, factors, part)
     sigmoid_table = load sigmoid
     average = load mean32
     unit32 = load unity32
     two = load two32
+    buffer gain[own_streams] fp32[batch, 1]
     for k in 0..own_streams {
         let s = core * own_streams + k
-        buffer from fp32[cores, batch, 1]
+        from = load gain_parts[:, s, ..batch, :]
         buffer sum[cores] fp32[batch, 1]
         for c in 0..cores {
-            from[c, :, :] = load gain_parts[c, s, ..batch, :]
             if c == 0 {
-                sum[0][:] = teng.mul(from[0, :, :], average) on teng[0]
+                sum[0][:] = teng.mul(from[0, :, :], average) on teng[1]
             } else {
-                sum[c][:] = teng.mul_add(from[c, :, :], average, sum[c - 1]) on teng[0]
+                sum[c][:] = teng.mul_add(from[c, :, :], average, sum[c - 1]) on teng[1]
             }
         }
         buffer level bf16[batch, 1]
-        level[:] = teng.mul(sum[cores - 1], unit32) on teng[0]
-        half_gain = teng.sigmoid(sigmoid_table, level) on teng[0]
-        buffer gain fp32[batch, 1]
-        gain[:] = teng.mul(half_gain, two) on teng[0]
-        next_gains[s, ..batch, :] = store gain
+        level[:] = teng.mul(sum[cores - 1], unit32) on teng[1]
+        half_gain = teng.sigmoid(sigmoid_table, level) on teng[1]
+        gain[k][:] = teng.mul(half_gain, two) on teng[1]
     }
 
     buffer columns bf16[batch, streams * mix_width]
     for s in 0..streams {
         columns[:, s * mix_width..+mix_width] = load x[:, s, core * mix_width..+mix_width]
     }
-    mix_up(columns, mix_width, 0, factors, part, up_w, up_s)
+    # The two SDMA units share the stores, so the loads of `mix_up` start at the same time.
+    let half = div_ceil(batch, 2)
+    for k in 0..own_streams {
+        let s = core * own_streams + k
+        hyper[..half, s, :] = store added[k][..half, :] on sdma[1]
+        if batch > 1 {
+            hyper[half..batch, s, :] = store added[k][half..batch, :] on sdma[0]
+        }
+        next_gains[s, ..batch, :] = store gain[k]
+    }
+    mix_up(columns, mix_width, 0, factors, d, sigmoid_table, up_w, up_s)
 }

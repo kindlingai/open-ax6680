@@ -71,6 +71,7 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
         // Row r of the results of a product with this input is row r of the transposed weights.
         ("conv.identity", [size]) => square(*size, |row, column| row == column),
         // An output of a product with these weights is the sum of the inputs up to its position.
+        ("conv.ones", [size]) => square(*size, |_, _| true),
         ("conv.running_sum", [size]) => square(*size, |row, column| column <= row),
         ("conv.scale", [scale]) => {
             if !scale.is_finite() || *scale <= 0.0 {
