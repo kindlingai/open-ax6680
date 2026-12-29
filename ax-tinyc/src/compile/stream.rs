@@ -1,6 +1,6 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, Exchange, View};
+use super::kernel::{DramAddress, Exchange, View, POINTER_BYTES};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{ocm_dma, system_dma};
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ const GPRS: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Cached {
+    /// Pointer at an OCM address.
     Pointer(u32),
     /// Value of the scalar at an OCM address.
     Scalar(u32),
@@ -96,7 +97,7 @@ impl Stream {
     /// other cores do the same.
     pub fn exchange(&mut self, exchange: &Exchange) {
         let key = Cached::SharedSync(exchange.base);
-        let base = self.load_cached(key, exchange.base * 8, 1);
+        let base = self.load_cached(key, exchange.base * POINTER_BYTES, 1);
         if let Some(register) = exchange.clear {
             let clear = Inst::sync(0, SyncOp::SHARED_GROUP, register, base, 0, 0, false, 0);
             self.insts.push(clear);
@@ -144,7 +145,7 @@ impl Stream {
     /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
     pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
         self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
-        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer * 8, 2);
+        let pointer = self.load_cached(Cached::Pointer(from.pointer_at), from.pointer_at, 2);
         self.move_gprs(pointer, system_dma::BASE_LO, 2);
         match from.offset_at {
             Some(scalar) => {

@@ -132,6 +132,7 @@ pub(super) struct Machine<'a> {
     /// Names, from the outermost block to the innermost block.
     scopes: Vec<HashMap<String, Value>>,
     in_segment: bool,
+    in_when: bool,
     /// Byte offsets of DRAM tensors that this segment has loaded.
     pub placed: HashMap<usize, Placed>,
     /// Jobs without `on` that each kind of unit has in this segment.
@@ -236,6 +237,7 @@ impl<'a> Machine<'a> {
             kernel: Kernel::default(),
             scopes: vec![HashMap::new()],
             in_segment: false,
+            in_when: false,
             placed: HashMap::new(),
             turns: HashMap::new(),
             groups: HashMap::new(),
@@ -366,7 +368,18 @@ impl<'a> Machine<'a> {
                 index,
                 shape,
             } => self.argument(*input, name, index.as_ref(), shape),
-            StmtKind::Segment(body) => self.segment(body),
+            StmtKind::Layout(name, shape) => {
+                let sizes = self.shape(shape)?;
+                let slice = Slice {
+                    place: Place::Layout,
+                    element: shape.element,
+                    start_bits: 0,
+                    dims: dense(shape.element, &sizes),
+                };
+                self.define(name, Value::Tensor(slice), true)
+            }
+            StmtKind::Segment { until, body } => self.segment(until.as_ref(), body),
+            StmtKind::When { word, body } => self.when(word, body),
             StmtKind::For { name, range, body } => {
                 let Value::Range(start, end) = self.eval(range)? else {
                     return Err("expected a range after in".into());
@@ -583,7 +596,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn segment(&mut self, body: &[Stmt]) -> Result<()> {
+    fn segment(&mut self, until: Option<&Expr>, body: &[Stmt]) -> Result<()> {
         if self.kernel.repeat().is_some() {
             return Err("all segments must be before the repeat".into());
         }
@@ -596,9 +609,54 @@ impl<'a> Machine<'a> {
         self.turns.clear();
         self.exchanged = None;
         self.stored.clear();
+        let exchanges = self.exchanges;
         let result = self.inner_block(body);
         self.in_segment = false;
-        result
+        result?;
+        if let Some(word) = until {
+            if self.exchanges > exchanges {
+                return Err("a segment with until cannot have an exchange".into());
+            }
+            let word = self.word(word, false)?;
+            self.kernel.set_until(word);
+        }
+        Ok(())
+    }
+
+    /// The OCM address of one 32-bit element. If `agreed`, all cores must have the same value.
+    fn word(&mut self, word: &Expr, agreed: bool) -> Result<u32> {
+        let word = self.eval(word)?.tensor()?;
+        let is_word = word.element == Element::Whole(ElementType::S32);
+        if !is_word || word.elements() != 1 || !word.start_bits.is_multiple_of(32) {
+            return Err("the flag must be one s32 element, such as state[0]".into());
+        }
+        if agreed && !self.agreed.contains(&word.ocm()?) {
+            let text = "all cores must have the same flag: one core stores it in an output, and \
+                        each core loads it after an exchange";
+            return Err(text.into());
+        }
+        word.ocm()?;
+        word.address()
+    }
+
+    fn when(&mut self, word: &Expr, body: &[Stmt]) -> Result<()> {
+        if self.module.is_none() {
+            return Ok(());
+        }
+        if self.in_when {
+            return Err("a when cannot be in another when".into());
+        }
+        let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
+        self.in_when = true;
+        let result = self.inner_block(body);
+        self.in_when = false;
+        result?;
+        if self.kernel.segments().len() == first {
+            return Err("a when needs one segment or more".into());
+        }
+        let word = self.word(word, self.exchanges > exchanges)?;
+        self.kernel.set_when(word, first);
+        Ok(())
     }
 
     fn repeat(&mut self, times: &Expr, flag: &Expr) -> Result<()> {
@@ -609,22 +667,11 @@ impl<'a> Machine<'a> {
         if times == 0 || i32::try_from(times).is_err() {
             return Err(format!("{times} is not a valid number of iterations"));
         }
-        let flag = self.eval(flag)?.tensor()?;
-        let is_word = flag.element == Element::Whole(ElementType::S32);
-        if !is_word || flag.shape().iter().any(|&n| n != 1) || !flag.start_bits.is_multiple_of(32) {
-            return Err("the flag must be one s32 element, such as state[0]".into());
-        }
-        let tensor = flag.ocm()?;
         // If a core stops alone, the other cores wait for it without end.
-        if self.exchanges > 0 && !self.agreed.contains(&tensor) {
-            let text = "all cores must have the same flag: one core stores it in an output, and \
-                        each core loads it after an exchange";
-            return Err(text.into());
+        let run = self.word(flag, self.exchanges > 0)?;
+        if self.kernel.repeat().is_some() || self.in_when {
+            return Err("a kernel has only one repeat, and it is not in a when".into());
         }
-        if self.kernel.repeat().is_some() {
-            return Err("a kernel has only one repeat".into());
-        }
-        let run = (flag.start_bits / 8) as u32;
         self.kernel.set_repeat(Repeat { times, run });
         Ok(())
     }
