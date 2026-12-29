@@ -1,0 +1,133 @@
+# Low-rank mix of streams, for one token:
+#   d = silu(scales[0] * (x * down))
+#   y = mean over streams of x * sigmoid(scales[1] * (d * up))
+# Each core has a part of the inputs of `down`, and a part of the channels of `y`.
+kernel hyper_mix_nvfp4
+
+param n_cores = 4 in [1, 4]
+param streams = 4 in [1, 2, 4, 8]
+param hidden = 2048 in 512..=1048576 step 512
+param rank = 256 in [128, 256, 384, 512]
+# Products of 128 outputs of `up` that have their weights in one load.
+param up_joined = 4 in [1, 2, 4]
+# 1 loads the weights of `up` while the cores calculate `down`.
+param early = 1 in [0, 1]
+
+cores n_cores
+input x bf16[1, streams * hidden]
+# Only the first of the 16 elements is used.
+input scales bf16[2, 16]
+input down fp4[rank, streams * hidden]
+input down_scales fp8[rank, streams * hidden / 16]
+input up fp4[streams * hidden, rank]
+# The scales of a row have space for 512 inputs.
+input up_scales fp8[streams * hidden, 32]
+output y bf16[1, hidden]
+if cores > 1 {
+    output parts bf16[cores, rank]
+}
+const silu = teng.silu_table()
+const sigmoid = teng.sigmoid_table()
+const mean = teng.value(1.0 / streams)
+
+let k = streams * hidden / cores
+let width = hidden / cores
+assert k % 512 == 0, "each core must have full passes of 512 inputs"
+assert width % (128 * up_joined) == 0, "up_joined must divide the products of a stream"
+
+def load_up() {
+    for s in 0..streams {
+        for p in 0..width / 128 / up_joined {
+            let into = 128 * up_joined * p..+128 * up_joined
+            let rows = s * hidden + core * width + 128 * up_joined * p..+128 * up_joined
+            up_w[s][into, :] = load up[rows, :] on sdma[1 - s % 2]
+            up_s[s][into, :] = load up_scales[rows, :] on sdma[s % 2]
+        }
+    }
+}
+
+segment {
+    keep buffer up_w[streams] fp4[width, rank]
+    keep buffer up_s[streams] fp8[width, 32]
+    keep xs = load x
+    keep factors = load scales
+    keep buffer part bf16[1, rank]
+    for p in 0..rank / 128 {
+        let rows = 128 * p..+128
+        wb = load down[rows, core * k..+k] on sdma[1 - p % 2]
+        sb = load down_scales[rows, core * k / 16..+k / 16] on sdma[p % 2]
+        buffer sum fp32[8, 128]
+        for pass in 0..k / 512 {
+            turned = dau.transpose(sb[:, 32 * pass..+32])
+            params = dau.add_zeros(turned)
+            let xp = xs[:, core * k + 512 * pass..+512]
+            let wp = wb[:, 512 * pass..+512]
+            if k == 512 {
+                part[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
+            } else {
+                if pass == 0 {
+                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < k / 512 - 1 {
+                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass == k / 512 - 1 {
+                    part[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+    if cores > 1 {
+        parts[core, :] = store part[0]
+    }
+    if early == 1 {
+        load_up()
+    }
+}
+
+segment {
+    if early == 0 {
+        load_up()
+    }
+    silu_table = load silu
+    sigmoid_table = load sigmoid
+    divisor = load mean
+    buffer total[cores] bf16[1, rank]
+    if cores == 1 {
+        total[0][:] = teng.mul(part, factors[0, 0]) on teng[0]
+    } else {
+        exchange
+        buffer sum[cores] bf16[1, rank]
+        buffer all[cores] bf16[1, rank]
+        for c in 0..cores {
+            all[c][:] = load parts[c, :] on sdma[1 - c % 2]
+        }
+        sum[1][:] = teng.add(all[0], all[1]) on teng[0]
+        for c in 2..cores {
+            sum[c][:] = teng.add(sum[c - 1], all[c]) on teng[0]
+        }
+        total[0][:] = teng.mul(sum[cores - 1], factors[0, 0]) on teng[0]
+    }
+    d = teng.silu(silu_table, total[0]) on teng[0]
+
+    buffer mixed[streams] bf16[1, width]
+    for s in 0..streams {
+        buffer gate_in bf16[1, width]
+        for p in 0..width / 128 {
+            turned = dau.transpose(up_s[s][128 * p..+128, :])
+            params = dau.add_zeros(turned[..rank / 16])
+            gate_in[:, 128 * p..+128] = conv.nvfp4(d, up_w[s][128 * p..+128, :], params) on conv[3 - p % 4]
+        }
+        let unit = s % 4
+        scaled = teng.mul(gate_in, factors[1, 0]) on teng[unit]
+        gate = teng.sigmoid(sigmoid_table, scaled) on teng[unit]
+        let xp = xs[:, s * hidden + core * width..+width]
+        if s == 0 {
+            mixed[s][:] = teng.mul(xp, gate) on teng[unit]
+        } else {
+            mixed[s][:] = teng.mul_add(xp, gate, mixed[s - 1]) on teng[unit]
+        }
+    }
+    out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
+    y[:, core * width..+width] = store out
+}

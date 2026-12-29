@@ -1,10 +1,11 @@
 //! Joins matmuls in one kernel. Each stage is a segment of the kernel, so its microcode and its
 //! tensors replace those of the stage before it.
 
+use super::function::Function;
 use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
 use super::matmul::{Input, Keep, MatMul, Places, SDMA_UNITS};
 use super::schedule::schedule;
-use super::vector::silu_table;
+use super::vector::function_table;
 use crate::asm::{
     pointer_names, Argument, ArgumentPointers, ElementType, Module, SharedRegion,
     CORE_SHARED_MEMORY, PARAMS,
@@ -37,7 +38,7 @@ impl Stage {
     fn constants(&self) -> Vec<u8> {
         let mut constants = self.matmul.constants();
         if let Some(Activation::SiluGate) = self.activation {
-            constants.extend(silu_table());
+            constants.extend(function_table(Function::Silu));
         }
         constants
     }
