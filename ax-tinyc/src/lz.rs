@@ -23,11 +23,14 @@ pub const WINDOW: usize = 1024;
 
 /// Limits of `compress`, from the matches that occur in kernels of the vendor compiler. There, a
 /// match that overlaps its own output has a distance of 32 or more, no match starts in the last
-/// 13 bytes of a chunk, and none ends in the last 6.
+/// 13 bytes of a chunk, and none ends in the last 6. No sequence has more than 51 matches without
+/// literals, and no match reads a previous chunk that is smaller than the window. The hardware
+/// stopped in a chunk with 71 matches in sequence that also read such a small chunk.
 const MIN_DIST: usize = 32;
 const MIN_USED_MATCH_LEN: usize = 4;
 const LAST_MATCH_START: usize = 14;
 const LAST_LITERALS: usize = 7;
+const MAX_MATCH_RUN: usize = 50;
 
 /// Decompress one microcode chunk. `history` is the output of the chunks before it.
 pub fn decompress(input: &[u8], history: &[u8]) -> Result<Vec<u8>, String> {
@@ -93,18 +96,21 @@ pub fn stored_bytes(raw: usize) -> usize {
     raw + raw.div_ceil(MAX_LIT_LEN)
 }
 
-/// Compress raw bytes with a greedy longest match. `history` is the decoder window contents.
-pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
+/// Compress raw bytes with a greedy longest match. `previous` is the chunk before this one.
+pub fn compress(raw: &[u8], previous: &[u8]) -> Vec<u8> {
+    let start = previous.len().checked_sub(WINDOW);
+    let history = start.map_or(&[][..], |start| &previous[start..]);
     let input: &[u8] = &[history, raw].concat();
     let mut out = Vec::with_capacity(raw.len());
     let mut pos = history.len();
     let mut lit_start = pos;
+    let mut run = 0;
 
     while pos < input.len() {
         let max_d = pos.min(MAX_DIST);
         let left = input.len() - pos;
         let max_l = match left {
-            LAST_MATCH_START.. => (left - LAST_LITERALS).min(MAX_MATCH_LEN),
+            LAST_MATCH_START.. if run < MAX_MATCH_RUN => (left - LAST_LITERALS).min(MAX_MATCH_LEN),
             _ => 0,
         };
         let mut best_len = 0usize;
@@ -148,8 +154,10 @@ pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
             }
             pos += best_len;
             lit_start = pos;
+            run += 1;
         } else {
             pos += 1;
+            run = 0;
         }
     }
 
@@ -178,9 +186,9 @@ mod tests {
             x ^= x << 5;
             data.push(x as u8);
         }
-        for history in [&[][..], &data[..90]] {
-            let comp = compress(&data, history);
-            assert_eq!(decompress(&comp, history).expect("decompress"), data);
+        for previous in [&[][..], &data[..90], &[data.clone(), data.clone()].concat()] {
+            let comp = compress(&data, previous);
+            assert_eq!(decompress(&comp, previous).expect("decompress"), data);
         }
     }
 
@@ -219,6 +227,9 @@ mod tests {
         for (dist, end) in found {
             assert!(dist >= 32 && end + 7 <= size, "{dist} {end}");
         }
+        // A chunk that is smaller than the window has no effect on the next one.
+        assert_eq!(compress(&code, &code[..WINDOW - 1]), compress(&code, &[]));
+        assert_ne!(compress(&code, &code[..WINDOW]), compress(&code, &[]));
     }
 
     #[test]

@@ -58,7 +58,12 @@ pub(crate) fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, 
     Err("truncated protobuf varint".into())
 }
 
-pub(crate) fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Result<usize, String> {
+pub(crate) fn skip_pb_field(
+    buf: &[u8],
+    wt: u64,
+    mut i: usize,
+    end: usize,
+) -> Result<usize, String> {
     match wt {
         0 => Ok(read_varint(buf, i, end)?.1),
         1 => {
@@ -70,7 +75,9 @@ pub(crate) fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Re
         }
         2 => {
             let (ln, next) = read_varint(buf, i, end)?;
-            let next = next.checked_add(ln as usize).ok_or("protobuf length overflow")?;
+            let next = next
+                .checked_add(ln as usize)
+                .ok_or("protobuf length overflow")?;
             if next > end {
                 return Err("truncated protobuf bytes".into());
             }
@@ -209,7 +216,10 @@ pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> 
     let fb = &axmodel[span.offset..span.offset + span.len];
     let root = fb_u32(fb, 0)? as usize;
     let mut cores = Vec::new();
-    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?.iter().enumerate() {
+    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?
+        .iter()
+        .enumerate()
+    {
         let microcode = fb_follow(fb, *core, CORE_MICROCODE)?;
         let words = fb_follow(fb, microcode, MICROCODE_WORDS)?;
         let stream_len = fb_u32(fb, words)? as usize * 8;
@@ -346,7 +356,9 @@ pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>
             })
         };
         if reg(idma::LZ_ENABLE)?.1 != 1 {
-            return Err(format!("instruction {at} copies a chunk that is not compressed"));
+            return Err(format!(
+                "instruction {at} copies a chunk that is not compressed"
+            ));
         }
         let src = reg(idma::SRC)?.1 as usize;
         let (len_inst, len_m1) = reg(idma::COMPRESSED_LEN_M1)?;
@@ -364,7 +376,8 @@ pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>
         }
         let (compressed_crc_inst, stored_compressed) = reg(idma::COMPRESSED_CRC)?;
         let (raw_crc_inst, stored_raw) = reg(idma::RAW_CRC)?;
-        let stored = compressed == lz::store(&raw) && compressed != lz::compress(&raw, &history);
+        let previous = chunks.last().map_or(&[][..], |c: &Chunk| &c.raw);
+        let stored = compressed == lz::store(&raw) && compressed != lz::compress(&raw, previous);
         extend_history(&mut history, &raw);
         chunks.push(Chunk {
             start_inst: at,
@@ -383,7 +396,7 @@ pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>
     Ok(chunks)
 }
 
-pub(crate) fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
+fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
     history.extend_from_slice(raw);
     let excess = history.len().saturating_sub(lz::WINDOW);
     history.drain(..excess);
@@ -409,7 +422,10 @@ pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Progra
         }
     }
     if insts.iter().any(|i| *i != Decoded::Nop) {
-        return Err(format!("core {} has a program without EXIT", core.core_index));
+        return Err(format!(
+            "core {} has a program without EXIT",
+            core.core_index
+        ));
     }
     Ok(programs)
 }
@@ -491,9 +507,9 @@ fn write_chunks(
     program: &Program,
     starts: &[usize],
 ) -> Result<(), String> {
-    let mut history = Vec::new();
+    let mut previous: &[u8] = &[];
     for chunk in &program.chunks {
-        let packed = lz::compress(&chunk.raw, &history);
+        let packed = lz::compress(&chunk.raw, previous);
         let end = starts[starts.partition_point(|&s| s <= chunk.src)];
         if chunk.src + packed.len() > end {
             return Err(format!(
@@ -515,7 +531,7 @@ fn write_chunks(
             let at = program.file_offset + 8 * inst + 4;
             axmodel[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        extend_history(&mut history, &chunk.raw);
+        previous = &chunk.raw;
     }
     Ok(())
 }
