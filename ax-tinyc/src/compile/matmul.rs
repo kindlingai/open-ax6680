@@ -45,6 +45,8 @@ pub enum Format {
     },
     /// BF16 activations, FP4 weights, and an FP8 scale for each 16 weights of an output.
     Nvfp4 { results: FloatType },
+    /// BF16 activations and weights.
+    Bf16 { results: FloatType },
 }
 
 /// Group scales of an output.
@@ -59,23 +61,25 @@ impl Format {
     fn input(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { .. } | Self::Nvfp4 { .. } => ElementType::BF16,
+            Self::Group128 { .. } | Self::Nvfp4 { .. } | Self::Bf16 { .. } => ElementType::BF16,
         }
     }
 
     pub(super) fn output(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { results, .. } | Self::Nvfp4 { results } => match results {
-                FloatType::Bf16 => ElementType::BF16,
-                FloatType::Fp32 => ElementType::FP32,
-            },
+            Self::Group128 { results, .. } | Self::Nvfp4 { results } | Self::Bf16 { results } => {
+                match results {
+                    FloatType::Bf16 => ElementType::BF16,
+                    FloatType::Fp32 => ElementType::FP32,
+                }
+            }
         }
     }
 
     fn scales(&self) -> Option<Scales> {
         let (element, group) = match self {
-            Self::S8 { .. } => return None,
+            Self::S8 { .. } | Self::Bf16 { .. } => return None,
             Self::Group128 { .. } => (ElementType::FP32, 128),
             Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, 16),
         };
@@ -475,7 +479,7 @@ impl MatMul {
                 let params = Self::params(scale);
                 Some(load_constant(kernel, constants, constants_at, &params)?)
             }
-            Format::Group128 { .. } | Format::Nvfp4 { .. } => None,
+            Format::Group128 { .. } | Format::Nvfp4 { .. } | Format::Bf16 { .. } => None,
         };
         let weights = place(kernel, SDMA_UNITS[0], places.weights)?;
         let scales = match places.scales {
@@ -989,6 +993,25 @@ pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
                 count: JOB_OUTPUTS / GROUP,
             },
         ],
+    }
+}
+
+/// The order for BF16 weights: 8 output channels at a time.
+pub(super) fn wide_weight_order(address: u32, row: u32, inputs: u32) -> View {
+    const GROUP: u32 = 8;
+    let line_inputs = BEAT_BYTES / size_of::<u16>() as u32;
+    let level = |stride, count| Loop { stride, count };
+    let mut loops = vec![
+        level(row, GROUP),
+        level(BEAT_BYTES, inputs / line_inputs),
+        level(row * GROUP, JOB_OUTPUTS / GROUP),
+    ];
+    // The unit does not permit an outer loop after a loop with one iteration.
+    loops.retain(|l| l.count > 1);
+    View {
+        address,
+        line_bytes: BEAT_BYTES,
+        loops,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, Exchange, View, POINTER_BYTES};
+use super::kernel::{DramAddress, Exchange, View, BEAT_BYTES, OCM_START, POINTER_BYTES};
 use super::schedule::SLOTS;
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{ocm_dma, system_dma};
@@ -12,6 +12,12 @@ const LOOPS: u8 = 4;
 /// How a CONV output stream combines its data with the data in OCM.
 const REPLACE: u32 = 0;
 const ADD_PARTIAL_SUMS: u32 = 0xb;
+/// Reads 16-bit weights in the order of the CONV array.
+const WIDE_WEIGHTS: u32 = 0x40;
+/// Parts of the order registers that do not depend on the address. The low bits have the end of
+/// the data, and its distance to the start of the tensors as a negative number, in beats.
+const WIDE_ORDER: [u32; 2] = [0x0ec3_b000, 0x2e1b_8400];
+const ORDER_BITS: u32 = 10;
 
 /// The dispatcher sets the first registers of a unit to the core's OCM base.
 const FIRST_FREE_GPR: u8 = 2;
@@ -128,6 +134,22 @@ impl Stream {
     /// One transfer of a stream that can only use OCM.
     pub fn ocm_transfer(&mut self, view: &View) -> Result<(), String> {
         self.ocm_transfer_in_mode(view, REPLACE)
+    }
+
+    /// A read of 16-bit weights.
+    pub fn ocm_wide_weights(&mut self, view: &View) -> Result<(), String> {
+        let end = view.end();
+        if !end.is_multiple_of(BEAT_BYTES) {
+            return Err("the weights do not end at the end of a beat".into());
+        }
+        let low = |value: u32| value & ((1 << ORDER_BITS) - 1);
+        let distance = ((end - OCM_START) / BEAT_BYTES).wrapping_neg();
+        let end = end / BEAT_BYTES;
+        self.set(ocm_dma::ORDER0, WIDE_ORDER[0] | (end >> ORDER_BITS));
+        self.set(ocm_dma::ORDER1, WIDE_ORDER[1] | low(end));
+        self.set(ocm_dma::ORDER2, low(distance >> ORDER_BITS));
+        self.set(ocm_dma::ORDER3, low(distance));
+        self.ocm_transfer_in_mode(view, WIDE_WEIGHTS)
     }
 
     /// Add partial sums to the partial sums in OCM.

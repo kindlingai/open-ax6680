@@ -246,7 +246,12 @@ impl Scheduler {
             reads.push((CONV_SUMS, sums));
         }
         for (slot, read) in &reads {
-            self.read(eu, *slot, read)?;
+            if std::ptr::eq(*read, &conv.weights) && matches!(conv.format, Format::Bf16 { .. }) {
+                self.await_tensor(eu, *slot, read.tensor)?;
+                self.stream(eu, *slot).ocm_wide_weights(&read.view)?;
+            } else {
+                self.read(eu, *slot, read)?;
+            }
         }
         let unit = self.unit(eu);
         let bank = unit.conv_jobs % 2;
@@ -346,7 +351,9 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
             let swaps: &[u32] = match format {
                 Format::Group128 { .. } => &[0x1b1, 0x1a0],
                 Format::Nvfp4 { .. } => &[0x1c7, 0x1b3, 0x1a1, 0x190],
-                Format::S8 { .. } => return Err("S8 products have no group scales".into()),
+                Format::S8 { .. } | Format::Bf16 { .. } => {
+                    return Err("products of this format have no group scales".into())
+                }
             };
             for index in 0..dau::SWAPS {
                 let swap = swaps.get(index).map_or(0, |&swap| swap);
@@ -459,7 +466,6 @@ fn lookup_core(stream: &mut Stream, job: &LookupJob) -> Result<(), String> {
 
 /// Fields of the CONV core registers.
 mod conv {
-    pub const CHANNEL_BLOCK: u32 = 16;
     pub const IGNORE_LOAD: u32 = 1;
     pub const IGNORE_COMPUTE: u32 = 2;
     pub const START_COMPUTE: u32 = 1;
@@ -499,8 +505,9 @@ mod conv {
         /// Compute field for partial sums.
         pub partial: u32,
         pub buffer: u32,
-        /// Input channels in one block.
+        /// Input channels and output channels in one block.
         pub input_block: u32,
+        pub output_block: u32,
         pub weight_lut: [u32; 8],
     }
 }
@@ -519,6 +526,7 @@ fn conv_fields(format: &Format) -> conv::Fields {
             partial: 0x8600_0000,
             buffer: 0x80,
             input_block: 32,
+            output_block: 16,
             weight_lut: [0; 8],
         },
         Format::Group128 { values, results } => conv::Fields {
@@ -529,7 +537,19 @@ fn conv_fields(format: &Format) -> conv::Fields {
             partial: 0x8646_0000,
             buffer: 0,
             input_block: 16,
+            output_block: 16,
             weight_lut: values,
+        },
+        Format::Bf16 { results } => conv::Fields {
+            load_shape: 0x0c60_0000,
+            load_params: 0x102,
+            batch: 0,
+            compute: 0x0436_0000 | result(results),
+            partial: 0x0636_0000,
+            buffer: 0,
+            input_block: 16,
+            output_block: 8,
+            weight_lut: [0; 8],
         },
         Format::Nvfp4 { results } => conv::Fields {
             load_shape: 0x1d20_0000,
@@ -539,6 +559,7 @@ fn conv_fields(format: &Format) -> conv::Fields {
             partial: 0x9e96_0000,
             buffer: 0,
             input_block: 32,
+            output_block: 16,
             weight_lut: [0; 8],
         },
     }
@@ -547,7 +568,7 @@ fn conv_fields(format: &Format) -> conv::Fields {
 fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     let fields = conv_fields(&job.format);
     let in_blocks = job.input_channels / fields.input_block;
-    let out_blocks = job.output_channels / conv::CHANNEL_BLOCK;
+    let out_blocks = job.output_channels / fields.output_block;
     let batch = (job.batch - 1) << conv::BATCH;
     // The array computes a short batch again until its rows are full.
     let array_rows = job.batch.min(conv::ARRAY_ROWS).next_power_of_two();

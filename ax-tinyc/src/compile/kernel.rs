@@ -60,6 +60,12 @@ impl View {
         view
     }
 
+    /// Address after the last byte.
+    pub fn end(&self) -> u32 {
+        let steps = self.loops.iter().map(|l| l.stride * (l.count - 1));
+        self.address + steps.sum::<u32>() + self.line_bytes
+    }
+
     pub fn lines(&self) -> u32 {
         self.loops.iter().map(|l| l.count).product()
     }

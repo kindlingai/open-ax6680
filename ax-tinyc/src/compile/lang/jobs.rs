@@ -11,8 +11,9 @@ use crate::compile::kernel::{
     VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
-    load_constant, partial_bytes, place, weight_order, FloatType, Format, MatMul, CONV_UNITS,
-    DAU_UNITS, JOB_OUTPUTS, LINE_INPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS, TENG_UNITS,
+    load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
+    MatMul, CONV_UNITS, DAU_UNITS, JOB_OUTPUTS, LINE_INPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS,
+    TENG_UNITS,
 };
 use crate::compile::vector::function_table;
 use crate::DEFAULT_S4_LUT_FP8_E4M3;
@@ -513,13 +514,19 @@ impl Machine<'_> {
             "s8" => (Format::S8 { scale: 1.0 }, s8, Element::S4, s8),
             "g128" => (group128(results), BF16, Element::S4, target.element),
             "nvfp4" => (nvfp4(results), BF16, Element::Fp4, target.element),
+            "bf16" => (Format::Bf16 { results }, BF16, BF16, target.element),
             _ => return Err(format!("{format} is not a format of a product")),
         };
         let (least, most, step) = match format {
             Format::S8 { .. } => (MIN_PASS_INPUTS, BANK_INPUTS, LINE_INPUTS),
             Format::Group128 { .. } => (128, TRANSPOSE_INPUTS, 128),
             Format::Nvfp4 { .. } => (LINE_INPUTS, TRANSPOSE_INPUTS, LINE_INPUTS),
+            // A bank holds 64 KB of weights.
+            Format::Bf16 { .. } => (16, 256, 16),
         };
+        if matches!(format, Format::Bf16 { .. }) && position != "whole" {
+            return Err("a product of bf16 weights must have all inputs in one job".into());
+        }
         if !(least..=most).contains(&inputs) || !inputs.is_multiple_of(step) {
             return Err(format!(
                 "a product of this format has from {least} to {most} inputs, in steps of {step}"
@@ -566,10 +573,14 @@ impl Machine<'_> {
         };
         // The rows of a weight tensor are next to each other, or in a larger tensor.
         let row = weights.dims.first().map_or(0, |d| d.stride_bits / 8);
+        let order = match format {
+            Format::Bf16 { .. } => wide_weight_order,
+            _ => weight_order,
+        };
         let job = ConvJob {
             format,
             pass,
-            weights: read(weights, weight_order(weights.address()?, row, inputs))?,
+            weights: read(weights, order(weights.address()?, row, inputs))?,
             params: read(params, params_view)?,
             input: read(input, input.rows()?)?,
             output,
