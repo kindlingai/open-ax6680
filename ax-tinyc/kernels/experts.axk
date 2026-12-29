@@ -1,8 +1,8 @@
 # Gated experts with products from nvfp4.axk. The kernel has the parameters `hidden` and `inner`.
 
 # Products of 128 outputs that have their weights in one load.
-param gate_up_joined = 4 in [1, 2, 4, 8]
-param down_joined = 8 in [1, 2, 4, 8, 16]
+param gate_up_joined = 2 in [1, 2, 4, 8]
+param down_joined = 4 in [1, 2, 4, 8, 16]
 
 # total = previous + scales[1] * down(silu(scales[0] * gate(x)) * scales[0] * up(x))
 def expert(total, previous, is_first, x, scales, gate_up, gate_up_scales, down, down_scales, silu_table, unit) {
