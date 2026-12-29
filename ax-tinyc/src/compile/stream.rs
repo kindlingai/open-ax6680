@@ -31,11 +31,19 @@ enum Cached {
     SharedSync(u32),
 }
 
+/// Contents of a unit register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Content {
+    Value(u32),
+    /// The OCM base, which the dispatcher puts in this GPR. No stream changes it.
+    Base(u8),
+}
+
 /// Emits a register write only if it changes the register.
 #[derive(Clone, Debug)]
 pub struct Stream {
     insts: Vec<Inst>,
-    regs: [Option<u32>; 256],
+    regs: [Option<Content>; 256],
     /// The first register and the number of registers of each value.
     gprs: HashMap<Cached, (u8, u8)>,
     first_gpr: u8,
@@ -67,8 +75,9 @@ impl Stream {
     }
 
     pub fn set(&mut self, addr: u8, value: u32) {
-        if self.regs[addr as usize] != Some(value) {
-            self.regs[addr as usize] = Some(value);
+        let content = Some(Content::Value(value));
+        if self.regs[addr as usize] != content {
+            self.regs[addr as usize] = content;
             self.insts.push(Inst::ldi(EuId::Dispatcher, addr, value));
         }
     }
@@ -182,9 +191,11 @@ impl Stream {
                 view.loops.len()
             ));
         }
-        for i in 0..LOOPS {
-            let stride = view.loops.get(i as usize).map_or(0, |l| l.stride);
-            self.set(first + i, stride);
+        // The stride of a loop with one iteration has no effect.
+        for (i, level) in (0..LOOPS).zip(&view.loops) {
+            if level.count > 1 {
+                self.set(first + i, level.stride);
+            }
         }
         for i in 0..LOOPS {
             let count = view.loops.get(i as usize).map_or(1, |l| l.count);
@@ -194,8 +205,17 @@ impl Stream {
     }
 
     fn move_gprs(&mut self, gpr: u8, addr: u8, count: u8) {
-        for i in 0..count {
-            self.regs[(addr + i) as usize] = None;
+        let regs = &mut self.regs[addr as usize..][..count as usize];
+        let base = |i: usize| match gpr {
+            0..FIRST_FREE_GPR => Some(Content::Base(gpr + i as u8)),
+            _ => None,
+        };
+        let is_set = |(i, reg): (usize, &Option<Content>)| reg.is_some() && *reg == base(i);
+        if regs.iter().enumerate().all(is_set) {
+            return;
+        }
+        for (i, reg) in regs.iter_mut().enumerate() {
+            *reg = base(i);
         }
         self.insts
             .push(Inst::mv(EuId::Dispatcher, gpr, addr, count - 1, u32::MAX));
