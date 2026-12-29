@@ -53,7 +53,7 @@ if cores > 1 {
         exchange
         let part = core * (hidden / cores)..+hidden / cores
         buffer sum bf16[1, hidden / cores]
-        sum_cores(sum, sums[:, part], hidden / cores)
+        sum_cores(sum, sums[:, part], 1, hidden / cores)
         y[:, part] = store sum
     }
 }

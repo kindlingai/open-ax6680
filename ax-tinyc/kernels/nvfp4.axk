@@ -1,25 +1,32 @@
 # Products with FP4 weights and an FP8 scale for each 16 weights.
 
-# out[0, outputs] = in[0, inputs] * w[outputs, inputs]. One load has the weights of `joined`
-# products of 128 outputs. The loads use `buffers` buffers in turn.
+# out[rows, outputs] = in[rows, inputs] * w[outputs, inputs], for 8 rows or fewer. One load has
+# the weights of `joined` products of 128 outputs. The loads use `buffers` buffers in turn.
 def product(out, in, w, s, inputs, outputs, joined, buffers) {
     let passes = inputs / 512
-    let products = outputs / 128
     buffer weights[buffers] fp4[128 * joined, inputs]
     buffer weight_scales[buffers] fp8[128 * joined, inputs / 16]
     buffer turned[buffers * joined * passes] fp8[32, 128]
     buffer params[buffers * joined * passes] u8[512 + 32 * 128]
     buffer sums[buffers * joined] fp32[8, 128]
+    product_in(out, in, w, s, inputs, outputs, joined, buffers, 0, weights, weight_scales, turned, params, sums)
+}
+
+# The same product with buffers from the caller. Its first load uses buffer `first`.
+def product_in(out, in, w, s, inputs, outputs, joined, buffers, first, weights, weight_scales, turned, params, sums) {
+    let passes = inputs / 512
+    let products = outputs / 128
     for load_at in 0..div_ceil(products, joined) {
-        let wb = weights[load_at % buffers]
-        let sb = weight_scales[load_at % buffers]
+        let buffer_at = (first + load_at) % buffers
+        let wb = weights[buffer_at]
+        let sb = weight_scales[buffer_at]
         let here = min(joined, products - load_at * joined)
         let rows = load_at * joined * 128..+here * 128
         wb[..128 * here] = load w[rows] on sdma[1 - load_at % 2]
         sb[..128 * here] = load s[rows] on sdma[1 - load_at % 2]
         for j in 0..here {
             let p = load_at * joined + j
-            let set = p % (buffers * joined)
+            let set = buffer_at * joined + j
             for pass in 0..passes {
                 let at = set * passes + pass
                 turned[at][:] = dau.transpose(sb[128 * j..+128, 32 * pass..+32])
@@ -43,13 +50,13 @@ def product(out, in, w, s, inputs, outputs, joined, buffers) {
     }
 }
 
-# out[0, size] = the sum of the rows, with one row from each core.
-def sum_cores(out, rows, size) {
-    buffer row[cores] bf16[1, size]
+# out[batch, size] = the sum of parts[cores, batch, size], with one part from each core.
+def sum_cores(out, parts, batch, size) {
+    buffer row[cores] bf16[batch, size]
     for c in 0..cores {
-        row[c][:] = load rows[c] on sdma[1 - c % 2]
+        row[c][:] = load parts[c] on sdma[1 - c % 2]
     }
-    buffer sum[cores] bf16[1, size]
+    buffer sum[cores] bf16[batch, size]
     for c in 1..cores {
         if c == 1 {
             sum[c][:] = teng.add(row[0], row[1]) on teng[0]
@@ -63,7 +70,7 @@ def sum_cores(out, rows, size) {
     }
 }
 
-# One row of outputs from a part of the input channels, in passes of 512 channels.
+# The outputs of 8 rows or fewer from a part of the input channels, in passes of 512 channels.
 def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
     for p in 0..outputs / 128 {
         let rows = 128 * p..+128
