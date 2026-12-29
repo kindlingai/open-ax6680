@@ -1,8 +1,9 @@
 # Tests and builds each pull request and each push to main.
 # On main, release-please keeps a release PR open with the next version and the
 # changelog. Merge that PR to make a release: the same run creates the tag and a
-# draft GitHub release, adds the binaries, and publishes the draft. If a build
-# fails, the release stays a draft. Run the failed jobs again to complete it.
+# draft GitHub release, adds the binaries, publishes the draft, and then uploads
+# the crates to crates.io. If a build fails, the release stays a draft. Run the
+# failed jobs again to complete it.
 name: CI & Release
 
 on:
@@ -91,6 +92,10 @@ jobs:
       - name: Build release binaries
         run: cargo build --locked --workspace --release --target ${{ matrix.target }}
 
+      - name: Package the crates
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo package --locked --workspace
+
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -152,3 +157,42 @@ jobs:
           (cd artifacts && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
           gh release upload "$TAG" artifacts/* "$RUNNER_TEMP/SHA256SUMS" --clobber
           gh release edit "$TAG" --draft=false --latest
+
+  crates:
+    name: publish crates
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Upload the crates that crates.io does not have
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          crates=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"')
+          args=()
+          while read -r name version; do
+            index="$RUNNER_TEMP/$name.json"
+            status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/$name")
+            if [ "$status" = 200 ] && jq -es --arg v "$version" 'any(.vers == $v)' "$index" > /dev/null; then
+              echo "$name $version is on crates.io"
+            elif [ "$status" = 200 ] || [ "$status" = 404 ]; then
+              args+=(-p "$name")
+            else
+              echo "::error::crates.io index gave HTTP $status for $name"
+              exit 1
+            fi
+          done <<< "$crates"
+          if [ "${#args[@]}" -eq 0 ]; then
+            exit 0
+          fi
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::The release environment has no CARGO_REGISTRY_TOKEN secret"
+            exit 1
+          fi
+          # The build job compiled these packages, so no build script gets the token.
+          cargo publish --locked --no-verify "${args[@]}"

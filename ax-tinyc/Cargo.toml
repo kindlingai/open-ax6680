@@ -3,8 +3,9 @@ name = "open-ax6680-tinyc"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 edition = "2021"
-publish = false
+description = "Assembler, disassembler and matmul generator for AX8860P (Neutron v7) .axmodel files"
 
 [lib]
 name = "ax_tinyc"
