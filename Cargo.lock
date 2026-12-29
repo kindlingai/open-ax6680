@@ -3,34 +3,6 @@
 version = 4
 
 [[package]]
-name = "ax-bench"
-version = "0.1.0"
-dependencies = [
- "libloading",
-]
-
-[[package]]
-name = "ax-prof"
-version = "0.1.0"
-dependencies = [
- "ax-tinyc",
-]
-
-[[package]]
-name = "ax-sim"
-version = "0.1.0"
-dependencies = [
- "ax-tinyc",
-]
-
-[[package]]
-name = "ax-tinyc"
-version = "0.1.0"
-dependencies = [
- "flatbuffers",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,6 +32,34 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link",
+]
+
+[[package]]
+name = "open-ax6680-bench"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
+name = "open-ax6680-prof"
+version = "0.1.0"
+dependencies = [
+ "open-ax6680-tinyc",
+]
+
+[[package]]
+name = "open-ax6680-sim"
+version = "0.1.0"
+dependencies = [
+ "open-ax6680-tinyc",
+]
+
+[[package]]
+name = "open-ax6680-tinyc"
+version = "0.1.0"
+dependencies = [
+ "flatbuffers",
 ]
 
 [[package]]

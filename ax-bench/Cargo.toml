@@ -1,7 +1,12 @@
 [package]
-name = "ax-bench"
-version = "0.1.0"
+name = "open-ax6680-bench"
+version.workspace = true
 edition = "2021"
+publish = false
+
+[[bin]]
+name = "ax-bench"
+path = "src/main.rs"
 
 [dependencies]
 libloading = "0.8"
