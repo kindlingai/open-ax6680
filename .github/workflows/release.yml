@@ -40,9 +40,9 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
   pick-mac:
-    # Picks one of our own Macs when one is idle. Pull requests always use a
-    # GitHub Mac, because our Macs must not run code from forks.
-    if: github.event_name == 'push'
+    # Picks one of our own Macs when one is idle. A pull request from a fork
+    # always uses a GitHub Mac, because our Macs must not run code from forks.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
     with:
       runner-prefix: gha-orchard-macos-arm64-
@@ -55,7 +55,7 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: pick-mac
-    # Pull requests skip pick-mac.
+    # Pull requests from forks skip pick-mac.
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-mac.outputs.runs-on || '"macos-latest"') || matrix.os }}
     strategy:
