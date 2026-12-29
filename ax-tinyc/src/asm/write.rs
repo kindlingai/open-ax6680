@@ -2,7 +2,7 @@
 
 use super::container::{self, CoreCode, LinkCode, ProgramSpan, CORE_SHARED_MEMORY};
 use super::{link, Code, Copy, Core, Link, Module, Statement, Symbol, LINE_BYTES};
-use crate::axmodel::{compressed_crc, crc32_mpeg2};
+use crate::axmodel::{compressed_crc, crc32_mpeg2, extend_history};
 use crate::isa::{Decoded, Inst};
 use crate::lz;
 use crate::regs::dispatcher;
@@ -84,7 +84,7 @@ impl<'a> Layout<'a> {
     fn new(core: &'a Core) -> Result<Self, String> {
         let mut data = BTreeMap::new();
         for program in &core.programs {
-            let mut previous = Vec::new();
+            let mut history = Vec::new();
             let names = copies(&program.statements)?;
             let jumps = has_jumps(&program.statements)?;
             let mut done = Vec::new();
@@ -97,13 +97,13 @@ impl<'a> Layout<'a> {
                 let code = code.ok_or_else(|| format!("no .code has the name {name}"))?;
                 let raw = microcode(code)?;
                 let one_copy = names.iter().filter(|n| **n == name).count() == 1;
-                let known: &[u8] = if one_copy && !jumps { &previous } else { &[] };
+                let known: &[u8] = if one_copy && !jumps { &history } else { &[] };
                 let packed = if code.stored {
                     lz::store(&raw)
                 } else {
                     lz::compress(&raw, known)
                 };
-                previous.clone_from(&raw);
+                extend_history(&mut history, &raw);
                 if data.insert(name, (raw, packed)).is_some() {
                     return Err(format!("two programs copy {name}"));
                 }
@@ -265,6 +265,15 @@ fn check_pointers(module: &Module) -> Result<(), String> {
     usual.sort_unstable();
     if names != usual {
         return Err(format!("the pointers are {names:?}, not {usual:?}"));
+    }
+    let end = size_of::<u64>() * names.len();
+    for code in module.cores.iter().flat_map(|core| &core.code) {
+        if let Some(&start) = code.ocm.iter().find(|&&start| (start as usize) < end) {
+            let name = &code.name;
+            return Err(format!(
+                "{name} is at {start:#x}, but the DRAM pointers use {end:#x} bytes"
+            ));
+        }
     }
     Ok(())
 }
