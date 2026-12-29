@@ -107,14 +107,14 @@ cases! {
         (matmul(4, 64, 2048, 2048, s8(0.008)), "x", "y"),
         (matmul(4, 64, 2048, 2048, s8(0.008)), "y", "z"),
     ]), [0xb2b2_2f48, 0xb690_0b90];
-    g128_1c_b12_128x256 = matmul(1, 12, 128, 256, G128).module(), [];
-    nvfp4_1c_b12_640x256 = matmul(1, 12, 640, 256, NVFP4).module(), [];
-    silu_gate_nvfp4_1c_b12 = silu_gate(12, NVFP4), [];
-    experts_nvfp4_1c_3 = experts(1, 3, 0, NVFP4), [];
-    experts_nvfp4_4c_9 = experts(4, 9, 0, NVFP4), [];
-    experts_nvfp4_4c_8_1 = experts(4, 8, 1, NVFP4), [];
-    experts_g128_4c_8_1 = experts(4, 8, 1, G128), [];
-    echo_100 = Echo { times: 100 }.module(), [];
+    g128_1c_b12_128x256 = matmul(1, 12, 128, 256, G128).module(), [0x6435_2c7f];
+    nvfp4_1c_b12_640x256 = matmul(1, 12, 640, 256, NVFP4).module(), [0x1b0a_3fc3];
+    silu_gate_nvfp4_1c_b12 = silu_gate(12, NVFP4), [0xb694_8cb5];
+    experts_nvfp4_1c_3 = experts(1, 3, 0, NVFP4), [0x64ff_6113];
+    experts_nvfp4_4c_9 = experts(4, 9, 0, NVFP4), [0xc890_101d, 0x644b_1e9f];
+    experts_nvfp4_4c_8_1 = experts(4, 8, 1, NVFP4), [0x0bfc_5e5a, 0xa776_5aab];
+    experts_g128_4c_8_1 = experts(4, 8, 1, G128), [0x3b02_a5c4, 0xef06_547e];
+    echo_100 = Echo { times: 100 }.module(), [0x4736_4e55];
 }
 
 fn experts(cores: u32, experts: u32, shared: u32, format: Format) -> Result<Module, String> {
@@ -126,7 +126,7 @@ fn experts(cores: u32, experts: u32, shared: u32, format: Format) -> Result<Modu
         inner: 512,
         format,
         codes: None,
-        load_bytes: 1 << 17,
+        load_bytes: 1 << 18,
     };
     kernel.module()
 }
