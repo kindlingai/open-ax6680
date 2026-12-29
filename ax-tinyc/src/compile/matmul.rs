@@ -81,6 +81,14 @@ impl Format {
         };
         Some(Scales { element, group })
     }
+
+    /// Bytes of the scales for `inputs` channels of one output, in the parameters of a product.
+    pub(super) fn scale_bytes(&self, inputs: u32) -> u32 {
+        match self.scales() {
+            Some(scales) => MatMul::scale_row_bytes(scales, inputs),
+            None => size_of::<f32>() as u32,
+        }
+    }
 }
 
 fn bytes_of(element: ElementType) -> u32 {
@@ -101,20 +109,20 @@ pub struct MatMul {
 }
 
 /// Output channels of one CONV product. The array computes them together.
-const JOB_OUTPUTS: u32 = 128;
+pub(super) const JOB_OUTPUTS: u32 = 128;
 /// Output channels that one store writes: the results of two CONV units.
 const TILE_OUTPUTS: u32 = 2 * JOB_OUTPUTS;
 /// Input channels that one CONV weight bank holds.
 const BANK_INPUTS: u32 = 1536;
 /// Input channels of one weight line.
-const LINE_INPUTS: u32 = 64;
+pub(super) const LINE_INPUTS: u32 = 64;
 /// The CONV registers are known for passes of this many input channels or more.
-const MIN_PASS_INPUTS: u32 = 512;
+pub(super) const MIN_PASS_INPUTS: u32 = 512;
 /// Input channels of a pass with group scales, and of a row in the transpose of the scales. The
 /// last pass can have fewer channels, and then uses only the first scales of each row.
 const GROUP_PASS_INPUTS: u32 = 512;
 /// Rows that the batch field of the CONV registers can hold.
-const MAX_ROWS: u32 = 1 << 10;
+pub(super) const MAX_ROWS: u32 = 1 << 10;
 /// The array writes the partial sums of this many rows or more.
 const PARTIAL_ROWS: u32 = 8;
 /// Partial sum tensors for each CONV unit: one in use, and one for the next outputs.
@@ -122,8 +130,8 @@ const PARTIALS_PER_UNIT: u32 = 2;
 /// Output channels that one TENG job looks up.
 const LOOKUP_ROWS: u32 = 64;
 
-const DAU_UNITS: [EuId; 4] = [EuId::Dau0, EuId::Dau1, EuId::Dau2, EuId::Dau3];
-const CONV_UNITS: [EuId; 4] = [EuId::Conv3, EuId::Conv2, EuId::Conv1, EuId::Conv0];
+pub(super) const DAU_UNITS: [EuId; 4] = [EuId::Dau0, EuId::Dau1, EuId::Dau2, EuId::Dau3];
+pub(super) const CONV_UNITS: [EuId; 4] = [EuId::Conv3, EuId::Conv2, EuId::Conv1, EuId::Conv0];
 pub(super) const TENG_UNITS: [EuId; 4] = [EuId::Teng0, EuId::Teng1, EuId::Teng2, EuId::Teng3];
 pub(super) const SDMA_UNITS: [EuId; 2] = [EuId::Sdma1, EuId::Sdma0];
 
@@ -282,7 +290,7 @@ impl MatMul {
     }
 
     /// Zero offsets, then scales, for the channels of one CONV product.
-    fn params(scale: f32) -> Vec<u8> {
+    pub(super) fn params(scale: f32) -> Vec<u8> {
         let mut out = Vec::new();
         for value in [0.0, scale] {
             for _ in 0..JOB_OUTPUTS {
@@ -569,7 +577,11 @@ impl MatMul {
                     pass,
                     weights: Read {
                         tensor: bank.weights.id,
-                        view: self.weight_order(bank.weights.address + start / 2, width),
+                        view: weight_order(
+                            bank.weights.address + start / 2,
+                            self.weight_row_bytes(),
+                            width,
+                        ),
                     },
                     params,
                     input: Read {
@@ -953,35 +965,35 @@ impl MatMul {
             kernel.push(unit, Job::Lookup(job));
         }
     }
+}
 
-    /// The array takes one line of input channels for 16 output channels at a time.
-    fn weight_order(&self, address: u32, inputs: u32) -> View {
-        const GROUP: u32 = 16;
-        const LINE: u32 = BEAT_BYTES;
-        let row = self.weight_row_bytes();
-        View {
-            address,
-            line_bytes: LINE,
-            loops: vec![
-                Loop {
-                    stride: row,
-                    count: GROUP,
-                },
-                Loop {
-                    stride: LINE,
-                    count: inputs / LINE_INPUTS,
-                },
-                Loop {
-                    stride: row * GROUP,
-                    count: JOB_OUTPUTS / GROUP,
-                },
-            ],
-        }
+/// The array takes one line of input channels for 16 output channels at a time. `row` is the
+/// distance between output channels in bytes.
+pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
+    const GROUP: u32 = 16;
+    const LINE: u32 = BEAT_BYTES;
+    View {
+        address,
+        line_bytes: LINE,
+        loops: vec![
+            Loop {
+                stride: row,
+                count: GROUP,
+            },
+            Loop {
+                stride: LINE,
+                count: inputs / LINE_INPUTS,
+            },
+            Loop {
+                stride: row * GROUP,
+                count: JOB_OUTPUTS / GROUP,
+            },
+        ],
     }
 }
 
 /// Bytes of the partial sums of one product.
-fn partial_bytes(rows: u32) -> u32 {
+pub(super) fn partial_bytes(rows: u32) -> u32 {
     JOB_OUTPUTS * rows.next_multiple_of(PARTIAL_ROWS) * size_of::<f32>() as u32
 }
 

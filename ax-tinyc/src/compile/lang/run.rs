@@ -1,0 +1,780 @@
+//! Runs the statements of a kernel for each core, and collects its jobs.
+
+use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
+use super::value::{dense, Place, Slice, Value};
+use crate::asm::{Argument, ElementType, Module};
+use crate::compile::fused::{exchange, shared_regions};
+use crate::compile::kernel::{Kernel, TensorId, OCM_END, OCM_START};
+use crate::compile::matmul::Placed;
+use crate::compile::schedule::schedule;
+use crate::isa::EuId;
+use std::collections::{HashMap, HashSet};
+
+type Result<T> = std::result::Result<T, String>;
+
+/// A constant of the kernel in DRAM.
+#[derive(Clone, Debug)]
+pub(super) struct Constant {
+    pub data: Vec<u8>,
+    /// Position in the constants of the module.
+    pub start: u32,
+    /// The loaded tensor is this part of the data.
+    element: Element,
+    shape: Vec<u32>,
+}
+
+/// A parameter and its value for a set of definitions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub value: String,
+    /// The valid values, as text.
+    pub domain: String,
+}
+
+/// A kernel in the language.
+#[derive(Clone, Debug)]
+pub struct Source {
+    name: String,
+    statements: Vec<Stmt>,
+}
+
+/// Declarations that do not depend on the core.
+#[derive(Default)]
+struct Header {
+    cores: Option<u32>,
+    inputs: Vec<Argument>,
+    outputs: Vec<Argument>,
+    constants: Vec<Constant>,
+    params: Vec<Param>,
+}
+
+impl Source {
+    pub fn parse(source: &str) -> Result<Self> {
+        let (name, statements) = parse(source)?;
+        Ok(Self { name, statements })
+    }
+
+    fn header(&self, definitions: &[&str]) -> Result<Header> {
+        let definitions = parse_definitions(definitions)?;
+        let mut machine = Machine::new(&definitions, None, 0, Header::default());
+        machine.block(&self.statements)?;
+        for name in definitions.keys() {
+            if machine.header.params.iter().all(|p| p.name != *name) {
+                return Err(format!("the kernel has no parameter {name}"));
+            }
+        }
+        Ok(machine.header)
+    }
+
+    /// The parameters with their values. A definition has the form `name=value`.
+    pub fn params(&self, definitions: &[&str]) -> Result<Vec<Param>> {
+        Ok(self.header(definitions)?.params)
+    }
+
+    /// Compile the kernel. Each definition replaces the default value of a parameter.
+    pub fn module(&self, definitions: &[&str]) -> Result<Module> {
+        let header = self.header(definitions)?;
+        let cores = header.cores.unwrap_or(1);
+        let data = header.constants.iter().flat_map(|c| &c.data);
+        let mut module = Module {
+            name: self.name.clone(),
+            ocm: OCM_START..OCM_END,
+            inputs: header.inputs,
+            outputs: header.outputs,
+            shared: shared_regions(cores),
+            constants: data.copied().collect(),
+            cores: Vec::new(),
+        };
+        let definitions = parse_definitions(definitions)?;
+        for core in 0..cores {
+            let header = Header {
+                cores: Some(cores),
+                ..Header::default()
+            };
+            let mut machine = Machine::new(&definitions, Some(&module), core, header);
+            machine.block(&self.statements)?;
+            if machine.kernel.segments().is_empty() {
+                return Err("the kernel has no segment".into());
+            }
+            let core = schedule(&machine.kernel)?;
+            module.cores.push(core);
+        }
+        Ok(module)
+    }
+}
+
+fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
+    let mut out = HashMap::new();
+    for text in texts {
+        let bad = || format!("{text} is not <name>=<number>");
+        let (name, number) = text.split_once('=').ok_or_else(bad)?;
+        let value = match (number.parse(), number.parse()) {
+            (Ok(value), _) => Value::Int(value),
+            (_, Ok(value)) => Value::Float(value),
+            _ => return Err(bad()),
+        };
+        if out.insert(name.to_string(), value).is_some() {
+            return Err(format!("{name} is defined more than once"));
+        }
+    }
+    Ok(out)
+}
+
+/// The statements of one core, while they run.
+pub(super) struct Machine<'a> {
+    definitions: &'a HashMap<String, Value>,
+    /// None while the machine collects the header. Then segments do not run.
+    pub module: Option<&'a Module>,
+    core: u32,
+    header: Header,
+    pub kernel: Kernel,
+    /// Names, from the outermost block to the innermost block.
+    scopes: Vec<HashMap<String, Value>>,
+    in_segment: bool,
+    /// Byte offsets of DRAM tensors that this segment has loaded.
+    pub placed: HashMap<usize, Placed>,
+    /// Jobs without `on` that each kind of unit has in this segment.
+    pub turns: HashMap<&'static str, u32>,
+    groups: HashMap<String, (Vec<String>, Vec<Stmt>)>,
+    exchanges: u16,
+    /// The last exchange of this segment. Loads of outputs wait for it.
+    pub exchanged: Option<TensorId>,
+    /// Outputs that this segment has stored.
+    pub stored: HashSet<usize>,
+}
+
+fn element_of(element: Element) -> (ElementType, u32) {
+    match element {
+        Element::S4 | Element::Fp4 => (ElementType::U8, 2),
+        Element::Whole(element) => (element, 1),
+    }
+}
+
+fn number(value: &Value) -> Result<f64> {
+    match value {
+        Value::Int(value) => Ok(*value as f64),
+        Value::Float(value) => Ok(f64::from(*value)),
+        _ => Err(format!("expected a number, not {}", value.kind())),
+    }
+}
+
+fn number_text(value: &Value) -> Result<String> {
+    match value {
+        Value::Int(value) => Ok(value.to_string()),
+        Value::Float(value) => Ok(value.to_string()),
+        _ => Err(format!("expected a number, not {}", value.kind())),
+    }
+}
+
+fn binary(operator: &str, left: Value, right: Value) -> Result<Value> {
+    if let (Value::Int(a), Value::Int(b)) = (&left, &right) {
+        return binary_int(operator, *a, *b).map(Value::Int);
+    }
+    let (a, b) = (number(&left)? as f32, number(&right)? as f32);
+    let value = match operator {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" => a / b,
+        _ => return Err(format!("{operator} needs integers")),
+    };
+    Ok(Value::Float(value))
+}
+
+fn binary_int(operator: &str, a: i64, b: i64) -> Result<i64> {
+    let value = match operator {
+        "+" => a.checked_add(b),
+        "-" => a.checked_sub(b),
+        "*" => a.checked_mul(b),
+        "/" | "%" if b == 0 => return Err("a division by 0".into()),
+        "/" => a.checked_div_euclid(b),
+        "%" => a.checked_rem_euclid(b),
+        "<<" => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)),
+        "==" => Some(i64::from(a == b)),
+        "!=" => Some(i64::from(a != b)),
+        "<" => Some(i64::from(a < b)),
+        "<=" => Some(i64::from(a <= b)),
+        ">" => Some(i64::from(a > b)),
+        ">=" => Some(i64::from(a >= b)),
+        "&&" => Some(i64::from(a != 0 && b != 0)),
+        "||" => Some(i64::from(a != 0 || b != 0)),
+        _ => return Err(format!("unknown operator {operator}")),
+    };
+    value.ok_or_else(|| format!("{a} {operator} {b} is too large"))
+}
+
+fn call(name: &str, arguments: &[i64]) -> Result<i64> {
+    match (name, arguments) {
+        ("min", [first, rest @ ..]) => Ok(rest.iter().fold(*first, |a, b| a.min(*b))),
+        ("max", [first, rest @ ..]) => Ok(rest.iter().fold(*first, |a, b| a.max(*b))),
+        ("div_ceil", [a, b]) => {
+            let up = binary_int("+", *a, b - 1)?;
+            binary_int("/", up, *b)
+        }
+        _ => Err(format!(
+            "no function {name} has {} arguments",
+            arguments.len()
+        )),
+    }
+}
+
+impl<'a> Machine<'a> {
+    fn new(
+        definitions: &'a HashMap<String, Value>,
+        module: Option<&'a Module>,
+        core: u32,
+        header: Header,
+    ) -> Self {
+        Self {
+            definitions,
+            module,
+            core,
+            header,
+            kernel: Kernel::default(),
+            scopes: vec![HashMap::new()],
+            in_segment: false,
+            placed: HashMap::new(),
+            turns: HashMap::new(),
+            groups: HashMap::new(),
+            exchanges: 0,
+            exchanged: None,
+            stored: HashSet::new(),
+        }
+    }
+
+    pub fn cores(&self) -> u32 {
+        self.header.cores.unwrap_or(1)
+    }
+
+    pub fn constant(&self, index: usize) -> &Constant {
+        &self.header.constants[index]
+    }
+
+    pub fn argument_name(&self, index: usize) -> &str {
+        let mut all = self.header.inputs.iter().chain(&self.header.outputs);
+        all.nth(index).map_or("", |a| &a.name)
+    }
+
+    fn find(&self, name: &str) -> Option<&Value> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    /// Define a name in the innermost block, or in the outermost block.
+    fn define(&mut self, name: &str, value: Value, everywhere: bool) -> Result<()> {
+        let builtin = ["core", "cores", "free"];
+        let scope = match everywhere {
+            true => self.scopes.first_mut(),
+            false => self.scopes.last_mut(),
+        };
+        let scope = scope.ok_or("no block is open")?;
+        let is_tensor = matches!(value, Value::Tensor(_));
+        let replaces = scope.insert(name.into(), value);
+        // Only a tensor can have a new value.
+        let same_kind = is_tensor && matches!(replaces, Some(Value::Tensor(_)));
+        if builtin.contains(&name) || (replaces.is_some() && !same_kind) {
+            return Err(format!("the name {name} is in use"));
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, statements: &[Stmt]) -> Result<()> {
+        for statement in statements {
+            self.statement(&statement.kind).map_err(|e| {
+                // The innermost statement gives the line.
+                match e.starts_with("line ") {
+                    true => e,
+                    false => format!("line {}: {e}", statement.line),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn inner_block(&mut self, statements: &[Stmt]) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        let result = self.block(statements);
+        self.scopes.pop();
+        result
+    }
+
+    fn only_in_segment(&self, expected: bool) -> Result<()> {
+        match (expected, self.in_segment) {
+            (true, false) => Err("this statement must be in a segment".into()),
+            (false, true) => Err("this statement must not be in a segment".into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn statement(&mut self, statement: &StmtKind) -> Result<()> {
+        let in_segment = matches!(
+            statement,
+            StmtKind::Define { .. }
+                | StmtKind::Write { .. }
+                | StmtKind::Exchange
+                | StmtKind::Buffer { .. }
+        );
+        let any = matches!(
+            statement,
+            StmtKind::Let(..)
+                | StmtKind::Assert(..)
+                | StmtKind::For { .. }
+                | StmtKind::If { .. }
+                | StmtKind::Run { .. }
+        );
+        if !any {
+            self.only_in_segment(in_segment)?;
+        }
+        match statement {
+            StmtKind::Param {
+                name,
+                default,
+                domain,
+            } => self.param(name, default, domain),
+            StmtKind::Let(name, value) => {
+                let value = self.eval(value)?;
+                if let Value::Array(_) = value {
+                    return Err("an array of tensors can have only one name".into());
+                }
+                self.define(name, value, false)
+            }
+            StmtKind::Assert(test, text) => match self.eval(test)?.int()? {
+                0 => Err(text.clone()),
+                _ => Ok(()),
+            },
+            StmtKind::Cores(count) => {
+                let count = self.eval(count)?.size()?;
+                // The container format is known for these two only.
+                if count != 1 && count != 4 {
+                    return Err(format!("{count} cores are not supported: use 1 or 4"));
+                }
+                self.header.cores = Some(count);
+                Ok(())
+            }
+            StmtKind::Const {
+                name,
+                function,
+                operands,
+            } => self.define_constant(name, function, operands),
+            StmtKind::Argument {
+                input,
+                name,
+                index,
+                shape,
+            } => self.argument(*input, name, index.as_ref(), shape),
+            StmtKind::Segment(body) => self.segment(body),
+            StmtKind::For { name, range, body } => {
+                let Value::Range(start, end) = self.eval(range)? else {
+                    return Err("expected a range after in".into());
+                };
+                for value in start..end {
+                    self.scopes.push(HashMap::new());
+                    let result = self
+                        .define(name, Value::Int(value), false)
+                        .and_then(|()| self.block(body));
+                    self.scopes.pop();
+                    result?;
+                }
+                Ok(())
+            }
+            StmtKind::If { test, then, other } => match self.eval(test)?.int()? {
+                0 => self.inner_block(other),
+                _ => self.inner_block(then),
+            },
+            StmtKind::Buffer {
+                keep,
+                name,
+                count,
+                shape,
+            } => {
+                let count = count.as_ref().map(|c| self.eval(c)?.size()).transpose()?;
+                let sizes = self.shape(shape)?;
+                let mut tensor = || self.allocate(shape.element, &sizes, *keep);
+                let value = match count {
+                    None => Value::Tensor(tensor()?),
+                    Some(0) => return Err("an array needs one tensor or more".into()),
+                    Some(count) => {
+                        let tensors = (0..count).map(|_| tensor().map(Some));
+                        Value::Array(tensors.collect::<Result<_>>()?)
+                    }
+                };
+                self.define(name, value, *keep)
+            }
+            StmtKind::Define { keep, name, value } => {
+                let result = self.job_result(value, *keep)?;
+                self.define(name, Value::Tensor(result), *keep)
+            }
+            StmtKind::Write { target, value } => {
+                let target = self.eval(target)?.tensor()?;
+                let ExprKind::Job(job) = &value.kind else {
+                    return Err("only a job can write a tensor".into());
+                };
+                self.job(job, Some(target), false)?;
+                Ok(())
+            }
+            StmtKind::Exchange => self.exchange(),
+            StmtKind::Group {
+                name,
+                operands,
+                body,
+            } => {
+                let group = (operands.clone(), body.clone());
+                match self.groups.insert(name.clone(), group) {
+                    Some(_) => Err(format!("the name {name} is in use")),
+                    None => Ok(()),
+                }
+            }
+            StmtKind::Run { name, operands } => self.run_group(name, operands),
+        }
+    }
+
+    /// Run a group. It can use its arguments and the names in the outermost block.
+    fn run_group(&mut self, name: &str, operands: &[Expr]) -> Result<()> {
+        let group = self.groups.get(name).cloned();
+        let (names, body) = group.ok_or_else(|| format!("no group has the name {name}"))?;
+        if names.len() != operands.len() {
+            return Err(format!("{name} needs {} arguments", names.len()));
+        }
+        let mut arguments = HashMap::new();
+        for (name, operand) in names.into_iter().zip(operands) {
+            arguments.insert(name, self.eval(operand)?);
+        }
+        let outer = self.scopes.split_off(1);
+        self.scopes.push(arguments);
+        let result = self.block(&body);
+        self.scopes.truncate(1);
+        self.scopes.extend(outer);
+        result.map_err(|e| format!("{e}, in {name}"))
+    }
+
+    fn param(&mut self, name: &str, default: &Expr, domain: &Domain) -> Result<()> {
+        let default = self.eval(default)?;
+        let value = match (&default, self.definitions.get(name)) {
+            (_, None) => default,
+            (Value::Float(_), Some(value)) => Value::Float(number(value)? as f32),
+            (_, Some(value)) => Value::Int(value.int()?),
+        };
+        let wrong = |domain: &str| {
+            let value = number_text(&value)?;
+            Err(format!("{name} = {value} is not valid: {name} is {domain}"))
+        };
+        let text = match domain {
+            Domain::Any => "any number".into(),
+            Domain::List(values) => {
+                let values: Result<Vec<Value>> = values.iter().map(|v| self.eval(v)).collect();
+                let texts: Result<Vec<String>> = values?.iter().map(number_text).collect();
+                let texts = texts?;
+                let text = texts.join(" or ");
+                if !texts.contains(&number_text(&value)?) {
+                    return wrong(&text);
+                }
+                text
+            }
+            Domain::Range { least, most, step } => {
+                let (least, most) = (self.eval(least)?, self.eval(most)?);
+                let mut text = format!("{} to {}", number_text(&least)?, number_text(&most)?);
+                let step = step.as_ref().map(|s| self.eval(s)?.int()).transpose()?;
+                let mut valid = (number(&least)?..=number(&most)?).contains(&number(&value)?);
+                if let Some(step) = step {
+                    text += &format!(", in steps of {step}");
+                    let from_least = value.int()? - least.int()?;
+                    valid &= binary_int("%", from_least, step)? == 0;
+                }
+                if !valid {
+                    return wrong(&text);
+                }
+                text
+            }
+        };
+        self.header.params.push(Param {
+            name: name.into(),
+            value: number_text(&value)?,
+            domain: text,
+        });
+        self.define(name, value, true)
+    }
+
+    fn define_constant(&mut self, name: &str, function: &str, operands: &[Expr]) -> Result<()> {
+        let mut numbers = Vec::new();
+        for operand in operands {
+            numbers.push(number(&self.eval(operand)?)? as f32);
+        }
+        let (data, element, shape) = super::jobs::constant(function, &numbers)?;
+        let constants = &mut self.header.constants;
+        let start = constants.iter().map(|c| c.data.len() as u32).sum();
+        constants.push(Constant {
+            data,
+            start,
+            element,
+            shape: shape.clone(),
+        });
+        let slice = Slice {
+            place: Place::Constant(constants.len() - 1),
+            element,
+            start_bits: 0,
+            dims: dense(element, &shape),
+        };
+        self.define(name, Value::Tensor(slice), true)
+    }
+
+    fn argument(
+        &mut self,
+        input: bool,
+        name: &str,
+        index: Option<&Expr>,
+        shape: &Type,
+    ) -> Result<()> {
+        let sizes = self.shape(shape)?;
+        let index = index.map(|i| self.eval(i)?.size()).transpose()?;
+        let full_name = match index {
+            Some(index) => format!("{name}{index}"),
+            None => name.into(),
+        };
+        if input && !self.header.outputs.is_empty() {
+            return Err("all inputs must be before the outputs".into());
+        }
+        let (element, in_one) = element_of(shape.element);
+        let mut container = sizes.clone();
+        let last = container.last_mut().ok_or("a tensor needs a size")?;
+        if !last.is_multiple_of(in_one) {
+            return Err("a row of 4-bit elements must have full bytes".into());
+        }
+        *last /= in_one;
+        let arguments = match input {
+            true => &mut self.header.inputs,
+            false => &mut self.header.outputs,
+        };
+        arguments.push(Argument {
+            name: full_name,
+            element,
+            shape: container,
+        });
+        let place = self.header.inputs.len() + self.header.outputs.len() - 1;
+        let slice = Slice {
+            place: Place::Dram(place),
+            element: shape.element,
+            start_bits: 0,
+            dims: dense(shape.element, &sizes),
+        };
+        let Some(index) = index else {
+            return self.define(name, Value::Tensor(slice), true);
+        };
+        if self.find(name).is_none() {
+            self.define(name, Value::Array(Vec::new()), true)?;
+        }
+        let array = self
+            .scopes
+            .first_mut()
+            .and_then(|scope| scope.get_mut(name));
+        let Some(Value::Array(tensors)) = array else {
+            return Err(format!("the name {name} is in use"));
+        };
+        let index = index as usize;
+        if tensors.len() <= index {
+            tensors.resize(index + 1, None);
+        }
+        match tensors[index].replace(slice) {
+            Some(_) => Err(format!("{name}[{index}] occurs more than once")),
+            None => Ok(()),
+        }
+    }
+
+    fn segment(&mut self, body: &[Stmt]) -> Result<()> {
+        if self.module.is_none() {
+            return Ok(());
+        }
+        self.kernel.next_segment();
+        self.in_segment = true;
+        self.placed.clear();
+        self.turns.clear();
+        self.exchanged = None;
+        self.stored.clear();
+        let result = self.inner_block(body);
+        self.in_segment = false;
+        result
+    }
+
+    fn exchange(&mut self) -> Result<()> {
+        let module = self.module.ok_or("an exchange must be in a segment")?;
+        let cores = self.cores();
+        if cores == 1 {
+            return Err("a kernel with one core has no exchange".into());
+        }
+        if !self.stored.is_empty() || self.exchanged.is_some() {
+            return Err("an exchange must be before the stores of its segment".into());
+        }
+        self.exchanges += 1;
+        let done = exchange(&mut self.kernel, module, self.core, cores, self.exchanges)?;
+        self.exchanged = Some(done);
+        Ok(())
+    }
+
+    pub fn allocate(&mut self, element: Element, shape: &[u32], keep: bool) -> Result<Slice> {
+        let elements: u32 = shape.iter().product();
+        let bits = elements * element.bits();
+        if bits == 0 || !bits.is_multiple_of(8) {
+            return Err("a tensor must have one full byte or more".into());
+        }
+        let tensor = match keep {
+            true => self.kernel.kept_tensor(bits / 8)?,
+            false => self.kernel.tensor(bits / 8)?,
+        };
+        Ok(Slice {
+            place: Place::Ocm(tensor.id),
+            element,
+            start_bits: u64::from(tensor.address) * 8,
+            dims: dense(element, shape),
+        })
+    }
+
+    fn shape(&mut self, shape: &Type) -> Result<Vec<u32>> {
+        let sizes = shape.shape.iter().map(|size| self.eval(size)?.size());
+        let sizes = sizes.collect::<Result<Vec<u32>>>()?;
+        let bits = sizes
+            .iter()
+            .try_fold(shape.element.bits(), |all, &n| all.checked_mul(n));
+        if sizes.is_empty() || bits.is_none_or(|bits| bits == 0) {
+            return Err("a tensor needs a size from 1 byte to 512 MB".into());
+        }
+        Ok(sizes)
+    }
+
+    /// The tensor that a job makes, or a tensor that exists.
+    pub fn operand(&mut self, value: &Expr) -> Result<Slice> {
+        match value.kind {
+            ExprKind::Job(_) => self.job_result(value, false),
+            _ => self.eval(value)?.tensor(),
+        }
+    }
+
+    fn job_result(&mut self, value: &Expr, keep: bool) -> Result<Slice> {
+        let ExprKind::Job(job) = &value.kind else {
+            return Err("only a job makes a tensor: use let for other values".into());
+        };
+        self.job(job, None, keep)
+    }
+
+    pub fn eval(&mut self, expr: &Expr) -> Result<Value> {
+        match &expr.kind {
+            ExprKind::Int(value) => Ok(Value::Int(*value)),
+            ExprKind::Float(value) => Ok(Value::Float(*value)),
+            ExprKind::Name(name) => match name.as_str() {
+                "core" => Ok(Value::Int(self.core.into())),
+                "cores" => Ok(Value::Int(self.cores().into())),
+                "free" => {
+                    self.only_in_segment(true)?;
+                    Ok(Value::Int(self.kernel.free_bytes().into()))
+                }
+                _ => {
+                    let value = self.find(name).cloned();
+                    value.ok_or_else(|| format!("no value has the name {name}"))
+                }
+            },
+            ExprKind::Negative(value) => {
+                let value = self.eval(value)?;
+                binary("-", Value::Int(0), value)
+            }
+            ExprKind::Binary(operator, left, right) => {
+                let (left, right) = (self.eval(left)?, self.eval(right)?);
+                binary(operator, left, right)
+            }
+            ExprKind::Range(start, end) => Ok(Value::Range(
+                self.eval(start)?.int()?,
+                self.eval(end)?.int()?,
+            )),
+            ExprKind::Span(start, length) => {
+                let start = self.eval(start)?.int()?;
+                let length = self.eval(length)?.int()?;
+                Ok(Value::Range(start, binary_int("+", start, length)?))
+            }
+            ExprKind::Call(name, arguments) => {
+                let values = arguments.iter().map(|a| self.eval(a)?.int());
+                let values = values.collect::<Result<Vec<i64>>>()?;
+                call(name, &values).map(Value::Int)
+            }
+            ExprKind::Bytes(shape) => {
+                let elements: u32 = self.shape(shape)?.iter().product();
+                Ok(Value::Int(
+                    (elements * shape.element.bits()).div_ceil(8).into(),
+                ))
+            }
+            ExprKind::Index(value, items) => {
+                let value = self.eval(value)?;
+                self.index(value, items)
+            }
+            ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op)),
+        }
+    }
+
+    fn index(&mut self, value: Value, items: &[Item]) -> Result<Value> {
+        let (mut slice, items) = match value {
+            Value::Tensor(slice) => (slice, items),
+            Value::Array(tensors) => {
+                let [Item::At(index), items @ ..] = items else {
+                    return Err("an array needs the number of a tensor first".into());
+                };
+                let index = self.eval(index)?.size()? as usize;
+                let tensor = tensors.get(index).cloned().flatten();
+                let count = tensors.len();
+                let tensor =
+                    tensor.ok_or_else(|| format!("no tensor {index} in an array of {count}"))?;
+                (tensor, items)
+            }
+            other => return Err(format!("{} has no parts", other.kind())),
+        };
+        if items.len() > slice.dims.len() {
+            return Err(format!("the tensor has {} dimensions", slice.dims.len()));
+        }
+        let mut dims = Vec::new();
+        for (at, dim) in slice.dims.iter().enumerate() {
+            let all = i64::from(dim.count);
+            let position = match items.get(at) {
+                None | Some(Item::All) => Value::Range(0, all),
+                Some(Item::At(value)) => self.eval(value)?,
+                Some(Item::From(start)) => Value::Range(self.eval(start)?.int()?, all),
+                Some(Item::To(end)) => Value::Range(0, self.eval(end)?.int()?),
+            };
+            let (start, end) = match position {
+                Value::Int(at) => (at, at + 1),
+                Value::Range(start, end) => (start, end),
+                other => return Err(format!("{} is not a position", other.kind())),
+            };
+            if start < 0 || start >= end || end > all {
+                return Err(format!("{start}..{end} is not in 0..{all}"));
+            }
+            slice.start_bits += start as u64 * u64::from(dim.stride_bits);
+            if let Value::Range(..) = position {
+                let count = (end - start) as u32;
+                dims.push(super::value::Dim { count, ..*dim });
+            }
+        }
+        slice.dims = dims;
+        Ok(Value::Tensor(slice))
+    }
+
+    /// The unit for a job: the one after `on`, or the next of its kind.
+    pub fn unit(
+        &mut self,
+        kind: &'static str,
+        units: &[EuId],
+        on: Option<&(String, Box<Expr>)>,
+    ) -> Result<EuId> {
+        if let Some((name, index)) = on {
+            let index = self.eval(index)?.int()?;
+            let full_name = format!("{name}{index}");
+            let unit = units.iter().find(|u| u.name() == full_name);
+            return unit
+                .copied()
+                .ok_or_else(|| format!("{name}[{index}] cannot run this job"));
+        }
+        let turn = self.turns.entry(kind).or_insert(0);
+        let unit = crate::compile::matmul::pick(units, *turn);
+        *turn += 1;
+        Ok(unit)
+    }
+
+    pub fn constant_type(&self, index: usize) -> (Element, Vec<u32>) {
+        let constant = self.constant(index);
+        (constant.element, constant.shape.clone())
+    }
+}
