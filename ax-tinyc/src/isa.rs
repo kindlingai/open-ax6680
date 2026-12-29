@@ -22,6 +22,38 @@ pub enum Opcode {
     Semaphore = 175,
 }
 
+/// Fields of one decoded instruction word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    Nop,
+    Ldi { eu: u8, addr: u8, value: u32 },
+    Sync(SyncOp),
+    Wait { disable: u8 },
+    Sleep { cycles_m1: u32 },
+    Jump,
+    BranchZ,
+    Ldm { gpr_start: u8, base_gpr: u8, count_m1: u8, offset_4b: u32, wr_start_en: bool },
+    Mv { eu: u8, gpr_start: u8, addr: u8, count_m1: u8, wr_en: u32 },
+    Interrupt,
+    WaitAuth { eus: u16 },
+    Add { kind: u8, gpr_x: u8, gpr_y: u8, imm: u32 },
+    Stm,
+    Exit,
+    Barrier,
+    Semaphore,
+}
+
+/// A write to a sync register (`wait == false`) or a wait on one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncOp {
+    pub wait: bool,
+    pub group: u8,
+    pub reg: u16,
+    pub value: u16,
+    pub addr_base_gpr: u8,
+    pub value_from_gpr: bool,
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EuId {
@@ -88,6 +120,54 @@ pub struct Inst(pub u64);
 impl Inst {
     pub fn to_le_bytes(self) -> [u8; 8] {
         self.0.to_le_bytes()
+    }
+
+    pub fn decode(self) -> Result<Decoded, String> {
+        let get = |shift: u32, width: u32| (self.0 >> shift) & ((1u64 << width) - 1);
+        let high = (self.0 >> 32) as u32;
+        Ok(match get(0, 8) {
+            0 => Decoded::Nop,
+            161 => Decoded::Ldi { eu: get(8, 5) as u8, addr: get(16, 8) as u8, value: high },
+            162 => Decoded::Sync(SyncOp {
+                wait: get(8, 1) == 1,
+                group: get(41, 1) as u8,
+                reg: get(32, 9) as u16,
+                value: get(48, 16) as u16,
+                addr_base_gpr: get(24, 6) as u8,
+                value_from_gpr: get(22, 1) == 1,
+            }),
+            163 => Decoded::Wait { disable: get(8, 8) as u8 },
+            164 => Decoded::Sleep { cycles_m1: high },
+            165 => Decoded::Jump,
+            166 => Decoded::BranchZ,
+            167 => Decoded::Ldm {
+                gpr_start: get(24, 6) as u8,
+                base_gpr: get(15, 6) as u8,
+                count_m1: get(8, 6) as u8,
+                offset_4b: high,
+                wr_start_en: get(23, 1) == 1,
+            },
+            168 => Decoded::Mv {
+                eu: get(8, 5) as u8,
+                gpr_start: get(26, 6) as u8,
+                addr: get(18, 8) as u8,
+                count_m1: get(13, 5) as u8,
+                wr_en: high,
+            },
+            169 => Decoded::Interrupt,
+            170 => Decoded::WaitAuth { eus: get(8, 16) as u16 },
+            171 => Decoded::Add {
+                kind: get(8, 2) as u8,
+                gpr_x: get(24, 6) as u8,
+                gpr_y: get(15, 6) as u8,
+                imm: high,
+            },
+            172 => Decoded::Stm,
+            173 => Decoded::Exit,
+            174 => Decoded::Barrier,
+            175 => Decoded::Semaphore,
+            op => return Err(format!("unknown opcode {op} in word {:#018x}", self.0)),
+        })
     }
 
     pub fn nop() -> Self {

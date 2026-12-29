@@ -4,9 +4,8 @@
 pub mod svg;
 
 use ax_tinyc::{
-    axmodel::{extract_weight_lut_writes, find_core_streams},
+    axmodel::{core_programs, extract_weight_lut_writes, find_core_streams},
     isa::Opcode,
-    lz,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -368,38 +367,27 @@ pub fn summarize_axmodel(axmodel: &[u8]) -> Result<ModelIsaSummary, String> {
     let mut total_lut_sites = 0usize;
 
     for core in cores {
-        let start = core.file_offset;
-        let comp = &axmodel[start..start + core.tail_wait];
-        let mut comp_len = comp.len();
-        while comp_len > 0 && comp[comp_len - 1] == 0 {
-            comp_len -= 1;
-        }
-        let decomp = lz::decompress_padded(comp)?;
         let mut hist = IsaHistogram::default();
-        let mut off = 0usize;
-        while off + 8 <= decomp.len() {
-            let word = u64::from_le_bytes([
-                decomp[off],
-                decomp[off + 1],
-                decomp[off + 2],
-                decomp[off + 3],
-                decomp[off + 4],
-                decomp[off + 5],
-                decomp[off + 6],
-                decomp[off + 7],
-            ]);
-            hist.record_word(word);
-            off += 8;
+        let mut compressed_bytes = 0usize;
+        let mut decompressed_bytes = 0usize;
+        for program in core_programs(axmodel, &core)? {
+            for chunk in &program.chunks {
+                compressed_bytes += chunk.compressed_len;
+                decompressed_bytes += chunk.raw.len();
+                for word in chunk.raw.chunks_exact(8) {
+                    hist.record_word(u64::from_le_bytes(word.try_into().expect("8 bytes")));
+                }
+            }
         }
         let lut_sites = lut_counts.get(&core.core_index).copied().unwrap_or(0);
         totals.add_assign(&hist);
-        total_compressed_bytes += comp_len;
-        total_decompressed_bytes += decomp.len();
+        total_compressed_bytes += compressed_bytes;
+        total_decompressed_bytes += decompressed_bytes;
         total_lut_sites += lut_sites;
         core_summaries.push(CoreIsaSummary {
             core_index: core.core_index,
-            compressed_bytes: comp_len,
-            decompressed_bytes: decomp.len(),
+            compressed_bytes,
+            decompressed_bytes,
             lut_sites,
             hist,
         });
