@@ -44,12 +44,8 @@ def split_down(xs, part) {
     split_product(xs, down, down_scales, first, mix_inputs, part, rank)
 }
 
-# The second part of the mix, after all cores have their part of the product with `down`. The
-# channels of this core for stream `s` are in columns[:, s * stride + offset..+mix_width].
-def mix_up(columns, stride, offset, factors, part, up_w, up_s) {
-    silu_table = load silu
-    sigmoid_table = load sigmoid
-    divisor = load mean
+# d = silu(the scaled product with `down`), after all cores have their part of the product.
+def mix_middle(d, factors, part) {
     buffer total bf16[batch, rank]
     if cores == 1 {
         total[:] = teng.mul(part, factors[0, 0]) on teng[0]
@@ -58,8 +54,14 @@ def mix_up(columns, stride, offset, factors, part, up_w, up_s) {
         sum_cores(sum, parts, batch, rank)
         total[:] = teng.mul(sum, factors[0, 0]) on teng[0]
     }
-    d = teng.silu(silu_table, total) on teng[0]
+    silu_table = load silu
+    d[:] = teng.silu(silu_table, total) on teng[0]
+}
 
+# The second part of the mix. The channels of this core for stream `s` are in
+# columns[:, s * stride + offset..+mix_width].
+def mix_up(columns, stride, offset, factors, d, sigmoid_table, up_w, up_s) {
+    divisor = load mean
     buffer mixed[streams] bf16[batch, mix_width]
     for s in 0..streams {
         buffer gate_in bf16[batch, mix_width]
@@ -79,10 +81,14 @@ def mix_up(columns, stride, offset, factors, part, up_w, up_s) {
         }
     }
     out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
-    y[:, core * mix_width..+mix_width] = store out
+    # An SDMA unit runs its jobs in order. A store before the loads of `router` stops them until
+    # `out` is complete.
     if routes > 0 {
         buffer routed bf16[batch, routes]
         split_product(out, router, router_scales, core * mix_width, mix_width, routed, routes)
+        y[:, core * mix_width..+mix_width] = store out
         scores[core, :] = store routed
+    } else {
+        y[:, core * mix_width..+mix_width] = store out
     }
 }

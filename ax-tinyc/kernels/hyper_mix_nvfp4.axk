@@ -41,5 +41,8 @@ segment {
     if cores > 1 {
         exchange
     }
-    mix_up(xs, hidden, core * mix_width, factors, part, up_w, up_s)
+    buffer d bf16[batch, rank]
+    mix_middle(d, factors, part)
+    sigmoid_table = load sigmoid
+    mix_up(xs, hidden, core * mix_width, factors, d, sigmoid_table, up_w, up_s)
 }
