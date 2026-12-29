@@ -1,5 +1,5 @@
 [package]
-name = "open-ax6680-sim"
+name = "open-ax8860-sim"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,4 +16,4 @@ name = "ax-sim"
 path = "src/main.rs"
 
 [dependencies]
-open-ax6680-tinyc.workspace = true
+open-ax8860-tinyc.workspace = true

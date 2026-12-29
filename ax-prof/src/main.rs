@@ -1,4 +1,4 @@
-//! CLI for AX6680/AX8860P `/proc/ax_proc/npu/top_detail` profiling vs `.axmodel` ISA analysis.
+//! CLI for AX8860P `/proc/ax_proc/npu/top_detail` profiling vs `.axmodel` ISA analysis.
 
 use ax_prof::{
     format_correlation_report, format_isa_report, format_profile_report, parse_top_detail,

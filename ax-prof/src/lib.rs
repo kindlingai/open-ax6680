@@ -1,4 +1,4 @@
-//! AX6680/AX8860P hardware NPU profiler (`/proc/ax_proc/npu/top_detail`) and
+//! AX8860P hardware NPU profiler (`/proc/ax_proc/npu/top_detail`) and
 //! Neutron v7 `.axmodel` ISA histogram/correlation library.
 
 pub mod svg;
