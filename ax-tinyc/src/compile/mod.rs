@@ -1,5 +1,6 @@
 //! Generates assembly modules for the AX8860P from kernel descriptions.
 
+mod echo;
 mod experts;
 mod function;
 mod fused;
@@ -9,6 +10,7 @@ mod schedule;
 mod stream;
 mod vector;
 
+pub use echo::Echo;
 pub use experts::Experts;
 pub use fused::{Activation, Fused, Stage};
 pub use matmul::{CodeTable, FloatType, Format, MatMul};

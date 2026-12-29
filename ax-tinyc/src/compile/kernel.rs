@@ -224,11 +224,20 @@ pub struct Exchange {
     pub done: TensorId,
 }
 
+/// Repeats all segments of a kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Repeat {
+    pub times: u32,
+    /// OCM address of a 32-bit value that a job writes. The kernel stops when it is 0.
+    pub run: u32,
+}
+
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
     /// Jobs with their units. The order must be valid for execution one by one.
     segments: Vec<Vec<(EuId, Job)>>,
+    pub repeat: Option<Repeat>,
     tensors: usize,
     small_used: u32,
     main_used: u32,
