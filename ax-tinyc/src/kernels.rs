@@ -10,6 +10,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("recurrent_state_bf16.axk", RECURRENT_STATE_BF16),
     ("causal_conv_heads_bf16.axk", CAUSAL_CONV_HEADS_BF16),
     ("recurrent_solve_bf16.axk", RECURRENT_SOLVE_BF16),
+    ("full_attention_bf16.axk", FULL_ATTENTION_BF16),
     ("experts_nvfp4.axk", EXPERTS_NVFP4),
     ("expert_slots_nvfp4.axk", EXPERT_SLOTS_NVFP4),
     ("hyper_mix_nvfp4.axk", HYPER_MIX_NVFP4),
@@ -25,6 +26,8 @@ pub const PRODUCT_NVFP4: &str = include_str!("../kernels/product_nvfp4.axk");
 pub const RECURRENT_STATE_BF16: &str = include_str!("../kernels/recurrent_state_bf16.axk");
 /// The results of linear attention for a batch of rows, from the products with the state.
 pub const RECURRENT_SOLVE_BF16: &str = include_str!("../kernels/recurrent_solve_bf16.axk");
+/// Causal attention with a cache of keys and values. It must be in a resident block.
+pub const FULL_ATTENTION_BF16: &str = include_str!("../kernels/full_attention_bf16.axk");
 /// The convolution, SiLU and norm of the inputs of linear attention.
 pub const CAUSAL_CONV_HEADS_BF16: &str = include_str!("../kernels/causal_conv_heads_bf16.axk");
 /// The sums of gated experts, with different experts for each row. It must be in a resident block.
