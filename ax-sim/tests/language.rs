@@ -1,8 +1,11 @@
 //! Kernels in the kernel language.
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{write_axmodel, Module};
+use ax_tinyc::axmodel::{core_programs, find_core_streams};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
+use ax_tinyc::isa::Decoded;
 use ax_tinyc::kernels::{ECHO, EXPERT_SLOTS_NVFP4, MATMUL_NVFP4, QWEN4_RESIDENT};
+use std::collections::HashSet;
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
 
@@ -160,7 +163,24 @@ fn a_when_can_be_in_another_when() {
         );
     let module = Source::parse(&source).expect("a source");
     let module = module.module(&[]).expect("a module");
-    write_axmodel(&module).expect("a kernel");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+
+    // The other program of the core can read a register until the next barrier.
+    for core in find_core_streams(&axmodel).expect("the cores") {
+        for program in core_programs(&axmodel, &core).expect("the programs") {
+            let mut tested = HashSet::new();
+            for inst in program.insts {
+                match inst {
+                    Decoded::Barrier => tested.clear(),
+                    Decoded::BranchZ { gpr, .. } => {
+                        tested.insert(gpr);
+                    }
+                    Decoded::Ldm { gpr_start, .. } => assert!(!tested.contains(&gpr_start)),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[test]
