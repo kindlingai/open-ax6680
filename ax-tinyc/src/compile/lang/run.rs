@@ -148,23 +148,26 @@ impl Source {
         let header = self.header(definitions)?;
         let cores = header.cores.unwrap_or(1);
         let commands = header.commands;
-        let data = header.constants.iter().flat_map(|c| &c.data);
+        let mut constants = header.constants;
         let mut module = Module {
             name: self.name.clone(),
             ocm: OCM_START..OCM_END,
             inputs: header.inputs,
             outputs: header.outputs,
             shared: shared_regions(exchange_registers(cores)),
-            constants: data.copied().collect(),
+            constants: constant_bytes(&constants),
             fixed: Vec::new(),
             pointers: None,
             link: None,
             cores: Vec::new(),
         };
         let definitions = parse_definitions(definitions)?;
+        let mut kernels = Vec::new();
         for core in 0..cores {
+            // All cores use one table, so each core starts with the constants before it.
             let header = Header {
                 cores: Some(cores),
+                constants,
                 ..Header::default()
             };
             let mut machine = Machine::new(
@@ -179,11 +182,21 @@ impl Source {
             if machine.kernel.segments().is_empty() {
                 return Err("the kernel has no segment".into());
             }
-            let core = schedule(&module, &machine.kernel)?;
+            constants = machine.header.constants;
+            kernels.push(machine.kernel);
+        }
+        module.constants = constant_bytes(&constants);
+        for kernel in &kernels {
+            let core = schedule(&module, kernel)?;
             module.cores.push(core);
         }
         Ok(module)
     }
+}
+
+fn constant_bytes(constants: &[Constant]) -> Vec<u8> {
+    let data = constants.iter().flat_map(|c| &c.data);
+    data.copied().collect()
 }
 
 fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
