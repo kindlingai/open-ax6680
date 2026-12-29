@@ -2,6 +2,9 @@
 #   d = silu(scales[0] * (x * down))
 #   y = mean over streams of x * sigmoid(scales[1] * (d * up))
 # Each core has a part of the inputs of `down`, and a part of the channels of `y`.
+#
+# With `routes`, the kernel also calculates y * router. Each core gives the sums of its part of
+# the channels, and the host adds the rows of `scores`.
 kernel hyper_mix_nvfp4
 
 param n_cores = 4 in [1, 4]
@@ -13,6 +16,8 @@ param up_joined = 4 in [1, 2, 4]
 # 1 loads the weights of `up` while the cores calculate `down`.
 param early = 1 in [0, 1]
 
+param routes = 0 in 0..=4096 step 128
+
 cores n_cores
 input x bf16[1, streams * hidden]
 # Only the first of the 16 elements is used.
@@ -22,7 +27,14 @@ input down_scales fp8[rank, streams * hidden / 16]
 input up fp4[streams * hidden, rank]
 # The scales of a row have space for 512 inputs.
 input up_scales fp8[streams * hidden, 32]
+if routes > 0 {
+    input router fp4[routes, hidden]
+    input router_scales fp8[routes, hidden / 16]
+}
 output y bf16[1, hidden]
+if routes > 0 {
+    output scores bf16[cores, routes]
+}
 if cores > 1 {
     output parts bf16[cores, rank]
 }
@@ -33,6 +45,7 @@ const mean = teng.value(1.0 / streams)
 let k = streams * hidden / cores
 let width = hidden / cores
 assert k % 512 == 0, "each core must have full passes of 512 inputs"
+assert routes == 0 || width % 512 == 0, "each core must have full passes of 512 channels"
 assert width % (128 * up_joined) == 0, "up_joined must divide the products of a stream"
 
 def load_up() {
@@ -46,37 +59,42 @@ def load_up() {
     }
 }
 
+# One row of outputs from a part of the input channels, in passes of 512 channels.
+def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
+    for p in 0..outputs / 128 {
+        let rows = 128 * p..+128
+        wb = load weights[rows, first..+inputs] on sdma[1 - p % 2]
+        sb = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
+        buffer sum fp32[8, 128]
+        for pass in 0..inputs / 512 {
+            turned = dau.transpose(sb[:, 32 * pass..+32])
+            params = dau.add_zeros(turned)
+            let xp = x_part[:, 512 * pass..+512]
+            let wp = wb[:, 512 * pass..+512]
+            if inputs == 512 {
+                into[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
+            } else {
+                if pass == 0 {
+                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < inputs / 512 - 1 {
+                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass == inputs / 512 - 1 {
+                    into[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+}
+
 segment {
     keep buffer up_w[streams] fp4[width, rank]
     keep buffer up_s[streams] fp8[width, 32]
     keep xs = load x
     keep factors = load scales
     keep buffer part bf16[1, rank]
-    for p in 0..rank / 128 {
-        let rows = 128 * p..+128
-        wb = load down[rows, core * k..+k] on sdma[1 - p % 2]
-        sb = load down_scales[rows, core * k / 16..+k / 16] on sdma[p % 2]
-        buffer sum fp32[8, 128]
-        for pass in 0..k / 512 {
-            turned = dau.transpose(sb[:, 32 * pass..+32])
-            params = dau.add_zeros(turned)
-            let xp = xs[:, core * k + 512 * pass..+512]
-            let wp = wb[:, 512 * pass..+512]
-            if k == 512 {
-                part[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
-            } else {
-                if pass == 0 {
-                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
-                }
-                if pass > 0 && pass < k / 512 - 1 {
-                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
-                }
-                if pass == k / 512 - 1 {
-                    part[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
-                }
-            }
-        }
-    }
+    split_product(xs[:, core * k..+k], down, down_scales, core * k, k, part, rank)
     if cores > 1 {
         parts[core, :] = store part[0]
     }
@@ -130,4 +148,9 @@ segment {
     }
     out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
     y[:, core * width..+width] = store out
+    if routes > 0 {
+        buffer routed bf16[1, routes]
+        split_product(out, router, router_scales, core * width, width, routed, routes)
+        scores[core, :] = store routed[0]
+    }
 }
