@@ -29,10 +29,18 @@ const REPEATED_FP32: u32 = 0xf << 26;
 
 const LOAD_TABLE: u32 = 0x4400;
 const USE_TABLE: u32 = 0x4040;
+const EXP2: u32 = 0x41c0;
+const LOG2: u32 = 0x4240;
+/// Multiplies ports 0 and 1 before the function.
+const MULTIPLY: u32 = 0x2;
 /// The vendor compiler uses this value for tables with 24-bit points.
 const TABLE_MODE: u32 = 0x3b00;
 /// Fraction bits of the table input, and of the output as a negative number.
 const TABLE_FRACTION_BITS: u32 = 0xed13;
+/// The table has values for fractions of 24 bits.
+const FRACTION_MODE: u32 = 0x800;
+const EXP2_FRACTION_BITS: u32 = 0x18;
+const LOG2_FRACTION_BITS: u32 = 0xe800;
 
 /// Registers that must be 0 for these jobs.
 const UNUSED: [Range<u8>; 6] = [
@@ -276,8 +284,17 @@ fn sum_registers(stream: &mut Stream, job: &VectorJob, rows: u32) -> Result<(), 
 
 /// Load the table, then calculate the function.
 pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<(), String> {
-    let output = data(FloatType::Bf16, &job.output.view);
-    let input = input(FloatType::Bf16, &job.input.view, &output)?;
+    let output = data(job.output.0, &job.output.1.view);
+    let mut inputs = [None; PORTS.len()];
+    for (port, (float, read)) in job.inputs() {
+        inputs[port] = Some(input(*float, &read.view, &output)?);
+    }
+    let (op, mode, fraction_bits) = match job.function {
+        Function::Silu | Function::Sigmoid => (USE_TABLE, TABLE_MODE, TABLE_FRACTION_BITS),
+        Function::Exp2 => (EXP2, FRACTION_MODE, EXP2_FRACTION_BITS),
+        Function::Log2 => (LOG2, FRACTION_MODE, LOG2_FRACTION_BITS),
+    };
+    let op = op | job.factor.as_ref().map_or(0, |_| MULTIPLY);
     let table = PortData {
         element: U8,
         elements: job.table.view.line_bytes,
@@ -288,8 +305,8 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
     let outside = job.function.outside();
     let [low_slope, high_slope] = outside.slopes;
     for (addr, value) in [
-        (teng_core::TABLE_MODE, TABLE_MODE),
-        (teng_core::TABLE_FRACTION_BITS, TABLE_FRACTION_BITS),
+        (teng_core::TABLE_MODE, mode),
+        (teng_core::TABLE_FRACTION_BITS, fraction_bits),
         (teng_core::TABLE_LOW_SLOPE, low_slope.to_bits()),
         (teng_core::TABLE_HIGH_SLOPE, high_slope.to_bits()),
         (teng_core::TABLE_LOW, outside.low.0.to_bits()),
@@ -299,7 +316,7 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
     ] {
         stream.set(addr, value);
     }
-    run(stream, (FP, USE_TABLE), &[Some(input)], Some(output));
+    run(stream, (FP, op), &inputs, Some(output));
     Ok(())
 }
 
@@ -360,8 +377,9 @@ impl SiluGate {
             let function = FunctionJob {
                 function: Function::Silu,
                 table: self.table.clone(),
-                input: read(input, view(input.address, 2 * row)),
-                output: write(gates, gate.clone()),
+                input: (FloatType::Bf16, read(input, view(input.address, 2 * row))),
+                factor: None,
+                output: (FloatType::Bf16, write(gates, gate.clone())),
             };
             kernel.push(unit, Job::Function(function));
             let factor = view(input.address + row, 2 * row);

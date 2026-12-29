@@ -189,13 +189,25 @@ impl VectorJob {
     }
 }
 
-/// Replaces each BF16 element with the value of a function.
+/// Replaces each element with the value of a function.
 #[derive(Clone, Debug)]
 pub struct FunctionJob {
     pub function: Function,
     pub table: Read,
-    pub input: Read,
-    pub output: Write,
+    pub input: (FloatType, Read),
+    /// The unit multiplies the input by this first.
+    pub factor: Option<(FloatType, Read)>,
+    pub output: (FloatType, Write),
+}
+
+impl FunctionJob {
+    /// The inputs with their ports. A factor uses port 0.
+    pub fn inputs(&self) -> Vec<(usize, &(FloatType, Read))> {
+        match &self.factor {
+            Some(factor) => vec![(0, factor), (1, &self.input)],
+            None => vec![(0, &self.input)],
+        }
+    }
 }
 
 /// What a DAU job does with its input.

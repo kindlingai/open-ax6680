@@ -306,8 +306,13 @@ impl Scheduler {
     }
 
     fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<(), String> {
-        let reads = [(TENG_INPUT, &job.table), (TENG_INPUT, &job.input)];
-        self.teng(eu, &reads, &job.output, |core| function_core(core, job))
+        let mut reads = vec![(TENG_INPUT, &job.table)];
+        reads.extend(
+            job.inputs()
+                .into_iter()
+                .map(|(port, (_, read))| (TENG_INPUT + port, read)),
+        );
+        self.teng(eu, &reads, &job.output.1, |core| function_core(core, job))
     }
 }
 
