@@ -68,6 +68,10 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
             data.resize(data.len().next_multiple_of(BEAT_BYTES as usize), 0);
             Ok((data, S32, vec![operands.len() as u32]))
         }
+        // Row r of the results of a product with this input is row r of the transposed weights.
+        ("conv.identity", [size]) => square(*size, |row, column| row == column),
+        // An output of a product with these weights is the sum of the inputs up to its position.
+        ("conv.running_sum", [size]) => square(*size, |row, column| column <= row),
         ("conv.scale", [scale]) => {
             if !scale.is_finite() || *scale <= 0.0 {
                 return Err("a scale must be a positive number".into());
@@ -79,6 +83,22 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
             operands.len()
         )),
     }
+}
+
+/// A bf16 matrix that has 1 where `is_one(row, column)`, and 0 at other positions.
+fn square(size: f32, is_one: impl Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Element, Vec<u32>)> {
+    let columns = size as u32;
+    if columns as f32 != size || columns == 0 || !columns.is_multiple_of(16) {
+        return Err(format!("{size} columns are not full beats of bf16"));
+    }
+    let mut data = Vec::new();
+    for row in 0..JOB_OUTPUTS {
+        for column in 0..columns {
+            let value: f32 = if is_one(row, column) { 1.0 } else { 0.0 };
+            data.extend(&value.to_le_bytes()[2..]);
+        }
+    }
+    Ok((data, BF16, vec![JOB_OUTPUTS, columns]))
 }
 
 fn read(slice: &Slice, view: View) -> Result<Read> {
@@ -136,10 +156,22 @@ impl Machine<'_> {
                 self.sum(call, VectorOp::SumSquares, &operands, target, keep)
             }
             ("teng.silu", [table, input]) => {
-                self.function(call, Function::Silu, [table, input], target, keep)
+                self.function(call, Function::Silu, [table, input], None, target, keep)
             }
             ("teng.sigmoid", [table, input]) => {
-                self.function(call, Function::Sigmoid, [table, input], target, keep)
+                self.function(call, Function::Sigmoid, [table, input], None, target, keep)
+            }
+            // The input of exp2 is the product of the last two operands.
+            ("teng.exp2", [table, input, factor]) => self.function(
+                call,
+                Function::Exp2,
+                [table, input],
+                Some(factor),
+                target,
+                keep,
+            ),
+            ("teng.log2", [table, input]) => {
+                self.function(call, Function::Log2, [table, input], None, target, keep)
             }
             _ => match op.strip_prefix("conv.") {
                 Some(kind) => {
@@ -449,12 +481,24 @@ impl Machine<'_> {
         call: &Call,
         function: Function,
         [table, input]: [&Slice; 2],
+        factor: Option<&Slice>,
         target: Option<Slice>,
         keep: bool,
     ) -> Result<Slice> {
         expect_shape("the table", table, U8, &[TABLE_BYTES])?;
-        expect_shape("the input", input, BF16, &input.shape())?;
-        let to = self.target(target, BF16, &input.shape(), keep)?;
+        let to = match target {
+            Some(to) if function.has_fractions() => {
+                expect_shape("the target", &to, to.element, &input.shape())?;
+                to
+            }
+            target => {
+                expect_shape("the input", input, BF16, &input.shape())?;
+                self.target(target, BF16, &input.shape(), keep)?
+            }
+        };
+        if factor.is_some_and(|factor| factor.elements() != 1) {
+            return Err("the factor of a function must be one element".into());
+        }
         let mut views = [input.rows()?, to.rows()?];
         // Data without gaps is one row, because the unit reads full beats.
         if let (true, Ok(from), Ok(into)) =
@@ -466,8 +510,12 @@ impl Machine<'_> {
         let job = FunctionJob {
             function,
             table: read(table, table.line()?)?,
-            input: read(input, from)?,
-            output: write(&to, into)?,
+            input: (float(input)?, read(input, from)?),
+            factor: match factor {
+                Some(factor) => Some((float(factor)?, read(factor, factor.rows()?)?)),
+                None => None,
+            },
+            output: (float(&to)?, write(&to, into)?),
         };
         let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
         self.kernel.push(unit, Job::Function(job));
