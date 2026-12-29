@@ -11,7 +11,7 @@ param rank = 256 in [128, 256, 384, 512]
 # Products of 128 outputs of `up` that have their weights in one load.
 param up_joined = 4 in [1, 2, 4]
 # 1 loads the weights of `up` while the cores calculate `down`.
-param early = 0 in [0, 1]
+param early = 1 in [0, 1]
 
 cores n_cores
 input x bf16[1, streams * hidden]
