@@ -144,3 +144,28 @@ fn commands_and_addresses_come_from_dram() {
         }
     }
 }
+
+#[test]
+fn a_kept_tensor_belongs_to_the_block_that_has_its_segment() {
+    // Each block needs more than half of OCM.
+    let source = "kernel k
+input x u8[1024]
+output y u8[1024]
+def copy() {
+    segment {
+        keep buffer big u8[4 * 1024 * 1024]
+        big[..1024] = load x
+    }
+    segment {
+        y[:] = store big[..1024]
+    }
+}
+copy()
+copy()
+";
+    let build = |source: &str| Source::parse(source)?.module(&[]).map(|_| ());
+    build(source).expect("the second group uses the memory of the first");
+    let outside = format!("{source}segment {{\n    y[:] = store big[..1024]\n}}\n");
+    let error = build(&outside).expect_err("a name of the group");
+    assert!(error.contains("no value has the name big"), "{error}");
+}
