@@ -1,16 +1,16 @@
-//! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with S8 activations
-//! and S4 weights to the jobs of each core. The weights can be codes of a table.
+//! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with 4-bit weights to
+//! the jobs of each core. The weights can be codes of a table.
 
 use super::fused::{Fused, Stage};
 use super::kernel::{
-    ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor, TensorId, View, Write,
-    BEAT_BYTES,
+    Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
+    TensorId, View, Write, BEAT_BYTES,
 };
 use crate::asm::{Argument, ArgumentPointers, ElementType, Module};
 use crate::axmodel::crc32_mpeg2;
 use crate::isa::EuId;
 
-/// Four S4 weights for each value of a code byte. The first weight is in the low bits.
+/// Four 4-bit weights for each value of a code byte. The first weight is in the low bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeTable(pub [u16; 256]);
 
@@ -23,17 +23,79 @@ impl CodeTable {
     }
 }
 
-/// Product of S8 activations and S4 weights with S8 results.
+/// Type of the results of a product with BF16 activations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatType {
+    Bf16,
+    Fp32,
+}
+
+/// Number formats of a matmul.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    /// S8 activations and results, and S4 weights. The scale is the activation scale times the
+    /// weight scale, divided by the output scale.
+    S8 { scale: f32 },
+    /// BF16 activations, and an FP32 scale for each 128 weights of an output. A weight selects
+    /// one of 16 FP8 values. `DEFAULT_S4_LUT_FP8_E4M3` has the values of S4 weights.
+    Group128 {
+        values: [u32; 8],
+        results: FloatType,
+    },
+    /// BF16 activations, FP4 weights, and an FP8 scale for each 16 weights of an output.
+    Nvfp4 { results: FloatType },
+}
+
+/// Group scales of an output.
+#[derive(Clone, Copy)]
+struct Scales {
+    element: ElementType,
+    /// Weights that one scale is for.
+    group: u32,
+}
+
+impl Format {
+    fn input(&self) -> ElementType {
+        match self {
+            Self::S8 { .. } => ElementType::S8,
+            Self::Group128 { .. } | Self::Nvfp4 { .. } => ElementType::BF16,
+        }
+    }
+
+    fn output(&self) -> ElementType {
+        match self {
+            Self::S8 { .. } => ElementType::S8,
+            Self::Group128 { results, .. } | Self::Nvfp4 { results } => match results {
+                FloatType::Bf16 => ElementType::BF16,
+                FloatType::Fp32 => ElementType::FP32,
+            },
+        }
+    }
+
+    fn scales(&self) -> Option<Scales> {
+        let (element, group) = match self {
+            Self::S8 { .. } => return None,
+            Self::Group128 { .. } => (ElementType::FP32, 128),
+            Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, 16),
+        };
+        Some(Scales { element, group })
+    }
+}
+
+fn bytes_of(element: ElementType) -> u32 {
+    element.bits() as u32 / 8
+}
+
+/// Product of activations and 4-bit weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatMul {
     pub cores: u32,
     pub batch: u32,
     pub inputs: u32,
     pub outputs: u32,
-    /// Activation scale times weight scale, divided by output scale.
-    pub scale: f32,
+    pub format: Format,
     /// With a table, each byte of the weight argument is a code for four weights. Without a
-    /// table, it holds two S4 weights.
+    /// table, it holds two weights.
     pub codes: Option<CodeTable>,
 }
 
@@ -47,13 +109,19 @@ const BANK_INPUTS: u32 = 1536;
 const LINE_INPUTS: u32 = 64;
 /// The CONV registers are known for passes of this many input channels or more.
 const MIN_PASS_INPUTS: u32 = 512;
+/// Input channels of a pass with group scales. The transpose of the scales is known for this
+/// size only.
+const GROUP_PASS_INPUTS: u32 = 512;
+/// Rows that the batch field of the CONV registers can hold.
+const MAX_ROWS: u32 = 1 << 10;
 /// The array writes the partial sums of this many rows or more.
-const MIN_PARTIAL_ROWS: u32 = 8;
+const PARTIAL_ROWS: u32 = 8;
 /// Partial sum tensors for each CONV unit: one in use, and one for the next outputs.
 const PARTIALS_PER_UNIT: u32 = 2;
 /// Output channels that one TENG job looks up.
 const LOOKUP_ROWS: u32 = 64;
 
+const DAU_UNITS: [EuId; 4] = [EuId::Dau0, EuId::Dau1, EuId::Dau2, EuId::Dau3];
 const CONV_UNITS: [EuId; 4] = [EuId::Conv3, EuId::Conv2, EuId::Conv1, EuId::Conv0];
 const TENG_UNITS: [EuId; 4] = [EuId::Teng0, EuId::Teng1, EuId::Teng2, EuId::Teng3];
 pub(super) const SDMA_UNITS: [EuId; 2] = [EuId::Sdma1, EuId::Sdma0];
@@ -75,7 +143,9 @@ pub(super) enum Input {
 pub(super) struct Places {
     pub input: Input,
     pub weights: ArgumentPointers,
-    pub constants: u32,
+    pub scales: Option<ArgumentPointers>,
+    /// None if the kernel has no constants.
+    pub constants: Option<u32>,
     /// Start of the data of this matmul in the constants.
     pub constants_at: u32,
     /// Later segments use the results in OCM.
@@ -107,10 +177,30 @@ impl Placed {
     }
 }
 
-/// OCM for the weights of one CONV product, and for their codes.
+/// Rows of the batch that one segment calculates.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    pub first: u32,
+    pub count: u32,
+}
+
+/// OCM for the weights of one CONV product, and for their codes and scales.
 struct Bank {
     weights: Tensor,
     codes: Option<Tensor>,
+    scales: Option<BankScales>,
+}
+
+struct BankScales {
+    loaded: Tensor,
+    passes: Vec<PassScales>,
+}
+
+/// The scales of one pass after each DAU job.
+struct PassScales {
+    packed: Option<Tensor>,
+    transposed: Tensor,
+    params: Tensor,
 }
 
 impl MatMul {
@@ -122,7 +212,13 @@ impl MatMul {
                 self.cores
             ));
         }
-        if self.inputs < MIN_PASS_INPUTS || !self.inputs.is_multiple_of(LINE_INPUTS) {
+        if self.has_scales() {
+            if self.inputs == 0 || !self.inputs.is_multiple_of(GROUP_PASS_INPUTS) {
+                return Err(format!(
+                    "inputs must be a multiple of {GROUP_PASS_INPUTS} with group scales"
+                ));
+            }
+        } else if self.inputs < MIN_PASS_INPUTS || !self.inputs.is_multiple_of(LINE_INPUTS) {
             return Err(format!(
                 "inputs must be a multiple of {LINE_INPUTS}, and {MIN_PASS_INPUTS} or more"
             ));
@@ -131,20 +227,30 @@ impl MatMul {
         if self.outputs == 0 || !self.outputs.is_multiple_of(step) {
             return Err(format!("outputs must be a multiple of {step}"));
         }
-        // The CONV mode register is known for these two shapes only.
-        if self.batch != 1 && self.batch != 64 {
-            return Err(format!(
-                "batch {} is not supported: use 1 or 64",
-                self.batch
-            ));
+        if self.batch == 0 {
+            return Err("batch must be 1 or more".into());
         }
-        if !self.scale.is_finite() || self.scale <= 0.0 {
-            return Err("scale must be a positive number".into());
+        if let Format::S8 { scale } = self.format {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err("scale must be a positive number".into());
+            }
         }
         Ok(())
     }
 
-    /// Bytes of S4 weights for one output channel.
+    pub(super) fn has_scales(&self) -> bool {
+        self.format.scales().is_some()
+    }
+
+    fn input_row_bytes(&self) -> u32 {
+        self.inputs * bytes_of(self.format.input())
+    }
+
+    fn output_bytes(&self) -> u32 {
+        bytes_of(self.format.output())
+    }
+
+    /// Bytes of 4-bit weights for one output channel.
     fn weight_row_bytes(&self) -> u32 {
         self.inputs / 2
     }
@@ -157,10 +263,15 @@ impl MatMul {
         }
     }
 
+    /// Bytes of the group scales for `inputs` channels of one output.
+    fn scale_row_bytes(scales: Scales, inputs: u32) -> u32 {
+        inputs / scales.group * bytes_of(scales.element)
+    }
+
     /// Zero offsets, then scales, for the channels of one CONV product.
-    fn params(&self) -> Vec<u8> {
+    fn params(scale: f32) -> Vec<u8> {
         let mut out = Vec::new();
-        for value in [0.0, self.scale] {
+        for value in [0.0, scale] {
             for _ in 0..JOB_OUTPUTS {
                 out.extend(value.to_le_bytes());
             }
@@ -168,12 +279,14 @@ impl MatMul {
         out
     }
 
-    /// The kernel as an assembly module with the inputs `a` and `w` and the output `out`.
+    /// The kernel as an assembly module with the inputs `a`, `w` and `scales`, and the output
+    /// `out`. Only a format with group scales has the input `scales`.
     pub fn module(&self) -> Result<Module, String> {
         let stage = Stage {
             matmul: *self,
             input: "a".into(),
             weights: "w".into(),
+            scales: self.format.scales().map(|_| "scales".into()),
             output: "out".into(),
         };
         let fused = Fused {
@@ -187,14 +300,16 @@ impl MatMul {
     /// The code table, then the parameters of the products.
     pub(super) fn constants(&self) -> Vec<u8> {
         let mut constants = self.codes.map_or(Vec::new(), |table| table.bytes());
-        constants.extend(self.params());
+        if let Format::S8 { scale } = self.format {
+            constants.extend(Self::params(scale));
+        }
         constants
     }
 
     pub(super) fn input_argument(&self, name: &str) -> Argument {
         Argument {
             name: name.into(),
-            element: ElementType::S8,
+            element: self.format.input(),
             shape: vec![self.batch, self.inputs],
         }
     }
@@ -207,16 +322,31 @@ impl MatMul {
         }
     }
 
+    /// The argument for the group scales, if the format has them.
+    pub(super) fn scales_argument(&self, name: &str) -> Option<Argument> {
+        self.format.scales().map(|scales| Argument {
+            name: name.into(),
+            element: scales.element,
+            shape: vec![self.outputs, self.inputs / scales.group],
+        })
+    }
+
     pub(super) fn output_argument(&self, name: &str) -> Argument {
         Argument {
             name: name.into(),
-            element: ElementType::S8,
+            element: self.format.output(),
             shape: vec![self.batch, self.outputs],
         }
     }
 
     /// Start and width of the input channels of each pass.
     fn passes(&self) -> Vec<(u32, u32)> {
+        if self.has_scales() {
+            let passes = 0..self.inputs / GROUP_PASS_INPUTS;
+            return passes
+                .map(|pass| (pass * GROUP_PASS_INPUTS, GROUP_PASS_INPUTS))
+                .collect();
+        }
         let mut passes = Vec::new();
         let mut start = 0;
         while start < self.inputs {
@@ -232,13 +362,68 @@ impl MatMul {
         passes
     }
 
+    /// Products of one core. Each has `JOB_OUTPUTS` outputs.
+    fn products(&self) -> u32 {
+        self.outputs / self.cores / JOB_OUTPUTS
+    }
+
+    /// Partial sum tensors that a core uses.
+    fn partials(&self) -> u32 {
+        if self.passes().len() == 1 {
+            return 0;
+        }
+        self.products()
+            .min(PARTIALS_PER_UNIT * CONV_UNITS.len() as u32)
+    }
+
+    /// Divide the batch into parts that fit in `free` bytes of OCM together with the weights.
+    pub(super) fn row_tiles(&self, free: u32) -> Result<Vec<Rows>, String> {
+        let output_row = self.outputs / self.cores * self.output_bytes();
+        let row = self.input_row_bytes() + output_row;
+        let data = |rows: u32| {
+            let rows_bytes = (rows * row).next_multiple_of(BEAT_BYTES);
+            rows_bytes + self.partials() * partial_bytes(rows)
+        };
+        let bank: u32 = self.bank_sizes().iter().sum();
+        let constants = self.constants().len() as u32;
+        let smallest = self.batch.min(PARTIAL_ROWS);
+        // Use as many banks as the CONV units need to load and compute at the same time.
+        let mut banks = self.products().min(2 * CONV_UNITS.len() as u32);
+        while banks > 1 && constants + banks * bank + data(smallest) > free {
+            banks /= 2;
+        }
+        let used = constants + banks * bank;
+        if used + data(smallest) > free {
+            let needed = used + data(smallest);
+            return Err(format!(
+                "a matmul needs {needed} bytes of OCM, but {free} are available"
+            ));
+        }
+        let mut most = self.batch.min(MAX_ROWS);
+        if used + data(most) > free {
+            most = (free - used) / data(PARTIAL_ROWS) * PARTIAL_ROWS;
+        }
+        let parts = self.batch.div_ceil(most);
+        // Only the last part can have an incomplete group of rows.
+        let count = self.batch.div_ceil(parts).next_multiple_of(PARTIAL_ROWS);
+        let mut tiles = Vec::new();
+        for first in (0..self.batch).step_by(count as usize) {
+            let count = count.min(self.batch - first);
+            tiles.push(Rows { first, count });
+        }
+        Ok(tiles)
+    }
+
     /// Add the jobs that calculate the outputs of one core to the open segment.
     pub(super) fn lower(
         &self,
         kernel: &mut Kernel,
         places: &Places,
+        rows: Rows,
         core: u32,
     ) -> Result<InOcm, String> {
+        let batch = rows.count;
+        let output_bytes = self.output_bytes();
         let input = match places.input {
             Input::Ocm(tensor) => tensor,
             Input::Dram {
@@ -247,7 +432,7 @@ impl MatMul {
                 keep,
             } => {
                 let activations = place(kernel, SDMA_UNITS[1], pointers)?;
-                self.load_input(kernel, activations, after, keep)?
+                self.load_input(kernel, activations, rows, after, keep)?
             }
         };
         let (constants, mut constants_at) = (places.constants, places.constants_at);
@@ -257,34 +442,45 @@ impl MatMul {
             table = Some(load_constant(kernel, constants, constants_at, &bytes)?);
             constants_at += bytes.len() as u32;
         }
-        let params = load_constant(kernel, constants, constants_at, &self.params())?;
+        let params = match self.format {
+            Format::S8 { scale } => {
+                let params = Self::params(scale);
+                Some(load_constant(kernel, constants, constants_at, &params)?)
+            }
+            Format::Group128 { .. } | Format::Nvfp4 { .. } => None,
+        };
         let weights = place(kernel, SDMA_UNITS[0], places.weights)?;
+        let scales = match places.scales {
+            Some(pointers) => Some(place(kernel, SDMA_UNITS[0], pointers)?),
+            None => None,
+        };
         let passes = self.passes();
 
         let tiles = self.outputs / self.cores / TILE_OUTPUTS;
         let first_tile = core * tiles;
-        let products = 2 * tiles;
+        let products = self.products();
         let mut results = Vec::new();
         let mut kept = None;
-        let mut result_stride = TILE_OUTPUTS;
+        let tile_bytes = TILE_OUTPUTS * output_bytes;
+        let job_bytes = JOB_OUTPUTS * output_bytes;
+        let mut result_stride = tile_bytes;
         if places.keep_output {
-            let all = kernel.kept_tensor(self.batch * self.outputs)?;
+            let all = kernel.kept_tensor(batch * self.outputs * output_bytes)?;
             for tile in 0..tiles {
-                let address = all.address + (first_tile + tile) * TILE_OUTPUTS;
+                let address = all.address + (first_tile + tile) * tile_bytes;
                 results.push(Tensor { address, ..all });
             }
-            result_stride = self.outputs;
+            result_stride = self.outputs * output_bytes;
             kept = Some(all);
         } else {
             for _ in 0..tiles {
-                results.push(kernel.tensor(self.batch * TILE_OUTPUTS)?);
+                results.push(kernel.tensor(batch * tile_bytes)?);
             }
         }
+        let partial_bytes = partial_bytes(batch);
         let mut partials = Vec::new();
-        if passes.len() > 1 {
-            for _ in 0..products.min(PARTIALS_PER_UNIT * CONV_UNITS.len() as u32) {
-                partials.push(kernel.tensor(self.partial_bytes())?);
-            }
+        for _ in 0..self.partials() {
+            partials.push(kernel.tensor(partial_bytes)?);
         }
         let banks = self.banks(kernel, products)?;
 
@@ -295,43 +491,62 @@ impl MatMul {
             if let (Some(table), Some(codes)) = (&table, bank.codes) {
                 self.look_up(kernel, table, codes, bank.weights, index);
             }
+            if let (Some(scales), Some(tensors)) = (scales, &bank.scales) {
+                self.load_scales(kernel, scales, index, tensors);
+            }
             let result = results[product as usize / 2];
-            let address = result.address + product % 2 * JOB_OUTPUTS;
+            let address = result.address + product % 2 * job_bytes;
             let result = Write {
                 tensor: result.id,
-                view: View::rows(address, JOB_OUTPUTS, result_stride, self.batch),
+                view: View::rows(address, job_bytes, result_stride, batch),
             };
             let unit = pick(&CONV_UNITS, product);
-            for (pass, &(start, width)) in passes.iter().enumerate() {
+            for (index, &(start, width)) in passes.iter().enumerate() {
                 let (pass, output) = if passes.len() == 1 {
                     (Pass::Whole, result.clone())
                 } else {
                     let sums = partials[product as usize % partials.len()];
-                    let view = View::line(sums.address, self.partial_bytes());
+                    let view = View::line(sums.address, partial_bytes);
                     let (tensor, at) = (sums.id, view.clone());
                     let partial = Write { tensor, view };
-                    if pass == 0 {
+                    if index == 0 {
                         (Pass::First, partial)
-                    } else if pass + 1 < passes.len() {
+                    } else if index + 1 < passes.len() {
                         (Pass::Middle, partial)
                     } else {
                         let sums = Read { tensor, view: at };
                         (Pass::Last { sums }, result.clone())
                     }
                 };
+                let params = match (&params, &bank.scales) {
+                    (Some(params), _) => params.clone(),
+                    (None, Some(scales)) => {
+                        let Tensor { id, address } = scales.passes[index].params;
+                        let view = View::line(address, self.params_bytes(width));
+                        Read { tensor: id, view }
+                    }
+                    (None, None) => return Err("a product has no scales".into()),
+                };
+                let input_bytes = bytes_of(self.format.input());
                 let job = ConvJob {
+                    format: self.format,
                     pass,
                     weights: Read {
                         tensor: bank.weights.id,
                         view: self.weight_order(bank.weights.address + start / 2, width),
                     },
-                    params: params.clone(),
+                    params,
                     input: Read {
                         tensor: input.id,
-                        view: View::rows(input.address + start, width, self.inputs, self.batch),
+                        view: View::rows(
+                            input.address + start * input_bytes,
+                            width * input_bytes,
+                            self.input_row_bytes(),
+                            batch,
+                        ),
                     },
                     output,
-                    batch: self.batch,
+                    batch,
                     input_channels: width,
                     output_channels: JOB_OUTPUTS,
                 };
@@ -350,40 +565,155 @@ impl MatMul {
         };
         let output = place(kernel, SDMA_UNITS[0], output)?;
         for (tile, result) in results.iter().enumerate() {
-            let start = (first_tile + tile as u32) * TILE_OUTPUTS;
+            let row = self.outputs * output_bytes;
+            let start = rows.first * row + (first_tile + tile as u32) * tile_bytes;
             let store = Job::Store {
                 from: Read {
                     tensor: result.id,
-                    view: View::rows(result.address, TILE_OUTPUTS, result_stride, self.batch),
+                    view: View::rows(result.address, tile_bytes, result_stride, batch),
                 },
                 to: output.address(),
                 offset: Some(output.offset.id),
-                target: View::rows(start, TILE_OUTPUTS, self.outputs, self.batch),
+                target: View::rows(start, tile_bytes, row, batch),
             };
             kernel.push(pick(&SDMA_UNITS, tile as u32), store);
         }
         Ok(in_ocm)
     }
 
-    fn partial_bytes(&self) -> u32 {
-        JOB_OUTPUTS * self.batch.max(MIN_PARTIAL_ROWS) * size_of::<f32>() as u32
+    /// Bytes of the zero offsets and the group scales of one pass.
+    fn params_bytes(&self, inputs: u32) -> u32 {
+        let row = |scales| Self::scale_row_bytes(scales, inputs);
+        let zeros = size_of::<f32>() as u32;
+        JOB_OUTPUTS * (zeros + self.format.scales().map_or(0, row))
+    }
+
+    /// Sizes of the tensors of a bank: the weights, the codes, and the scales after each step.
+    fn bank_sizes(&self) -> Vec<u32> {
+        let mut sizes = vec![JOB_OUTPUTS * self.weight_row_bytes()];
+        if self.codes.is_some() {
+            sizes.push(JOB_OUTPUTS * self.code_stride());
+        }
+        if let Some(scales) = self.format.scales() {
+            sizes.push(JOB_OUTPUTS * Self::scale_row_bytes(scales, self.inputs));
+            for (_, inputs) in self.passes() {
+                let row = Self::scale_row_bytes(scales, inputs);
+                if row < BEAT_BYTES {
+                    sizes.push(JOB_OUTPUTS * row);
+                }
+                sizes.push(JOB_OUTPUTS * row);
+                sizes.push(self.params_bytes(inputs));
+            }
+        }
+        sizes
     }
 
     /// Tensors for the weights of `products`, or of as many as fit. Later products use them
     /// again.
     fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>, String> {
-        let mut sizes = vec![JOB_OUTPUTS * self.weight_row_bytes()];
-        if self.codes.is_some() {
-            sizes.push(JOB_OUTPUTS * self.code_stride());
-        }
         let mut banks = Vec::new();
-        for group in kernel.groups_that_fit(&sizes, products)? {
+        for group in kernel.groups_that_fit(&self.bank_sizes(), products)? {
+            let mut tensors = group.into_iter();
+            let mut next = || tensors.next().ok_or("a bank has too few tensors");
+            let weights = next()?;
+            let codes = self.codes.map(|_| next()).transpose()?;
+            let mut scales = None;
+            if let Some(format) = self.format.scales() {
+                let loaded = next()?;
+                let mut passes = Vec::new();
+                for (_, inputs) in self.passes() {
+                    let row = Self::scale_row_bytes(format, inputs);
+                    passes.push(PassScales {
+                        packed: (row < BEAT_BYTES).then(&mut next).transpose()?,
+                        transposed: next()?,
+                        params: next()?,
+                    });
+                }
+                scales = Some(BankScales { loaded, passes });
+            }
             banks.push(Bank {
-                weights: group[0],
-                codes: group.get(1).copied(),
+                weights,
+                codes,
+                scales,
             });
         }
         Ok(banks)
+    }
+
+    /// Load the group scales of one product, and put those of each pass in the order of the
+    /// CONV units.
+    fn load_scales(&self, kernel: &mut Kernel, from: Placed, index: u32, tensors: &BankScales) {
+        /// Outputs that are next to each other in one beat after the transpose.
+        const NEXT_OUTPUTS: u32 = 16;
+        let Some(scales) = self.format.scales() else {
+            return;
+        };
+        let loaded = tensors.loaded;
+        let stride = Self::scale_row_bytes(scales, self.inputs);
+        let bytes = JOB_OUTPUTS * stride;
+        let load = Job::Load {
+            from: from.address(),
+            offset: Some(from.offset.id),
+            after: None,
+            source: View::line(index * bytes, bytes),
+            to: Write {
+                tensor: loaded.id,
+                view: View::line(loaded.address, bytes),
+            },
+        };
+        kernel.push(pick(&SDMA_UNITS, index), load);
+
+        let passes = self.passes();
+        for (pass, (&(start, inputs), step)) in passes.iter().zip(&tensors.passes).enumerate() {
+            let unit = pick(&DAU_UNITS, index * passes.len() as u32 + pass as u32);
+            let row = Self::scale_row_bytes(scales, inputs);
+            let bytes = JOB_OUTPUTS * row;
+            let mut arrange = |arrange, input: (Tensor, View), output: (Tensor, View)| {
+                let input = Read {
+                    tensor: input.0.id,
+                    view: input.1,
+                };
+                let output = Write {
+                    tensor: output.0.id,
+                    view: output.1,
+                };
+                let job = ArrangeJob {
+                    arrange,
+                    input,
+                    output,
+                };
+                kernel.push(unit, Job::Arrange(job));
+            };
+            let at = loaded.address + Self::scale_row_bytes(scales, start);
+            let mut data = (loaded, View::rows(at, row, stride, JOB_OUTPUTS));
+            if let Some(packed) = step.packed {
+                let rows = View::rows(packed.address, row, row, JOB_OUTPUTS);
+                arrange(Arrange::Pack, data, (packed, rows));
+                data = (packed, View::line(packed.address, bytes));
+            }
+            // A transpose reads one block of outputs, and writes a beat to each block of groups.
+            let block = NEXT_OUTPUTS.min(BEAT_BYTES / bytes_of(scales.element));
+            let blocks = JOB_OUTPUTS / block;
+            let transposed = View {
+                address: step.transposed.address,
+                line_bytes: BEAT_BYTES,
+                loops: vec![
+                    Loop {
+                        stride: blocks * BEAT_BYTES,
+                        count: block * row / BEAT_BYTES,
+                    },
+                    Loop {
+                        stride: BEAT_BYTES,
+                        count: blocks,
+                    },
+                ],
+            };
+            let to = (step.transposed, transposed);
+            arrange(Arrange::Transpose(self.format), data, to);
+            let data = (step.transposed, View::line(step.transposed.address, bytes));
+            let params = View::line(step.params.address, self.params_bytes(inputs));
+            arrange(Arrange::AddZeros, data, (step.params, params));
+        }
     }
 
     /// Bytes from one row of codes to the next in OCM.
@@ -396,30 +726,34 @@ impl MatMul {
         &self,
         kernel: &mut Kernel,
         activations: Placed,
+        rows: Rows,
         after: Option<TensorId>,
         keep: bool,
     ) -> Result<Tensor, String> {
-        let bytes = self.batch * self.inputs;
+        let start = rows.first * self.input_row_bytes();
+        let bytes = rows.count * self.input_row_bytes();
         let input = if keep {
             kernel.kept_tensor(bytes)?
         } else {
             kernel.tensor(bytes)?
         };
-        let parts = if self.batch == 1 {
-            1
+        let parts = SDMA_UNITS.len() as u32;
+        let part_bytes = if rows.count == 1 {
+            bytes
         } else {
-            SDMA_UNITS.len() as u32
+            rows.count.div_ceil(parts) * self.input_row_bytes()
         };
-        let bytes = self.batch * self.inputs / parts;
-        for part in 0..parts {
+        for part in 0..bytes.div_ceil(part_bytes) {
+            let at = part * part_bytes;
+            let bytes = part_bytes.min(bytes - at);
             let load = Job::Load {
                 from: activations.address(),
                 offset: Some(activations.offset.id),
                 after,
-                source: View::line(part * bytes, bytes),
+                source: View::line(start + at, bytes),
                 to: Write {
                     tensor: input.id,
-                    view: View::line(input.address + part * bytes, bytes),
+                    view: View::line(input.address + at, bytes),
                 },
             };
             kernel.push(pick(&SDMA_UNITS, part), load);
@@ -458,7 +792,7 @@ impl MatMul {
         kernel.push(pick(&SDMA_UNITS, index), load);
     }
 
-    /// Replace the codes of one product with S4 weights. Two TENG units share the rows.
+    /// Replace the codes of one product with weights. Two TENG units share the rows.
     fn look_up(
         &self,
         kernel: &mut Kernel,
@@ -516,6 +850,11 @@ impl MatMul {
     }
 }
 
+/// Bytes of the partial sums of one product.
+fn partial_bytes(rows: u32) -> u32 {
+    JOB_OUTPUTS * rows.next_multiple_of(PARTIAL_ROWS) * size_of::<f32>() as u32
+}
+
 fn pick(units: &[EuId], index: u32) -> EuId {
     units[index as usize % units.len()]
 }
@@ -545,10 +884,11 @@ fn place(kernel: &mut Kernel, unit: EuId, pointers: ArgumentPointers) -> Result<
 /// Load `data`, which is at `start` in the constants.
 fn load_constant(
     kernel: &mut Kernel,
-    pointer: u32,
+    pointer: Option<u32>,
     start: u32,
     data: &[u8],
 ) -> Result<Read, String> {
+    let pointer = pointer.ok_or("the kernel has no constants")?;
     let bytes = data.len() as u32;
     let tensor = kernel.tensor(bytes)?;
     let view = View::line(tensor.address, bytes);

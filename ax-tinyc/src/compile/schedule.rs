@@ -2,12 +2,16 @@
 
 use super::kernel::OCM_START;
 use super::kernel::{
-    ConvJob, DramAddress, Job, Kernel, LookupJob, Pass, Read, TensorId, View, Write,
+    Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Pass, Read, TensorId, View,
+    Write,
 };
+use super::matmul::{FloatType, Format};
 use super::stream::Stream;
 use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
-use crate::regs::{conv_core as conv_regs, dispatcher, sdma_core as sdma_regs, teng_core, unit};
+use crate::regs::{
+    conv_core as conv_regs, dau_core, dispatcher, sdma_core as sdma_regs, teng_core, unit,
+};
 use crate::unit::UnitKind;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -25,6 +29,9 @@ const SDMA_SOURCE: usize = 0;
 const SDMA_OCM_SOURCE: usize = 1;
 const SDMA_CORE: usize = 2;
 const SDMA_TARGET: usize = 3;
+const DAU_INPUT: usize = 0;
+const DAU_CORE: usize = 1;
+const DAU_OUTPUT: usize = 2;
 const SLOTS: usize = 5;
 
 /// Virtual NPUs of a core. Each one runs a dispatcher program.
@@ -72,6 +79,7 @@ fn sync_reg(eu: u8) -> Result<u16, String> {
         1..=4 => Ok(2 + u16::from(eu)),
         5..=8 => Ok(2 * u16::from(eu) - 1),
         9..=10 => Ok(u16::from(eu) - 2),
+        11..=14 => Ok(u16::from(eu) + 6),
         _ => Err(format!("unit {eu} has no sync register")),
     }
 }
@@ -202,6 +210,7 @@ impl Scheduler {
             }
             Job::Conv(conv) => self.conv(eu, conv),
             Job::Lookup(lookup) => self.lookup(eu, lookup),
+            Job::Arrange(arrange) => self.arrange(eu, arrange),
             Job::Exchange(exchange) => {
                 self.stream(eu, SDMA_TARGET).exchange(exchange)?;
                 self.post_write(eu, SDMA_TARGET, exchange.done)?;
@@ -256,6 +265,78 @@ impl Scheduler {
         }
         Ok(())
     }
+}
+
+impl Scheduler {
+    fn arrange(&mut self, eu: EuId, job: &ArrangeJob) -> Result<(), String> {
+        self.read(eu, DAU_INPUT, &job.input)?;
+        arrange_core(self.stream(eu, DAU_CORE), job)?;
+        let Write { tensor, view } = &job.output;
+        self.await_readers(eu, DAU_OUTPUT, *tensor)?;
+        self.stream(eu, DAU_OUTPUT).ocm_transfer(view)?;
+        let done = self.post_write(eu, DAU_OUTPUT, *tensor)?;
+        self.end_read(eu, job.input.tensor, done);
+        Ok(())
+    }
+}
+
+/// Fields of the DAU core registers.
+mod dau {
+    pub const PACK: u32 = 0;
+    pub const TRANSPOSE: u32 = 1;
+    pub const ADD_ZEROS: u32 = 2;
+    /// Lengths of the zeros and of the data, in units of 4 bits.
+    pub const REG_ZEROS: [(u8, u32); 2] = [(0x3, 0), (0x4, 1)];
+    pub const REG_ZEROS_LEN: u8 = 0x5;
+    pub const REG_DATA_LEN: u8 = 0x6;
+    pub const REG_ZEROS_AFTER: Range<u8> = 0x7..0x9;
+    /// Pairs of index bits that a transpose exchanges.
+    pub const REG_SWAPS: u8 = 0x9;
+    pub const SWAPS: usize = 8;
+    /// The vendor compiler sets these registers to 0 before the first job.
+    pub const UNUSED: Range<u8> = 0x14..0x16;
+
+    use std::ops::Range;
+}
+
+fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
+    let data = job.input.view.lines() * job.input.view.line_bytes;
+    for addr in dau::UNUSED {
+        stream.set(addr, 0);
+    }
+    let mode = match job.arrange {
+        Arrange::Pack => dau::PACK,
+        Arrange::Transpose(format) => {
+            let swaps: &[u32] = match format {
+                Format::Group128 { .. } => &[0x1b1, 0x1a0],
+                Format::Nvfp4 { .. } => &[0x1c7, 0x1b3, 0x1a1, 0x190],
+                Format::S8 { .. } => return Err("S8 products have no group scales".into()),
+            };
+            for index in 0..dau::SWAPS {
+                let swap = swaps.get(index).map_or(0, |&swap| swap);
+                stream.set(dau::REG_SWAPS + index as u8, swap);
+            }
+            dau::TRANSPOSE
+        }
+        Arrange::AddZeros => {
+            let zeros = job.output.view.line_bytes - data;
+            for (addr, value) in dau::REG_ZEROS {
+                stream.set(addr, value);
+            }
+            stream.set(dau::REG_ZEROS_LEN, 2 * zeros);
+            stream.set(dau::REG_DATA_LEN, 2 * data);
+            for addr in dau::REG_ZEROS_AFTER {
+                stream.set(addr, 0);
+            }
+            dau::ADD_ZEROS
+        }
+    };
+    stream.set(dau_core::MODE, mode);
+    stream.set(dau_core::IN_BEATS_M1, job.input.view.beats() - 1);
+    stream.set(dau_core::OUT_BEATS_M1, job.output.view.beats() - 1);
+    stream.start(1);
+    stream.wait_idle();
+    Ok(())
 }
 
 fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result<(), String> {
@@ -343,73 +424,127 @@ fn lookup_core(stream: &mut Stream, job: &LookupJob) -> Result<(), String> {
 /// Fields of the CONV core registers.
 mod conv {
     pub const CHANNEL_BLOCK: u32 = 16;
-    pub const INPUT_BLOCK: u32 = 32;
     pub const IGNORE_LOAD: u32 = 1;
     pub const IGNORE_COMPUTE: u32 = 2;
     pub const START_COMPUTE: u32 = 1;
     pub const START_LOAD: u32 = 2;
     /// Load flags: what to load, the bank, and the enable of the read port.
     pub const LOAD_WEIGHTS: u32 = 0x101;
-    pub const LOAD_PARAMS: u32 = 0x102;
     pub const LOAD_BANK: u32 = 7;
     /// Compute reads weights from bank 0 or 1.
-    pub const COMPUTE: u32 = 0x8000_0000;
     pub const COMPUTE_BANK: u32 = 30;
     /// Enables of the read ports: input and weights, and partial sums.
     pub const PORTS: u32 = 5;
     pub const SUMS_PORT: u32 = 2;
-    /// Writes 32-bit partial sums and not S8 results.
-    pub const PARTIAL_OUTPUT: u32 = 0x0600_0000;
-    pub const S4_WEIGHTS: u32 = 0x1c00_0000;
+    /// Writes FP32 and not BF16 data.
+    pub const FP32_OUTPUT: u32 = 0x0200_0000;
+    /// Position of the number of output blocks minus one in the mode.
+    pub const OUTPUT_BLOCKS: u32 = 26;
     /// Pass bits: do not add to earlier sums, add the sums of the port, and do not scale.
     pub const NO_SUMS: u32 = 1 << 22;
     pub const ADD_SUMS: u32 = 1 << 23;
     pub const PARTIAL: u32 = 1 << 28;
-    /// Input channels that the array buffer holds. It holds as many whole rows as fit.
-    pub const BUFFER_CHANNELS: u32 = 4096;
+    /// Bytes of activations that the array buffer holds. It holds as many whole rows as fit.
+    pub const BUFFER_BYTES: u32 = 4096;
     pub const BUFFER_ROWS: u32 = 16;
-    /// Mode for a batch that is shorter than the array.
-    pub const SINGLE_ROW: u32 = 0xc000_0000;
+    /// Rows of the array, and the position of the field for a batch that is shorter.
+    pub const ARRAY_ROWS: u32 = 8;
+    pub const REPEAT: u32 = 30;
     pub const BATCH: u32 = 12;
     /// Always 1.0 as a 32-bit float.
     pub const REG_SCALE: u8 = 0x14;
+
+    /// Register fields that depend on the number format.
+    pub struct Fields {
+        pub load_shape: u32,
+        pub load_params: u32,
+        pub batch: u32,
+        pub compute: u32,
+        /// Compute field for partial sums.
+        pub partial: u32,
+        pub buffer: u32,
+        /// Input channels in one block.
+        pub input_block: u32,
+        pub weight_lut: [u32; 8],
+    }
+}
+
+fn conv_fields(format: &Format) -> conv::Fields {
+    let result = |results| match results {
+        FloatType::Bf16 => 0,
+        FloatType::Fp32 => conv::FP32_OUTPUT,
+    };
+    match *format {
+        Format::S8 { .. } => conv::Fields {
+            load_shape: 0,
+            load_params: 0x102,
+            batch: 0,
+            compute: 0x8000_0000,
+            partial: 0x8600_0000,
+            buffer: 0x80,
+            input_block: 32,
+            weight_lut: [0; 8],
+        },
+        Format::Group128 { values, results } => conv::Fields {
+            load_shape: 0x4c80_0000,
+            load_params: 0x102,
+            batch: 0x4000_0000,
+            compute: 0x8446_0000 | result(results),
+            partial: 0x8646_0000,
+            buffer: 0,
+            input_block: 16,
+            weight_lut: values,
+        },
+        Format::Nvfp4 { results } => conv::Fields {
+            load_shape: 0x1d20_0000,
+            load_params: 0xd02,
+            batch: 0x1000_0000,
+            compute: 0x9c96_0000 | result(results),
+            partial: 0x9e96_0000,
+            buffer: 0,
+            input_block: 32,
+            weight_lut: [0; 8],
+        },
+    }
 }
 
 fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
-    let in_blocks = job.input_channels / conv::INPUT_BLOCK;
+    let fields = conv_fields(&job.format);
+    let in_blocks = job.input_channels / fields.input_block;
     let out_blocks = job.output_channels / conv::CHANNEL_BLOCK;
     let batch = (job.batch - 1) << conv::BATCH;
-    let mut mode = conv::S4_WEIGHTS | (job.input_channels / 4 - 8);
-    if job.batch == 1 {
-        mode |= conv::SINGLE_ROW;
-    }
-    let (pass, partial_output) = match job.pass {
-        Pass::Whole => (conv::NO_SUMS, 0),
-        Pass::First => (conv::NO_SUMS | conv::PARTIAL, conv::PARTIAL_OUTPUT),
-        Pass::Middle => (conv::PARTIAL, conv::PARTIAL_OUTPUT),
-        Pass::Last { .. } => (conv::ADD_SUMS, 0),
+    // The array computes a short batch again until its rows are full.
+    let array_rows = job.batch.min(conv::ARRAY_ROWS).next_power_of_two();
+    let repeat = (conv::ARRAY_ROWS / array_rows).ilog2();
+    let mode =
+        (repeat << conv::REPEAT) | ((out_blocks - 1) << conv::OUTPUT_BLOCKS) | (8 * in_blocks - 8);
+    let (pass, compute) = match job.pass {
+        Pass::Whole => (conv::NO_SUMS, fields.compute),
+        Pass::First => (conv::NO_SUMS | conv::PARTIAL, fields.partial),
+        Pass::Middle => (conv::PARTIAL, fields.partial),
+        Pass::Last { .. } => (conv::ADD_SUMS, fields.compute),
     };
-    let rows = conv::BUFFER_CHANNELS / job.input_channels;
-    let compute = conv::COMPUTE | partial_output | (bank << conv::COMPUTE_BANK);
+    let rows = conv::BUFFER_BYTES / job.input.view.line_bytes;
+    let compute = compute | (bank << conv::COMPUTE_BANK);
 
     stream.set(
         conv_regs::LOAD_SHAPE,
-        ((out_blocks - 1) << 13) | (in_blocks - 1),
+        fields.load_shape | ((out_blocks - 1) << 13) | (in_blocks - 1),
     );
     stream.set(
         conv_regs::LOAD_FLAGS,
         conv::LOAD_WEIGHTS | (bank << conv::LOAD_BANK),
     );
     stream.set(conv_regs::LOAD_BEATS_M1, job.weights.view.beats() - 1);
-    for addr in conv_regs::WEIGHT_LUT0..=conv_regs::WEIGHT_LUT7 {
-        stream.set(addr, 0);
+    for (addr, value) in (conv_regs::WEIGHT_LUT0..).zip(fields.weight_lut) {
+        stream.set(addr, value);
     }
     stream.start(conv::START_LOAD);
     stream.set(conv_regs::IDLE_MASK, conv::IGNORE_COMPUTE);
     stream.wait_idle();
     stream.set(
         conv_regs::LOAD_FLAGS,
-        conv::LOAD_PARAMS | (bank << conv::LOAD_BANK),
+        fields.load_params | (bank << conv::LOAD_BANK),
     );
     stream.set(conv_regs::LOAD_BEATS_M1, job.params.view.beats() - 1);
     stream.start(conv::START_LOAD);
@@ -423,11 +558,14 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     }
     for (addr, value) in [
         (conv_regs::PORTS, ports),
-        (conv_regs::BATCH, batch),
+        (conv_regs::BATCH, fields.batch | batch),
         (conv_regs::COMPUTE, compute),
         (conv_regs::MODE, mode),
         (conv_regs::PASS, pass | batch),
-        (conv_regs::BUFFER, (rows << conv::BUFFER_ROWS) | 0x80),
+        (
+            conv_regs::BUFFER,
+            (rows << conv::BUFFER_ROWS) | fields.buffer,
+        ),
         (conv::REG_SCALE, 1.0f32.to_bits()),
         (conv_regs::IN_BEATS_M1, job.input.view.beats() - 1),
         (conv_regs::OUT_BEATS_M1, job.output.view.beats() - 1),

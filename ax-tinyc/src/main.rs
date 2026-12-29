@@ -2,8 +2,10 @@
 //! matmul, or convert a kernel to and from assembly text.
 use ax_tinyc::{
     asm,
-    axmodel::patch_axmodel_weight_lut, compile::{CodeTable, MatMul}, patch_conv_weight_lut, DEFAULT_S4_LUT_BF16,
-    DEFAULT_S4_LUT_FP8_E4M3, LM16_LUT_FP8_E4M3, NF4_LUT_BF16, NF4_LUT_FP8_E4M3,
+    axmodel::patch_axmodel_weight_lut,
+    compile::{CodeTable, FloatType, Format, MatMul},
+    patch_conv_weight_lut, DEFAULT_S4_LUT_BF16, DEFAULT_S4_LUT_FP8_E4M3, LM16_LUT_FP8_E4M3,
+    NF4_LUT_BF16, NF4_LUT_FP8_E4M3,
 };
 use std::env;
 use std::fs;
@@ -12,13 +14,21 @@ const USAGE: &str = "usage:
   ax-tinyc asm <in.asm> <out.axmodel>
   ax-tinyc disasm <in.axmodel> <out.asm>
   ax-tinyc <in.axmodel> <out.axmodel> <nf4-fp8|lm16-fp8|nf4-bf16>
-  ax-tinyc matmul <cores> <batch> <inputs> <outputs> <scale> <s4|code table file> <out.asm>";
+  ax-tinyc matmul <cores> <batch> <inputs> <outputs> <format> <plain|code table file> <out.asm>
+
+matmul formats:
+  s8:<scale>       S8 activations and results, S4 weights, one scale
+  g128:<results>   BF16 activations, S4 weights, an FP32 scale for each 128 inputs
+  nvfp4:<results>  BF16 activations, FP4 weights, an FP8 scale for each 16 inputs
+The results are bf16 or fp32.";
 
 fn code_table(path: &str) -> Result<CodeTable, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let mut entries = Vec::new();
     for entry in bytes.chunks(2) {
-        let entry = entry.try_into().map_err(|_| format!("{path} has an odd size"))?;
+        let entry = entry
+            .try_into()
+            .map_err(|_| format!("{path} has an odd size"))?;
         entries.push(u16::from_le_bytes(entry));
     }
     let table = entries.try_into();
@@ -26,8 +36,33 @@ fn code_table(path: &str) -> Result<CodeTable, String> {
     Ok(CodeTable(table))
 }
 
+fn format(text: &str) -> Result<Format, String> {
+    let unknown = || format!("unknown format: {text}");
+    let (name, value) = text.split_once(':').ok_or_else(unknown)?;
+    let results = || match value {
+        "bf16" => Ok(FloatType::Bf16),
+        "fp32" => Ok(FloatType::Fp32),
+        _ => Err(unknown()),
+    };
+    match name {
+        "s8" => Ok(Format::S8 {
+            scale: value
+                .parse()
+                .map_err(|_| format!("not a number: {value}"))?,
+        }),
+        "g128" => Ok(Format::Group128 {
+            values: DEFAULT_S4_LUT_FP8_E4M3,
+            results: results()?,
+        }),
+        "nvfp4" => Ok(Format::Nvfp4 {
+            results: results()?,
+        }),
+        _ => Err(unknown()),
+    }
+}
+
 fn matmul(args: &[String]) -> Result<(), String> {
-    let [cores, batch, inputs, outputs, scale, weights, path] = args else {
+    let [cores, batch, inputs, outputs, numbers, weights, path] = args else {
         return Err(USAGE.into());
     };
     let size = |text: &String| text.parse().map_err(|_| format!("not a size: {text}"));
@@ -36,9 +71,9 @@ fn matmul(args: &[String]) -> Result<(), String> {
         batch: size(batch)?,
         inputs: size(inputs)?,
         outputs: size(outputs)?,
-        scale: scale.parse().map_err(|_| format!("not a number: {scale}"))?,
+        format: format(numbers)?,
         codes: match weights.as_str() {
-            "s4" => None,
+            "plain" => None,
             path => Some(code_table(path)?),
         },
     };
@@ -88,16 +123,18 @@ fn main() {
     let mut data = fs::read(&args[1]).expect("read input");
     match args[3].as_str() {
         "nf4-fp8" => {
-            let rep = patch_axmodel_weight_lut(&mut data, &DEFAULT_S4_LUT_FP8_E4M3, &NF4_LUT_FP8_E4M3)
-                .expect("patch axmodel");
+            let rep =
+                patch_axmodel_weight_lut(&mut data, &DEFAULT_S4_LUT_FP8_E4M3, &NF4_LUT_FP8_E4M3)
+                    .expect("patch axmodel");
             println!(
                 "patched {} site(s) across {} core(s) -> {}",
                 rep.sites_patched, rep.cores_patched, args[2]
             );
         }
         "lm16-fp8" => {
-            let rep = patch_axmodel_weight_lut(&mut data, &DEFAULT_S4_LUT_FP8_E4M3, &LM16_LUT_FP8_E4M3)
-                .expect("patch axmodel");
+            let rep =
+                patch_axmodel_weight_lut(&mut data, &DEFAULT_S4_LUT_FP8_E4M3, &LM16_LUT_FP8_E4M3)
+                    .expect("patch axmodel");
             println!(
                 "patched {} site(s) across {} core(s) -> {}",
                 rep.sites_patched, rep.cores_patched, args[2]

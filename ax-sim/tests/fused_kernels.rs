@@ -1,13 +1,13 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::write_axmodel;
-use ax_tinyc::compile::{Fused, MatMul, Stage};
+use ax_tinyc::compile::{Format, Fused, MatMul, Stage};
 
 const SQUARE: MatMul = MatMul {
     cores: 4,
     batch: 64,
     inputs: 2048,
     outputs: 2048,
-    scale: 0.05,
+    format: Format::S8 { scale: 0.05 },
     codes: None,
 };
 
@@ -16,6 +16,7 @@ fn stage(matmul: MatMul, input: &str, weights: &str, output: &str) -> Stage {
         matmul,
         input: input.into(),
         weights: weights.into(),
+        scales: None,
         output: output.into(),
     }
 }
@@ -24,7 +25,7 @@ fn stage(matmul: MatMul, input: &str, weights: &str, output: &str) -> Stage {
 fn fused(cores: u32) -> Fused {
     let first = MatMul { cores, ..SQUARE };
     let other_scale = MatMul {
-        scale: 0.01,
+        format: Format::S8 { scale: 0.01 },
         ..first
     };
     Fused {
@@ -73,8 +74,9 @@ fn incorrect_stages_are_errors() {
     let other_shape = |k: &mut Fused| k.stages[2].matmul.inputs = 1024;
     let other_cores = |k: &mut Fused| k.stages[1].matmul.cores = 1;
     let two_uses = |k: &mut Fused| k.stages[1].weights = "x_offset".into();
+    let no_scales = |k: &mut Fused| k.stages[2].scales = Some("s".into());
     let empty = |k: &mut Fused| k.stages.clear();
-    let changes: [fn(&mut Fused); 8] = [
+    let changes: [fn(&mut Fused); 9] = [
         not_stored,
         unused,
         unknown,
@@ -82,6 +84,7 @@ fn incorrect_stages_are_errors() {
         other_shape,
         other_cores,
         two_uses,
+        no_scales,
         empty,
     ];
     for (index, change) in changes.into_iter().enumerate() {
