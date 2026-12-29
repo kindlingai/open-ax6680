@@ -5,7 +5,7 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 edition = "2021"
-description = "Latency benchmark for .axmodel files on AX8860P devices"
+description = "Benchmark and correctness test for .axmodel kernels on AX8860P devices"
 
 [[bin]]
 name = "ax-bench"
@@ -13,3 +13,4 @@ path = "src/main.rs"
 
 [dependencies]
 libloading = "0.8"
+open-ax8860-tinyc.workspace = true

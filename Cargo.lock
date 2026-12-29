@@ -39,6 +39,7 @@ name = "open-ax8860-bench"
 version = "0.2.1"
 dependencies = [
  "libloading",
+ "open-ax8860-tinyc",
 ]
 
 [[package]]
