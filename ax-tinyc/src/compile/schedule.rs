@@ -1,14 +1,16 @@
 //! Turns jobs into instruction streams, and streams into dispatcher programs.
 
-use super::kernel::OCM_START;
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Kernel, LookupJob, Pass, Read,
     Repeat, TensorId, VectorJob, View, When, Write,
 };
+use super::kernel::{OCM_START, POINTER_BYTES};
 use super::matmul::{FloatType, Format};
 use super::stream::Stream;
 use super::vector::{function_core, vector_core};
-use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
+use crate::asm::{
+    pointer_names, Code, Copy, Core, Module, Program, Statement, StreamCode, Symbol, LINE_BYTES,
+};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::lz;
 use crate::regs::{
@@ -41,7 +43,8 @@ pub(super) const SLOTS: usize = 5;
 const IO: u8 = 0;
 const COMPUTE: u8 = 1;
 
-/// OCM ranges for the microcode of the two dispatcher programs.
+/// OCM ranges for the microcode of the two dispatcher programs. The IO microcode starts after
+/// the DRAM pointers.
 const IO_CODE: Range<u32> = 0x800..0xbc00;
 const COMPUTE_CODE: Range<u32> = 0xbc00..OCM_START;
 /// Bytes that one copy moves to OCM. Larger copies are not known to operate on the hardware.
@@ -819,8 +822,14 @@ fn program(code: &ProgramCode) -> Program {
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
         let whens = code.when.iter().enumerate();
+        let mut tested = false;
         for (index, when) in whens.clone().rev() {
             if when.segments.start == number {
+                // Both programs must read the register before the next test changes it.
+                if tested {
+                    statements.push(Inst::barrier().into());
+                }
+                tested = true;
                 statements.extend(code.go_if_zero(when.word, format!("skip{index}")));
             }
         }
@@ -900,7 +909,12 @@ struct Segment {
 
 impl Scheduler {
     /// Take the streams of the segment `index`. The counts of completed writes continue.
-    fn end_segment(&mut self, index: usize, stored: bool) -> Result<Segment, String> {
+    fn end_segment(
+        &mut self,
+        index: usize,
+        io_code: Range<u32>,
+        stored: bool,
+    ) -> Result<Segment, String> {
         let mut compute = Vec::new();
         let mut io = Vec::new();
         for (&unit_index, unit) in &mut self.units {
@@ -924,16 +938,19 @@ impl Scheduler {
             }
         }
         Ok(Segment {
-            io: sections(&format!("io{index}"), IO_CODE, io, stored)?,
+            io: sections(&format!("io{index}"), io_code, io, stored)?,
             compute: sections(&format!("compute{index}"), COMPUTE_CODE, compute, stored)?,
         })
     }
 }
 
 /// Schedule the jobs of a kernel on one core.
-pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
+pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     /// The runtime sets this dispatcher register to the base of the shared sync registers.
     const SHARED_SYNC_GPR: u8 = 3;
+    let pointers = pointer_names(module).len() as u32;
+    let pointers_end = (pointers * POINTER_BYTES).next_multiple_of(LINE_BYTES as u32);
+    let io_code = IO_CODE.start.max(pointers_end)..IO_CODE.end;
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
     let mut counts = vec![Counts::new()];
@@ -945,7 +962,7 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             }
             scheduler.job(*eu, job)?;
         }
-        segments.push(scheduler.end_segment(index, kernel.stored())?);
+        segments.push(scheduler.end_segment(index, io_code.clone(), kernel.stored())?);
         let done = scheduler.units.iter();
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);

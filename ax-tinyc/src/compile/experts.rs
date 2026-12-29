@@ -167,7 +167,8 @@ impl Experts {
         for core in 0..self.cores {
             let mut kernel = Kernel::default();
             self.lower(&mut kernel, &module, core)?;
-            module.cores.push(schedule(&kernel)?);
+            let core = schedule(&module, &kernel)?;
+            module.cores.push(core);
         }
         Ok(module)
     }

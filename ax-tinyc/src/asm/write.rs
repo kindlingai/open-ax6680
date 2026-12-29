@@ -266,6 +266,15 @@ fn check_pointers(module: &Module) -> Result<(), String> {
     if names != usual {
         return Err(format!("the pointers are {names:?}, not {usual:?}"));
     }
+    let end = size_of::<u64>() * names.len();
+    for code in module.cores.iter().flat_map(|core| &core.code) {
+        if let Some(&start) = code.ocm.iter().find(|&&start| (start as usize) < end) {
+            let name = &code.name;
+            return Err(format!(
+                "{name} is at {start:#x}, but the DRAM pointers use {end:#x} bytes"
+            ));
+        }
+    }
     Ok(())
 }
 

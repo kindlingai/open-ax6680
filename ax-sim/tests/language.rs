@@ -1,8 +1,11 @@
 //! Kernels in the kernel language.
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{write_axmodel, Module};
+use ax_tinyc::axmodel::{core_programs, find_core_streams};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
+use ax_tinyc::isa::Decoded;
 use ax_tinyc::kernels::{ECHO, MATMUL_NVFP4, QWEN4_RESIDENT};
+use std::collections::HashSet;
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
 
@@ -160,7 +163,24 @@ fn a_when_can_be_in_another_when() {
         );
     let module = Source::parse(&source).expect("a source");
     let module = module.module(&[]).expect("a module");
-    write_axmodel(&module).expect("a kernel");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+
+    // The other program of the core can read a register until the next barrier.
+    for core in find_core_streams(&axmodel).expect("the cores") {
+        for program in core_programs(&axmodel, &core).expect("the programs") {
+            let mut tested = HashSet::new();
+            for inst in program.insts {
+                match inst {
+                    Decoded::Barrier => tested.clear(),
+                    Decoded::BranchZ { gpr, .. } => {
+                        tested.insert(gpr);
+                    }
+                    Decoded::Ldm { gpr_start, .. } => assert!(!tested.contains(&gpr_start)),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -214,4 +234,24 @@ fn a_vector_operand_can_have_one_element_for_each_row() {
         let error = build(factor).expect_err(factor);
         assert!(error.contains("an operand is"), "{factor}: {error}");
     }
+}
+
+#[test]
+fn microcode_does_not_replace_the_pointers_of_many_inputs() {
+    let source = "kernel k
+for i in 0..200 {
+    input x[i] u8[1024]
+}
+output y u8[1024]
+segment {
+    last = load x[199]
+    y[:] = store last
+}
+";
+    let module = Source::parse(source).expect("a source");
+    let mut module = module.module(&[]).expect("a module");
+    write_axmodel(&module).expect("a kernel");
+    module.cores[0].code[0].ocm[0] = 0x800;
+    let error = write_axmodel(&module).expect_err("an overlap");
+    assert!(error.contains("DRAM pointers"), "{error}");
 }
