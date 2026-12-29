@@ -206,9 +206,9 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
     Ok(())
 }
 
-/// The table of SiLU, with zeros at its end to keep later constants in whole beats.
-pub(super) fn silu_table() -> Vec<u8> {
-    let mut table = Function::Silu.table();
+/// The table of a function, with zeros at its end to keep later constants in whole beats.
+pub(super) fn function_table(function: Function) -> Vec<u8> {
+    let mut table = function.table();
     table.resize(TABLE_BYTES.next_multiple_of(BEAT_BYTES) as usize, 0);
     table
 }
@@ -297,7 +297,7 @@ pub(super) fn load_silu_table(
     constants: u32,
     at: u32,
 ) -> Result<Read, String> {
-    let mut table = load_constant(kernel, Some(constants), at, &silu_table())?;
+    let mut table = load_constant(kernel, Some(constants), at, &function_table(Function::Silu))?;
     table.view.line_bytes = TABLE_BYTES;
     Ok(table)
 }

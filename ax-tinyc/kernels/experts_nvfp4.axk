@@ -8,7 +8,7 @@ param hidden = 2048 in 512..=1048576 step 512
 param inner = 512 in 512..=1048576 step 512
 
 # Products of 128 outputs that have their weights in one load.
-param gate_up_joined = 2 in [1, 2, 4, 8]
+param gate_up_joined = 4 in [1, 2, 4, 8]
 param down_joined = 8 in [1, 2, 4, 8, 16]
 
 cores n_cores

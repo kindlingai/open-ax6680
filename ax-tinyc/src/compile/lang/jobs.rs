@@ -14,7 +14,7 @@ use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, FloatType, Format, MatMul, CONV_UNITS,
     DAU_UNITS, JOB_OUTPUTS, LINE_INPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS, TENG_UNITS,
 };
-use crate::compile::vector::silu_table;
+use crate::compile::vector::function_table;
 use crate::DEFAULT_S4_LUT_FP8_E4M3;
 
 type Result<T> = std::result::Result<T, String>;
@@ -32,8 +32,22 @@ const BANK_INPUTS: u32 = 1536;
 
 /// The data of a constant, and the type of the tensor that a load of it gives.
 pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Element, Vec<u32>)> {
+    let table = function
+        .strip_prefix("teng.")
+        .and_then(|name| name.strip_suffix("_table"));
+    if let (Some(function), []) = (table.and_then(Function::parse), operands) {
+        return Ok((function_table(function), U8, vec![TABLE_BYTES]));
+    }
     match (function, operands) {
-        ("teng.silu_table", []) => Ok((silu_table(), U8, vec![TABLE_BYTES])),
+        // One element has the same value in a full beat.
+        ("teng.value", [value]) => {
+            let bits = (value.to_bits() >> 16) as u16;
+            if f32::from_bits(u32::from(bits) << 16) != *value {
+                return Err(format!("bf16 cannot hold {value}"));
+            }
+            let beat = BEAT_BYTES as usize / size_of::<u16>();
+            Ok((bits.to_le_bytes().repeat(beat), BF16, vec![1]))
+        }
         ("conv.scale", [scale]) => {
             if !scale.is_finite() || *scale <= 0.0 {
                 return Err("a scale must be a positive number".into());
@@ -93,7 +107,12 @@ impl Machine<'_> {
             ("teng.mul_add", _) => {
                 self.vector(call, VectorOp::MultiplyAdd, &operands, target, keep)
             }
-            ("teng.silu", [table, input]) => self.silu(call, table, input, target, keep),
+            ("teng.silu", [table, input]) => {
+                self.function(call, Function::Silu, [table, input], target, keep)
+            }
+            ("teng.sigmoid", [table, input]) => {
+                self.function(call, Function::Sigmoid, [table, input], target, keep)
+            }
             _ => match op.strip_prefix("conv.") {
                 Some(kind) => {
                     let target = target.ok_or("a product needs a target, such as y[..] = ...")?;
@@ -322,11 +341,11 @@ impl Machine<'_> {
         Ok(to)
     }
 
-    fn silu(
+    fn function(
         &mut self,
         call: &Call,
-        table: &Slice,
-        input: &Slice,
+        function: Function,
+        [table, input]: [&Slice; 2],
         target: Option<Slice>,
         keep: bool,
     ) -> Result<Slice> {
@@ -334,7 +353,7 @@ impl Machine<'_> {
         expect_shape("the input", input, BF16, &input.shape())?;
         let to = self.target(target, BF16, &input.shape(), keep)?;
         let job = FunctionJob {
-            function: Function::Silu,
+            function,
             table: read(table, table.line()?)?,
             input: read(input, input.rows()?)?,
             output: write(&to, to.rows()?)?,
