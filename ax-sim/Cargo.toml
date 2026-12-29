@@ -1,6 +1,8 @@
 [package]
 name = "open-ax6680-sim"
 version.workspace = true
+license.workspace = true
+repository.workspace = true
 edition = "2021"
 publish = false
 description = "Functional and latency simulator for verified AX8860P (Neutron v7) SDMA hfm_dec and CONV weight_lut0..7 behavior"
