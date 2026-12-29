@@ -249,6 +249,23 @@ pub fn has_link_programs(axmodel: &[u8]) -> Result<bool, String> {
     Ok(fb_field(fb, root, LINK_FIELD)?.is_some())
 }
 
+/// Number of input and output buffers that the runtime gives to a kernel. Each argument has one
+/// for its data and one for its offset.
+pub fn count_buffers(axmodel: &[u8]) -> Result<usize, String> {
+    const ROOT_MEMORY: usize = 5;
+    const MEMORY_INPUTS: usize = 0;
+    const MEMORY_OUTPUTS: usize = 1;
+    let span = find_dot_neu_span(axmodel)?;
+    let fb = &axmodel[span.offset..span.offset + span.len];
+    let root = fb_u32(fb, 0)? as usize;
+    let memory = fb_follow(fb, root, ROOT_MEMORY)?;
+    let mut buffers = 0;
+    for field in [MEMORY_INPUTS, MEMORY_OUTPUTS] {
+        buffers += fb_tables(fb, fb_follow(fb, memory, field)?)?.len();
+    }
+    Ok(buffers)
+}
+
 /// Instruction DMA registers of the dispatcher (`eu == 0`).
 pub(crate) mod idma {
     pub const START: u8 = 0x0;

@@ -7,7 +7,7 @@ use super::unit::{
     core_job, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD,
     SLOTS, UNITS,
 };
-use ax_tinyc::axmodel::{core_programs, find_core_streams, has_link_programs};
+use ax_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
 use ax_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
@@ -265,6 +265,7 @@ struct Core {
 
 struct Engine<'a> {
     costs: &'a Costs,
+    buffers: usize,
     now: f64,
     order: u64,
     events: BinaryHeap<Timed>,
@@ -297,19 +298,20 @@ pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
         }
         cores.push(sources);
     }
-    run(cores, costs)
+    run(cores, count_buffers(axmodel)?, costs)
 }
 
-fn run(cores: Vec<Vec<Source>>, costs: &Costs) -> Result<Report, String> {
-    let mut engine = Engine::new(cores, costs);
+fn run(cores: Vec<Vec<Source>>, buffers: usize, costs: &Costs) -> Result<Report, String> {
+    let mut engine = Engine::new(cores, buffers, costs);
     engine.run()?;
     Ok(engine.report())
 }
 
 impl<'a> Engine<'a> {
-    fn new(cores: Vec<Vec<Source>>, costs: &'a Costs) -> Self {
+    fn new(cores: Vec<Vec<Source>>, buffers: usize, costs: &'a Costs) -> Self {
         let mut engine = Self {
             costs,
+            buffers,
             now: 0.0,
             order: 0,
             events: BinaryHeap::new(),
@@ -868,7 +870,7 @@ impl<'a> Engine<'a> {
     fn report(&self) -> Report {
         let mut report = Report {
             total: 0.0,
-            launch: self.costs.launch(self.cores.len()),
+            launch: self.costs.launch(self.cores.len(), self.buffers),
             core_cycles: Vec::new(),
             unit_busy: BTreeMap::new(),
             idma_busy: 0.0,
@@ -1017,7 +1019,7 @@ mod tests {
     }
 
     fn core_time(cores: Vec<Vec<Source>>) -> f64 {
-        run(cores, &Costs::AX8860P).expect("run").core_cycles[0]
+        run(cores, 0, &Costs::AX8860P).expect("run").core_cycles[0]
     }
 
     #[test]
@@ -1031,7 +1033,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_never_completes_is_an_error() {
-        let error = run(vec![vec![copy(100, 101)]], &Costs::AX8860P).expect_err("must stop");
+        let error = run(vec![vec![copy(100, 101)]], 0, &Costs::AX8860P).expect_err("must stop");
         assert!(
             error.contains("unit 9 stream 3: transfer has 1 beats left"),
             "{error}"

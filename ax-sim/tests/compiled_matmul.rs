@@ -59,19 +59,19 @@ const VENDOR_CYCLES: [(MatMul, f64); 9] = [
         },
         16_500.0,
     ),
-    (WIDE, 50_300.0),
-    (REUSED_BANKS, 178_400.0),
-    (CODED, 130_600.0),
-    (GROUP128, 63_800.0),
+    (WIDE, 51_600.0),
+    (REUSED_BANKS, 183_500.0),
+    (CODED, 133_900.0),
+    (GROUP128, 65_100.0),
     (
         MatMul {
             batch: 64,
             ..GROUP128
         },
-        78_100.0,
+        79_800.0,
     ),
-    (NVFP4, 194_000.0),
-    (MatMul { batch: 64, ..NVFP4 }, 219_100.0),
+    (NVFP4, 199_500.0),
+    (MatMul { batch: 64, ..NVFP4 }, 225_000.0),
 ];
 
 #[test]
@@ -139,7 +139,7 @@ fn a_batch_that_does_not_fit_is_divided() {
         let module = matmul.module().expect("generate");
         let axmodel = write_axmodel(&module).expect("assemble");
         let time = simulate(&axmodel, &Costs::AX8860P).expect("simulate");
-        time.total - Costs::AX8860P.launch(1)
+        time.total - Costs::AX8860P.launch(1, 0)
     };
     // OCM holds 750 rows of this product, but not 1500.
     let ratio = time(1500) / time(750);

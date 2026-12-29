@@ -24,6 +24,8 @@ pub struct Costs {
     pub launch_first_core: f64,
     /// More launch time for each other core.
     pub launch_next_core: f64,
+    /// More launch time for each buffer that the runtime gives to the kernel.
+    pub launch_buffer: f64,
 }
 
 impl Costs {
@@ -33,17 +35,20 @@ impl Costs {
         conv_block_pair: 8.4,
         idma_bytes: 4.4,
         dram_latency: 84.0,
-        dram_bytes: 216.0,
-        launch_first_core: 107_000.0,
-        launch_next_core: 2_100.0,
+        dram_bytes: 209.4,
+        launch_first_core: 106_300.0,
+        launch_next_core: 4_000.0,
+        launch_buffer: 540.0,
     };
 
-    pub fn launch(&self, cores: usize) -> f64 {
-        self.launch_first_core + self.launch_next_core * (cores as f64 - 1.0)
+    pub fn launch(&self, cores: usize, buffers: usize) -> f64 {
+        self.launch_first_core
+            + self.launch_next_core * (cores as f64 - 1.0)
+            + self.launch_buffer * buffers as f64
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 8] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 9] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
@@ -53,6 +58,7 @@ impl Costs {
             ("dram_bytes", &mut self.dram_bytes),
             ("launch_first_core", &mut self.launch_first_core),
             ("launch_next_core", &mut self.launch_next_core),
+            ("launch_buffer", &mut self.launch_buffer),
         ]
     }
 
