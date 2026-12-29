@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/kindlingai/open-ax8860/compare/v0.2.0...v0.2.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use only matches that the hardware can decode ([#17](https://github.com/kindlingai/open-ax8860/issues/17)) ([306f699](https://github.com/kindlingai/open-ax8860/commit/306f69958367dbfc8fb3face9bcf870f4cfc5f9b))
+
 ## [0.2.0](https://github.com/kindlingai/open-ax8860/compare/v0.1.2...v0.2.0) (2026-12-29)
 
 
