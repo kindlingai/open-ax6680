@@ -569,9 +569,9 @@ impl Machine<'_> {
         let (least, most, step) = match format {
             Format::S8 { .. } => (MIN_PASS_INPUTS, BANK_INPUTS, LINE_INPUTS),
             Format::Group128 { .. } => (128, TRANSPOSE_INPUTS, 128),
-            Format::Nvfp4 { .. } => (LINE_INPUTS, TRANSPOSE_INPUTS, LINE_INPUTS),
-            // A bank holds 64 KB of weights.
-            Format::Bf16 { .. } => (16, 256, 16),
+            Format::Nvfp4 { .. } => (LINE_INPUTS, BANK_INPUTS, LINE_INPUTS),
+            // An input has 4 times the bits of the other formats.
+            Format::Bf16 { .. } => (16, BANK_INPUTS / 4, 16),
         };
         if matches!(format, Format::Bf16 { .. }) && position != "whole" {
             return Err("a product of bf16 weights must have all inputs in one job".into());

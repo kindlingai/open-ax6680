@@ -12,7 +12,6 @@ use crate::asm::{
     pointer_names, Code, Copy, Core, Module, Program, Statement, StreamCode, Symbol, LINE_BYTES,
 };
 use crate::isa::{AddType, EuId, Inst, SyncOp};
-use crate::lz;
 use crate::regs::{
     conv_core as conv_regs, dau_core, dispatcher, sdma_core as sdma_regs, teng_core, unit,
 };
@@ -47,9 +46,6 @@ const COMPUTE: u8 = 1;
 /// the DRAM pointers.
 const IO_CODE: Range<u32> = 0x800..0xbc00;
 const COMPUTE_CODE: Range<u32> = 0xbc00..OCM_START;
-/// Bytes that one copy moves to OCM. Larger copies are not known to operate on the hardware.
-/// A stream that is longer has its own copy.
-const COPY_BYTES: usize = 0x12000;
 
 struct Unit {
     streams: [Stream; SLOTS],
@@ -641,41 +637,29 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     stream.start(conv::START_COMPUTE);
 }
 
-/// Put streams in sections, one after the other in `range`. The data of a section has
-/// `COPY_BYTES` or less in OCM and in the file.
-fn sections(
+/// Put streams in one section, one after the other from the start of `range`.
+fn section(
     name: &str,
     range: Range<u32>,
     streams: Vec<StreamCode>,
     stored: bool,
 ) -> Result<Vec<Code>, String> {
-    let copied = |raw| if stored { lz::stored_bytes(raw) } else { raw };
-    let mut sections: Vec<Code> = Vec::new();
-    let mut used = 0;
-    let mut in_section = 0;
-    for stream in streams {
-        let bytes = stream.lines() * LINE_BYTES;
-        if sections.is_empty() || copied(in_section + bytes) > COPY_BYTES {
-            sections.push(Code {
-                name: format!("{name}.{}", sections.len()),
-                ocm: vec![range.start + used as u32],
-                stored,
-                streams: Vec::new(),
-            });
-            in_section = 0;
-        }
-        used += bytes;
-        in_section += bytes;
-        let section = sections.last_mut().expect("a section");
-        section.streams.push(stream);
-    }
+    let used: usize = streams.iter().map(|s| s.lines() * LINE_BYTES).sum();
     if used > range.len() {
         return Err(format!(
             "the {name} streams have {used} bytes, but their OCM range has {}",
             range.len()
         ));
     }
-    Ok(sections)
+    if streams.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Code {
+        name: format!("{name}.0"),
+        ocm: vec![range.start],
+        stored,
+        streams,
+    }])
 }
 
 /// Copy a section of compressed microcode to OCM.
@@ -964,8 +948,8 @@ impl Scheduler {
             }
         }
         Ok(Segment {
-            io: sections(&format!("io{index}"), io_code, io, stored)?,
-            compute: sections(&format!("compute{index}"), COMPUTE_CODE, compute, stored)?,
+            io: section(&format!("io{index}"), io_code, io, stored)?,
+            compute: section(&format!("compute{index}"), COMPUTE_CODE, compute, stored)?,
         })
     }
 }
