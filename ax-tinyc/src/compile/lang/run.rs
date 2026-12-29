@@ -1,6 +1,7 @@
 //! Runs the statements of a kernel for each core, and collects its jobs.
 
 use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
+use super::resident::{Bound, Commands, Selected, FILES};
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ElementType, Module};
 use crate::compile::fused::{exchange, exchange_registers, shared_regions};
@@ -52,14 +53,25 @@ fn include(
     read: &dyn Fn(&str) -> Result<String>,
 ) -> Result<()> {
     for statement in statements {
-        let StmtKind::Include(name) = &statement.kind else {
-            continue;
+        let (name, is_kernel) = match &statement.kind {
+            StmtKind::Include(name) => (name, false),
+            StmtKind::Command { file, .. } => (file, true),
+            StmtKind::For { body, .. } | StmtKind::Resident(body) => {
+                include(files, body, read)?;
+                continue;
+            }
+            StmtKind::If { then, other, .. } => {
+                include(files, then, read)?;
+                include(files, other, read)?;
+                continue;
+            }
+            _ => continue,
         };
         if files.contains_key(name) {
             continue;
         }
         let text = read(name).map_err(|e| format!("line {}: {e}", statement.line))?;
-        let (_, statements) = parse(&text, false).map_err(|e| format!("{name}: {e}"))?;
+        let (_, statements) = parse(&text, is_kernel).map_err(|e| format!("{name}: {e}"))?;
         files.insert(name.clone(), statements.clone());
         include(files, &statements, read)?;
     }
@@ -68,12 +80,15 @@ fn include(
 
 /// Declarations that do not depend on the core.
 #[derive(Default)]
-struct Header {
-    cores: Option<u32>,
-    inputs: Vec<Argument>,
-    outputs: Vec<Argument>,
-    constants: Vec<Constant>,
-    params: Vec<Param>,
+pub(super) struct Header {
+    pub cores: Option<u32>,
+    pub inputs: Vec<Argument>,
+    pub outputs: Vec<Argument>,
+    pub constants: Vec<Constant>,
+    pub params: Vec<Param>,
+    /// Names and numbers of elements.
+    pub flags: Vec<(String, u32)>,
+    pub commands: Option<Commands>,
 }
 
 impl Source {
@@ -98,6 +113,9 @@ impl Source {
     fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
         let (name, statements) = parse(source, true)?;
         let mut files = Files::new();
+        for (name, text) in FILES {
+            files.insert(name.into(), parse(text, false)?.1);
+        }
         include(&mut files, &statements, read)?;
         Ok(Self {
             name,
@@ -108,13 +126,9 @@ impl Source {
 
     fn header(&self, definitions: &[&str]) -> Result<Header> {
         let definitions = parse_definitions(definitions)?;
-        let mut machine = Machine::new(&definitions, &self.files, None, 0, Header::default());
+        let mut machine = Machine::new(definitions, &self.files, None, 0, Header::default());
         machine.block(&self.statements)?;
-        for name in definitions.keys() {
-            if machine.header.params.iter().all(|p| p.name != *name) {
-                return Err(format!("the kernel has no parameter {name}"));
-            }
-        }
+        machine.check_definitions()?;
         Ok(machine.header)
     }
 
@@ -123,39 +137,66 @@ impl Source {
         Ok(self.header(definitions)?.params)
     }
 
+    /// The commands that the host can send, for a kernel with a resident block.
+    pub fn commands(&self, definitions: &[&str]) -> Result<Commands> {
+        let commands = self.header(definitions)?.commands;
+        commands.ok_or_else(|| format!("the kernel {} has no resident block", self.name))
+    }
+
     /// Compile the kernel. Each definition replaces the default value of a parameter.
     pub fn module(&self, definitions: &[&str]) -> Result<Module> {
         let header = self.header(definitions)?;
         let cores = header.cores.unwrap_or(1);
-        let data = header.constants.iter().flat_map(|c| &c.data);
+        let commands = header.commands;
+        let mut constants = header.constants;
         let mut module = Module {
             name: self.name.clone(),
             ocm: OCM_START..OCM_END,
             inputs: header.inputs,
             outputs: header.outputs,
             shared: shared_regions(exchange_registers(cores)),
-            constants: data.copied().collect(),
+            constants: constant_bytes(&constants),
             fixed: Vec::new(),
             pointers: None,
             link: None,
             cores: Vec::new(),
         };
         let definitions = parse_definitions(definitions)?;
+        let mut kernels = Vec::new();
         for core in 0..cores {
+            // All cores use one table, so each core starts with the constants before it.
             let header = Header {
                 cores: Some(cores),
+                constants,
                 ..Header::default()
             };
-            let mut machine = Machine::new(&definitions, &self.files, Some(&module), core, header);
+            let mut machine = Machine::new(
+                definitions.clone(),
+                &self.files,
+                Some(&module),
+                core,
+                header,
+            );
+            machine.commands = commands.as_ref();
             machine.block(&self.statements)?;
             if machine.kernel.segments().is_empty() {
                 return Err("the kernel has no segment".into());
             }
-            let core = schedule(&module, &machine.kernel)?;
+            constants = machine.header.constants;
+            kernels.push(machine.kernel);
+        }
+        module.constants = constant_bytes(&constants);
+        for kernel in &kernels {
+            let core = schedule(&module, kernel)?;
             module.cores.push(core);
         }
         Ok(module)
     }
+}
+
+fn constant_bytes(constants: &[Constant]) -> Vec<u8> {
+    let data = constants.iter().flat_map(|c| &c.data);
+    data.copied().collect()
 }
 
 fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
@@ -177,15 +218,15 @@ fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
 
 /// The statements of one core, while they run.
 pub(super) struct Machine<'a> {
-    definitions: &'a HashMap<String, Value>,
-    files: &'a Files,
+    pub definitions: HashMap<String, Value>,
+    pub files: &'a Files,
     /// None while the machine collects the header. Then segments do not run.
     pub module: Option<&'a Module>,
     core: u32,
-    header: Header,
+    pub header: Header,
     pub kernel: Kernel,
     /// Names, from the outermost block to the innermost block.
-    scopes: Vec<HashMap<String, Value>>,
+    pub scopes: Vec<HashMap<String, Value>>,
     in_segment: bool,
     /// The scope of the block that has the segment. None in a group that a segment runs.
     segment_scope: Option<usize>,
@@ -194,7 +235,13 @@ pub(super) struct Machine<'a> {
     pub placed: HashMap<usize, Placed>,
     /// Jobs without `on` that each kind of unit has in this segment.
     pub turns: HashMap<&'static str, u32>,
-    groups: HashMap<String, (Vec<String>, Vec<Stmt>)>,
+    pub groups: HashMap<String, (Vec<String>, Vec<Stmt>)>,
+    /// Commands of the resident block that is open.
+    pub selected: Option<Vec<Selected>>,
+    /// The elements of all commands. None while the machine collects the header.
+    pub commands: Option<&'a Commands>,
+    /// The table and the flags of the command that runs.
+    pub bound: Option<Bound>,
     exchanges: u16,
     /// The last exchange of this segment. Loads of outputs wait for it.
     pub exchanged: Option<TensorId>,
@@ -281,7 +328,7 @@ fn call(name: &str, arguments: &[i64]) -> Result<i64> {
 
 impl<'a> Machine<'a> {
     fn new(
-        definitions: &'a HashMap<String, Value>,
+        definitions: HashMap<String, Value>,
         files: &'a Files,
         module: Option<&'a Module>,
         core: u32,
@@ -301,6 +348,9 @@ impl<'a> Machine<'a> {
             placed: HashMap::new(),
             turns: HashMap::new(),
             groups: HashMap::new(),
+            selected: None,
+            commands: None,
+            bound: None,
             exchanges: 0,
             exchanged: None,
             agreed: HashSet::new(),
@@ -321,12 +371,22 @@ impl<'a> Machine<'a> {
         all.nth(index).map_or("", |a| &a.name)
     }
 
-    fn find(&self, name: &str) -> Option<&Value> {
+    /// Each definition must be for a parameter.
+    pub fn check_definitions(&self) -> Result<()> {
+        for name in self.definitions.keys() {
+            if self.header.params.iter().all(|p| p.name != *name) {
+                return Err(format!("the kernel has no parameter {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Value> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
     /// Define a name in one of the open blocks. The first is the outermost block.
-    fn define(&mut self, name: &str, value: Value, scope: usize) -> Result<()> {
+    pub fn define(&mut self, name: &str, value: Value, scope: usize) -> Result<()> {
         let builtin = ["core", "cores", "free"];
         let scope = self.scopes.get_mut(scope).ok_or("no block is open")?;
         let is_tensor = matches!(value, Value::Tensor(_));
@@ -339,7 +399,7 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn innermost(&self) -> usize {
+    pub fn innermost(&self) -> usize {
         self.scopes.len() - 1
     }
 
@@ -353,7 +413,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn block(&mut self, statements: &[Stmt]) -> Result<()> {
+    pub fn block(&mut self, statements: &[Stmt]) -> Result<()> {
         for statement in statements {
             self.statement(&statement.kind).map_err(|e| {
                 // The innermost statement gives the line.
@@ -366,10 +426,16 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn inner_block(&mut self, statements: &[Stmt]) -> Result<()> {
+    pub fn inner_block(&mut self, statements: &[Stmt]) -> Result<()> {
+        self.inner(|machine| machine.block(statements))
+    }
+
+    /// Run statements with names of their own. The next segments can use the OCM of the tensors
+    /// that the statements kept.
+    fn inner(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.scopes.push(HashMap::new());
         let kept = self.kernel.kept_bytes();
-        let result = self.block(statements);
+        let result = run(self);
         if !self.in_segment {
             self.kernel.release_kept(kept);
         }
@@ -431,6 +497,9 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             StmtKind::Compress(value) => {
+                if self.bound.is_some() {
+                    return Err("a command cannot select the compression".into());
+                }
                 let stored = match self.eval(value)?.int()? {
                     0 => true,
                     1 => false,
@@ -455,8 +524,24 @@ impl<'a> Machine<'a> {
                 let files = self.files;
                 self.block(&files[name]).map_err(|e| format!("{name}: {e}"))
             }
+            StmtKind::Resident(body) => self.resident(body),
+            StmtKind::Command {
+                name,
+                file,
+                definitions,
+            } => self.select(name, file, definitions),
+            StmtKind::Flag { name, count } => {
+                let count = count.as_ref().map(|c| self.eval(c)?.size()).transpose()?;
+                self.flag(name, count.unwrap_or(1))
+            }
             StmtKind::Segment { until, body } => self.segment(until.as_ref(), body),
-            StmtKind::When { word, body } => self.when(word, body),
+            StmtKind::When { word, body } => match self.module {
+                None => Ok(()),
+                Some(_) => self.when(
+                    |machine| machine.eval(word)?.tensor(),
+                    |machine| machine.block(body),
+                ),
+            },
             StmtKind::For { name, range, body } => {
                 let Value::Range(start, end) = self.eval(range)? else {
                     return Err("expected a range after in".into());
@@ -549,7 +634,7 @@ impl<'a> Machine<'a> {
         result.map_err(|e| format!("{e}, in {name}"))
     }
 
-    fn param(&mut self, name: &str, default: &Expr, domain: &Domain) -> Result<()> {
+    pub fn param(&mut self, name: &str, default: &Expr, domain: &Domain) -> Result<()> {
         let default = self.eval(default)?;
         let value = match (&default, self.definitions.get(name)) {
             (_, None) => default,
@@ -603,15 +688,23 @@ impl<'a> Machine<'a> {
         }
         let (data, element, shape) = super::jobs::constant(function, &numbers)?;
         let constants = &mut self.header.constants;
-        let start = constants.iter().map(|c| c.data.len() as u32).sum();
-        constants.push(Constant {
-            data,
-            start,
-            element,
-            shape: shape.clone(),
-        });
+        // Different commands can have the same constant.
+        let same = |c: &Constant| c.data == data && c.element == element && c.shape == shape;
+        let index = match constants.iter().position(same) {
+            Some(index) => index,
+            None => {
+                let start = constants.iter().map(|c| c.data.len() as u32).sum();
+                constants.push(Constant {
+                    data,
+                    start,
+                    element,
+                    shape: shape.clone(),
+                });
+                constants.len() - 1
+            }
+        };
         let slice = Slice {
-            place: Place::Constant(constants.len() - 1),
+            place: Place::Constant(index),
             element,
             start_bits: 0,
             dims: dense(element, &shape),
@@ -651,9 +744,13 @@ impl<'a> Machine<'a> {
             element,
             shape: container,
         });
-        let place = self.header.inputs.len() + self.header.outputs.len() - 1;
+        let argument = self.header.inputs.len() + self.header.outputs.len() - 1;
+        let place = match &self.bound {
+            Some(bound) => bound.pointer(argument as u64)?,
+            None => Place::Dram(argument),
+        };
         let slice = Slice {
-            place: Place::Dram(place),
+            place,
             element: shape.element,
             start_bits: 0,
             dims: dense(shape.element, &sizes),
@@ -704,15 +801,15 @@ impl<'a> Machine<'a> {
             if self.exchanges > exchanges {
                 return Err("a segment with until cannot have an exchange".into());
             }
-            let word = self.word(word, false)?;
+            let word = self.eval(word)?.tensor()?;
+            let word = self.word(&word, false)?;
             self.kernel.set_until(word);
         }
         Ok(())
     }
 
     /// The OCM address of one 32-bit element. If `agreed`, all cores must have the same value.
-    fn word(&mut self, word: &Expr, agreed: bool) -> Result<u32> {
-        let word = self.eval(word)?.tensor()?;
+    fn word(&self, word: &Slice, agreed: bool) -> Result<u32> {
         let is_word = word.element == Element::Whole(ElementType::S32);
         if !is_word || word.elements() != 1 || !word.start_bits.is_multiple_of(32) {
             return Err("the flag must be one s32 element, such as state[0]".into());
@@ -726,19 +823,22 @@ impl<'a> Machine<'a> {
         word.address()
     }
 
-    fn when(&mut self, word: &Expr, body: &[Stmt]) -> Result<()> {
-        if self.module.is_none() {
-            return Ok(());
-        }
+    /// Run segments only if a 32-bit element is not 0.
+    pub fn when(
+        &mut self,
+        word: impl FnOnce(&mut Self) -> Result<Slice>,
+        body: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
         let outer = std::mem::replace(&mut self.in_when, true);
-        let result = self.inner_block(body);
+        let result = self.inner(body);
         self.in_when = outer;
         result?;
         if self.kernel.segments().len() == first {
             return Err("a when needs one segment or more".into());
         }
-        let word = self.word(word, self.exchanges > exchanges)?;
+        let word = word(self)?;
+        let word = self.word(&word, self.exchanges > exchanges)?;
         self.kernel.set_when(word, first);
         Ok(())
     }
@@ -752,7 +852,8 @@ impl<'a> Machine<'a> {
             return Err(format!("{times} is not a valid number of iterations"));
         }
         // If a core stops alone, the other cores wait for it without end.
-        let run = self.word(flag, self.exchanges > 0)?;
+        let flag = self.eval(flag)?.tensor()?;
+        let run = self.word(&flag, self.exchanges > 0)?;
         if self.kernel.repeat().is_some() || self.in_when {
             return Err("a kernel has only one repeat, and it is not in a when".into());
         }
@@ -881,7 +982,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn index(&mut self, value: Value, items: &[Item]) -> Result<Value> {
+    pub fn index(&mut self, value: Value, items: &[Item]) -> Result<Value> {
         let (mut slice, items) = match value {
             Value::Tensor(slice) => (slice, items),
             Value::Array(tensors) => {

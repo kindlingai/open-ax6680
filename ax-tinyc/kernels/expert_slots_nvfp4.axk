@@ -1,0 +1,158 @@
+# The sums of gated experts, for each row of the batch. A row can use other experts than the other
+# rows:
+#   y[r] = sum over slots of scales[slot, 1 + r, 0] * expert(slot, x[r])
+#   expert(slot, x) = down(silu(s * gate(x)) * s * up(x)), with s = scales[slot, 0, 0]
+#
+# The host puts the experts in the slots of the groups that it selects with `used`, in the same
+# order for all commands. The groups have 1, 2, 4, 8 slots and so on, and the last group has the
+# other slots. The factor 0 removes a slot from the sum of a row.
+kernel expert_slots_nvfp4
+
+param n_cores = 4 in [1, 4]
+param batch = 1 in 1..=8
+param experts = 65 in 1..=127
+param hidden = 2048 in 512..=1048576 step 512
+param inner = 512 in 512..=1048576 step 512
+
+cores n_cores
+include "nvfp4.axk"
+include "experts.axk"
+
+input x bf16[batch, hidden]
+# Only the first of the 16 elements is used.
+input scales bf16[experts, 1 + batch, 16]
+for e in 0..experts {
+    input gate_up[e] fp4[2 * inner, hidden]
+    input gate_up_scales[e] fp8[2 * inner, hidden / 16]
+    input down[e] fp4[hidden, inner]
+    input down_scales[e] fp8[hidden, inner / 16]
+}
+output y bf16[batch, hidden]
+output results bf16[experts, batch, hidden]
+
+const silu = teng.silu_table()
+const zero = teng.value(0.0)
+const unity = teng.value(1.0)
+
+# A group for each bit of the number of slots.
+flag used[7]
+
+# Buffers of a group for the loads of its weights, and for the activations of its experts.
+param gate_up_buffers = 8 in 1..=1024
+param down_buffers = 8 in 1..=1024
+param expert_buffers = 3 in 1..=1024
+
+# Calculate `count` experts from slot `first`. The cores take the slots in turn.
+# results[slot, :, :] = down(silu(s * gate(x)) * s * up(x)), for all rows of x.
+def expert_group(first, count) {
+    let skipped = (core + cores - first % cores) % cores
+    let mine = div_ceil(max(count - skipped, 0), cores)
+    if mine > 0 {
+        let gate_up_loads = div_ceil(2 * inner / 128, gate_up_joined)
+        let down_loads = div_ceil(hidden / 128, down_joined)
+        let ring = min(mine, expert_buffers)
+        let gate_ring = min(mine * gate_up_loads, gate_up_buffers)
+        let down_ring = min(mine * down_loads, down_buffers)
+        let gate_up_sets = gate_ring * gate_up_joined
+        let down_sets = down_ring * down_joined
+        let passes = hidden / 512
+        let inner_passes = inner / 512
+        buffer gw[gate_ring] fp4[128 * gate_up_joined, hidden]
+        buffer gs[gate_ring] fp8[128 * gate_up_joined, hidden / 16]
+        buffer gt[gate_up_sets * passes] fp8[32, 128]
+        buffer gp[gate_up_sets * passes] u8[512 + 32 * 128]
+        buffer gsum[gate_up_sets] fp32[8, 128]
+        buffer dw[down_ring] fp4[128 * down_joined, inner]
+        buffer ds[down_ring] fp8[128 * down_joined, inner / 16]
+        buffer dt[down_sets * inner_passes] fp8[32, 128]
+        buffer dp[down_sets * inner_passes] u8[512 + 32 * 128]
+        buffer dsum[down_sets] fp32[8, 128]
+        buffer factors[ring] bf16[batch, 2 * inner]
+        buffer scaled[ring] bf16[batch, 2 * inner]
+        buffer g[ring] bf16[batch, inner]
+        buffer h[ring] bf16[batch, inner]
+        x_rows = load x
+        silu_table = load silu
+        for m in 0..mine {
+            let slot = first + skipped + m * cores
+            let unit = m % 4
+            s = load scales[slot, 0, :]
+            let i = m % ring
+            product_in(factors[i], x_rows, gate_up[slot], gate_up_scales[slot], hidden, 2 * inner, gate_up_joined, gate_ring, m * gate_up_loads, gw, gs, gt, gp, gsum)
+            scaled[i][:] = teng.mul(factors[i], s[0]) on teng[unit]
+            g[i][:] = teng.silu(silu_table, scaled[i][:, ..inner]) on teng[unit]
+            h[i][:] = teng.mul(g[i], scaled[i][:, inner..]) on teng[unit]
+            buffer result bf16[batch, hidden]
+            product_in(result, h[i], down[slot], down_scales[slot], inner, hidden, down_joined, down_ring, m * down_loads, dw, ds, dt, dp, dsum)
+            results[slot, :, :] = store result
+        }
+    }
+}
+
+# total = total + the results of `count` slots * scales, in the order of the slots. A slot with
+# the scale 0 does not change a row, so a row does not depend on the experts of the other rows.
+def expert_sums(total, first, count) {
+    let part = hidden / cores
+    let lane = part / 4
+    one = load unity
+    buffer before bf16[batch, part]
+    for l in 0..4 {
+        before[:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
+    }
+    buffer sum[count] bf16[batch, part]
+    for m in 0..count {
+        r = load results[first + m, :, core * part..+part]
+        s = load scales[first + m, 1.., :]
+        for l in 0..4 {
+            let own = l * lane..+lane
+            if m == 0 && m == count - 1 {
+                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
+            }
+            if m == 0 && m < count - 1 {
+                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
+            }
+            if m > 0 && m < count - 1 {
+                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
+            }
+            if m > 0 && m == count - 1 {
+                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
+            }
+        }
+    }
+}
+
+segment {
+    keep buffer total bf16[batch, hidden / cores]
+    nothing = load zero
+    total[:, :] = teng.mul(nothing, nothing)
+}
+for g in 0..7 {
+    let first = (1 << g) - 1
+    let count = min(1 << g, experts - first)
+    if count > 0 {
+        when used[g] {
+            segment {
+                expert_group(first, count)
+            }
+        }
+    }
+}
+if cores > 1 {
+    segment {
+        exchange
+    }
+}
+for g in 0..7 {
+    let first = (1 << g) - 1
+    let count = min(1 << g, experts - first)
+    if count > 0 {
+        when used[g] {
+            segment {
+                expert_sums(total, first, count)
+            }
+        }
+    }
+}
+segment {
+    y[:, core * (hidden / cores)..+hidden / cores] = store total
+}

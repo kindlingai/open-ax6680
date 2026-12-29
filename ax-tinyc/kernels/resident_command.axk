@@ -1,0 +1,9 @@
+# The start of one command. The compiler gives `command_rows` and `command_address`. The exchange
+# lets the command use the results of the commands before it.
+segment {
+    let addresses = s32[command_rows, 2] at words[command_address..+2]
+    keep command_table = load addresses
+    if cores > 1 {
+        exchange
+    }
+}

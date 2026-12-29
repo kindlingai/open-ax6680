@@ -17,6 +17,6 @@ pub use channel::{ChannelBuilder, Lines};
 pub use echo::Echo;
 pub use experts::Experts;
 pub use fused::{Activation, Fused, Stage};
-pub use lang::{Param, Source};
+pub use lang::{Command, Commands, Flag, Param, Source};
 pub use matmul::{CodeTable, FloatType, Format, MatMul};
 pub use ring::{Collective, Ring, BUFFER};

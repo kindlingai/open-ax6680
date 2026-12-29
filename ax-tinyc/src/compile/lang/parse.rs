@@ -137,6 +137,20 @@ pub enum StmtKind {
     },
     /// Use the statements of another file.
     Include(String),
+    /// The kernel stays on the device, and the host selects which kernels of the block run.
+    Resident(Vec<Stmt>),
+    /// A kernel in another file, in a resident block.
+    Command {
+        name: String,
+        file: String,
+        /// Values for the parameters of the kernel.
+        definitions: Vec<(String, Expr)>,
+    },
+    /// Elements of a command that turn on parts of the kernel.
+    Flag {
+        name: String,
+        count: Option<Expr>,
+    },
     /// With `until`, the segment runs again until the first element of a tensor is not 0.
     Segment {
         until: Option<Expr>,
@@ -498,6 +512,36 @@ impl Parser {
         Ok(Some(count))
     }
 
+    fn command(&mut self) -> Result<StmtKind> {
+        let name = self.name()?;
+        self.expect("=")?;
+        let Token::Text(file) = self.next() else {
+            return Err("expected the name of a file in quotes".into());
+        };
+        let mut definitions = Vec::new();
+        if self.take("(") {
+            while !self.take(")") {
+                let name = self.name()?;
+                // A name without a value has the value of the same name here.
+                let value = match self.take("=") {
+                    true => self.expr()?,
+                    false => Expr {
+                        kind: ExprKind::Name(name.clone()),
+                    },
+                };
+                definitions.push((name, value));
+                if !self.is(")") {
+                    self.expect(",")?;
+                }
+            }
+        }
+        Ok(StmtKind::Command {
+            name,
+            file,
+            definitions,
+        })
+    }
+
     /// Parse one line, or a statement with a block.
     fn stmt(&mut self, out: &mut Vec<Stmt>) -> Result<()> {
         if *self.peek() == Token::Newline {
@@ -575,6 +619,13 @@ impl Parser {
             "include" => match self.next() {
                 Token::Text(name) => StmtKind::Include(name),
                 _ => return Err("expected the name of a file in quotes".into()),
+            },
+            // These words can also be the names of tensors.
+            "run" if matches!(self.peek(), Token::Name(_)) => self.command()?,
+            "resident" if self.is("{") => StmtKind::Resident(self.block()?),
+            "flag" if matches!(self.peek(), Token::Name(_)) => StmtKind::Flag {
+                name: self.name()?,
+                count: self.count()?,
             },
             "segment" => {
                 let until = match self.take_word("until") {

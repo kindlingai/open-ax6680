@@ -1,0 +1,172 @@
+# One step of hyper-connections, for each row `r` of the batch: add the results of the last block to
+# the streams, normalize the streams, and mix them as in hyper_mix_nvfp4.axk.
+#
+#   hyper[r, s] += gains[s, r] * last[r]
+#   x[r, s] = hyper[r, s] / sqrt(mean(hyper[r, s] * hyper[r, s]) + epsilon) * norm[s]
+#   next_gains[s, r] = 2 * sigmoid(mean over streams of x[r] * inject[s])
+#
+# `hyper` stays in fp32. The host can use it between two steps.
+kernel hyper_step_nvfp4
+
+param n_cores = 4 in [1, 4]
+param batch = 1 in 1..=8
+param streams = 4 in [1, 2, 4, 8]
+param hidden = 2048 in 512..=1048576 step 512
+param rank = 256 in [128, 256, 384, 512]
+param routes = 0 in 0..=4096 step 128
+param epsilon = 0.000001
+
+cores n_cores
+input last bf16[batch, hidden]
+# One gain for each row. A stream has a full beat.
+input gains fp32[streams, 8, 1]
+input norm fp32[streams, hidden]
+input inject bf16[streams, streams * hidden]
+include "hyper_mix.axk"
+output hyper fp32[batch, streams, hidden]
+output next_gains fp32[streams, 8, 1]
+output y bf16[batch, hidden]
+if routes > 0 {
+    output scores bf16[cores, batch, routes]
+}
+output x bf16[batch, streams, hidden]
+output gain_parts fp32[cores, streams, 8, 1]
+if cores > 1 {
+    output parts bf16[cores, batch, rank]
+}
+
+const unity32 = teng.fp32(1.0)
+const two32 = teng.fp32(2.0)
+const mean32 = teng.fp32(1.0 / streams)
+const share32 = teng.fp32(1.0 / hidden)
+const epsilon32 = teng.fp32(epsilon)
+
+assert streams % cores == 0, "each core must have full streams"
+
+# A sum needs two rows, so an odd number of rows uses the last row two times.
+let step_rows = batch + batch % 2
+let step_units = step_rows / 2
+let own_streams = streams / cores
+
+# out = normalized(h + p * g) * w, and `added` before the normalization.
+def add_norm(out, added, h, p, g, w, share, small) {
+    buffer squares fp32[step_rows, 1]
+    buffer mean_square fp32[step_rows, 1]
+    buffer root fp32[step_rows, 1]
+    buffer rate fp32[step_rows, 1]
+    buffer level fp32[step_rows, hidden]
+    for u in 0..step_units {
+        let own = 2 * u..+2
+        added[own, :] = teng.mul_add(p[own, :], g[own, :], h[own, :]) on teng[u]
+        squares[own, :] = teng.sum_squares(added[own, :]) on teng[u]
+    }
+    mean_square[:] = teng.mul_add(squares, share, small) on teng[0]
+    root[:] = teng.sqrt(mean_square) on teng[0]
+    rate[:] = teng.reciprocal(root) on teng[0]
+    for u in 0..step_units {
+        let own = 2 * u..+2
+        level[own, :] = teng.mul(added[own, :], rate[own, :]) on teng[u]
+        out[own, :] = teng.mul(level[own, :], w) on teng[u]
+    }
+}
+
+segment {
+    keep buffer up_w[streams] fp4[mix_width, rank]
+    keep buffer up_s[streams] fp8[mix_width, 32]
+    keep factors = load scales
+    keep buffer part bf16[batch, rank]
+    share = load share32
+    small = load epsilon32
+    unit32 = load unity32
+    buffer p bf16[step_rows, hidden]
+    p[..batch, :] = load last
+    if batch % 2 == 1 {
+        p[batch, :] = load last[batch - 1, :]
+    }
+    # The streams of this core are next to each other in a row, for the product.
+    buffer xs bf16[step_rows, own_streams * hidden]
+    buffer added[own_streams] fp32[step_rows, hidden]
+    buffer dots[own_streams] fp32[streams, step_rows, 1]
+    for k in 0..own_streams {
+        let s = core * own_streams + k
+        buffer h fp32[step_rows, hidden]
+        buffer g fp32[step_rows, 1]
+        h[..batch, :] = load hyper[:, s, :]
+        g[..batch, :] = load gains[s, ..batch, :]
+        if batch % 2 == 1 {
+            h[batch, :] = load hyper[batch - 1, s, :]
+            g[batch, :] = load gains[s, batch - 1, :]
+        }
+        w = load norm[s, :]
+        let own_x = xs[:, k * hidden..+hidden]
+        add_norm(own_x, added[k], h, p, g, w, share, small)
+
+        weights = load inject[:, s * hidden..+hidden]
+        buffer terms[streams] fp32[step_rows, hidden]
+        for u in 0..step_units {
+            let own = 2 * u..+2
+            for q in 0..streams {
+                terms[q][own, :] = teng.mul(own_x[own, :], weights[q, :]) on teng[u]
+                dots[k][q, own, :] = teng.sum(terms[q][own, :]) on teng[u]
+            }
+        }
+    }
+    buffer own_dots[own_streams] fp32[streams, step_rows, 1]
+    for q in 0..streams {
+        for k in 0..own_streams {
+            if k == 0 {
+                own_dots[0][q, :, :] = teng.mul(dots[0][q, :, :], unit32) on teng[q % 4]
+            } else {
+                own_dots[k][q, :, :] = teng.add(own_dots[k - 1][q, :, :], dots[k][q, :, :]) on teng[q % 4]
+            }
+        }
+    }
+
+    split_down(xs[..batch, :], part)
+    load_up(up_w, up_s)
+    for k in 0..own_streams {
+        let s = core * own_streams + k
+        x[:, s, :] = store xs[..batch, k * hidden..+hidden]
+        hyper[:, s, :] = store added[k][..batch, :]
+    }
+    for q in 0..streams {
+        gain_parts[core, q, ..batch, :] = store own_dots[own_streams - 1][q, ..batch, :]
+    }
+    if cores > 1 {
+        parts[core, :] = store part
+    }
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    sigmoid_table = load sigmoid
+    average = load mean32
+    unit32 = load unity32
+    two = load two32
+    for k in 0..own_streams {
+        let s = core * own_streams + k
+        buffer from fp32[cores, batch, 1]
+        buffer sum[cores] fp32[batch, 1]
+        for c in 0..cores {
+            from[c, :, :] = load gain_parts[c, s, ..batch, :]
+            if c == 0 {
+                sum[0][:] = teng.mul(from[0, :, :], average) on teng[0]
+            } else {
+                sum[c][:] = teng.mul_add(from[c, :, :], average, sum[c - 1]) on teng[0]
+            }
+        }
+        buffer level bf16[batch, 1]
+        level[:] = teng.mul(sum[cores - 1], unit32) on teng[0]
+        half_gain = teng.sigmoid(sigmoid_table, level) on teng[0]
+        buffer gain fp32[batch, 1]
+        gain[:] = teng.mul(half_gain, two) on teng[0]
+        next_gains[s, ..batch, :] = store gain
+    }
+
+    buffer columns bf16[batch, streams * mix_width]
+    for s in 0..streams {
+        columns[:, s * mix_width..+mix_width] = load x[:, s, core * mix_width..+mix_width]
+    }
+    mix_up(columns, mix_width, 0, factors, part, up_w, up_s)
+}

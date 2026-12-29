@@ -1,0 +1,36 @@
+# out[batch, outputs] = in[batch, inputs] * w[outputs, inputs] * factors[outputs], with FP4 weights
+# and an FP8 scale for each 16 weights.
+kernel product_nvfp4
+
+param n_cores = 1 in [1, 4]
+param batch = 1 in 1..=8
+param inputs = 2048 in 512..=1048576 step 512
+param outputs = 1024 in 128..=1048576 step 128
+
+# Products of 128 outputs that have their weights in one load.
+param joined = 2 in [1, 2, 4, 8]
+# Buffers for these loads. More buffers let loads start earlier.
+param buffers = 4 in 1..=1024
+
+cores n_cores
+include "nvfp4.axk"
+
+input in bf16[batch, inputs]
+input w fp4[outputs, inputs]
+input scales fp8[outputs, inputs / 16]
+input factors bf16[1, outputs]
+output out bf16[batch, outputs]
+
+let own_outputs = outputs / cores
+assert outputs % (128 * cores) == 0, "outputs must be a multiple of 128 for each core"
+
+segment {
+    let own = core * own_outputs..+own_outputs
+    x = load in
+    own_factors = load factors[:, own]
+    buffer sums bf16[batch, own_outputs]
+    let used_buffers = min(buffers, div_ceil(own_outputs / 128, joined))
+    product(sums, x, w[own, :], scales[own, :], inputs, own_outputs, joined, used_buffers)
+    result = teng.mul(sums, own_factors)
+    out[:, own] = store result
+}
