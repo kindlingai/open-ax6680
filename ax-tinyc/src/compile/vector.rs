@@ -83,7 +83,7 @@ struct PortData<'a> {
     element: u32,
     /// Elements in one row, after the repeat.
     elements: u32,
-    /// Rows to make from one element.
+    /// Rows to make from each element. The input has one beat for each element.
     repeat: Option<u32>,
     view: &'a View,
 }
@@ -137,18 +137,19 @@ fn bf16(view: &View) -> PortData<'_> {
     }
 }
 
-/// An input that has the size of the output, or one element.
+/// An input that has the size of the output, one element for each row, or one element for all rows.
 fn bf16_input<'a>(view: &'a View, output: &View) -> Result<PortData<'a>, String> {
     let size = |view: &View| (view.line_bytes, view.lines());
     if size(view) == size(output) {
         return Ok(bf16(view));
     }
-    if size(view) != (BF16_BYTES, 1) {
+    let repeat = output.lines() / view.lines();
+    if view.line_bytes != BF16_BYTES || (view.lines() != 1 && repeat != 1) {
         return Err("an input of a vector job has a different size from the output".into());
     }
     Ok(PortData {
         elements: output.line_bytes / BF16_BYTES,
-        repeat: Some(output.lines()),
+        repeat: Some(repeat),
         ..bf16(view)
     })
 }

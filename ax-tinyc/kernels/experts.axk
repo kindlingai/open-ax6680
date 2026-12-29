@@ -1,4 +1,5 @@
 # Gated experts with products from nvfp4.axk. The kernel has the parameters `hidden` and `inner`.
+# `expert_group` and `expert_sums` also need the parameters `batch` and `experts`.
 
 # Products of 128 outputs that have their weights in one load.
 param gate_up_joined = 2 in [1, 2, 4, 8]
@@ -17,5 +18,99 @@ def expert(total, previous, is_first, x, scales, gate_up, gate_up_scales, down, 
         total[:] = teng.mul(result, scales[1, 0]) on teng[unit]
     } else {
         total[:] = teng.mul_add(result, scales[1, 0], previous) on teng[unit]
+    }
+}
+
+# Buffers of a group for the loads of its weights, and for the activations of its experts.
+param gate_up_buffers = 10 in 1..=1024
+param down_buffers = 10 in 1..=1024
+param expert_buffers = 3 in 1..=1024
+
+# Calculate `count` experts from slot `first`. The cores take the slots in turn. Rows of `a`: x,
+# scales, y, results, and then gate_up, gate_up_scales, down and down_scales of each slot.
+# results[slot, :, :] = down(silu(s * gate(x)) * s * up(x)), for all rows of x.
+def expert_group(a, first, count) {
+    let skipped = (core + cores - first % cores) % cores
+    let mine = div_ceil(max(count - skipped, 0), cores)
+    if mine > 0 {
+        let gate_up_loads = div_ceil(2 * inner / 128, gate_up_joined)
+        let down_loads = div_ceil(hidden / 128, down_joined)
+        let ring = min(mine, expert_buffers)
+        let gate_ring = min(mine * gate_up_loads, gate_up_buffers)
+        let down_ring = min(mine * down_loads, down_buffers)
+        let gate_up_sets = gate_ring * gate_up_joined
+        let down_sets = down_ring * down_joined
+        let passes = hidden / 512
+        let inner_passes = inner / 512
+        buffer gw[gate_ring] fp4[128 * gate_up_joined, hidden]
+        buffer gs[gate_ring] fp8[128 * gate_up_joined, hidden / 16]
+        buffer gt[gate_up_sets * passes] fp8[32, 128]
+        buffer gp[gate_up_sets * passes] u8[512 + 32 * 128]
+        buffer gsum[gate_up_sets] fp32[8, 128]
+        buffer dw[down_ring] fp4[128 * down_joined, inner]
+        buffer ds[down_ring] fp8[128 * down_joined, inner / 16]
+        buffer dt[down_sets * inner_passes] fp8[32, 128]
+        buffer dp[down_sets * inner_passes] u8[512 + 32 * 128]
+        buffer dsum[down_sets] fp32[8, 128]
+        buffer factors[ring] bf16[batch, 2 * inner]
+        buffer scaled[ring] bf16[batch, 2 * inner]
+        buffer g[ring] bf16[batch, inner]
+        buffer h[ring] bf16[batch, inner]
+        x = load bf16[batch, hidden] at a[0, :]
+        silu_table = load silu
+        let scales = bf16[experts, 1 + batch, 16] at a[1, :]
+        let results = bf16[experts, batch, hidden] at a[3, :]
+        for m in 0..mine {
+            let slot = first + skipped + m * cores
+            let at = 4 + 4 * slot
+            let unit = m % 4
+            let gate_up = fp4[2 * inner, hidden] at a[at, :]
+            let gate_up_scales = fp8[2 * inner, hidden / 16] at a[at + 1, :]
+            let down = fp4[hidden, inner] at a[at + 2, :]
+            let down_scales = fp8[hidden, inner / 16] at a[at + 3, :]
+            s = load scales[slot, 0, :]
+            let i = m % ring
+            product_in(factors[i], x, gate_up, gate_up_scales, hidden, 2 * inner, gate_up_joined, gate_ring, m * gate_up_loads, gw, gs, gt, gp, gsum)
+            scaled[i][:] = teng.mul(factors[i], s[0]) on teng[unit]
+            g[i][:] = teng.silu(silu_table, scaled[i][:, ..inner]) on teng[unit]
+            h[i][:] = teng.mul(g[i], scaled[i][:, inner..]) on teng[unit]
+            buffer result bf16[batch, hidden]
+            product_in(result, h[i], down, down_scales, inner, hidden, down_joined, down_ring, m * down_loads, dw, ds, dt, dp, dsum)
+            results[slot, :, :] = store result
+        }
+    }
+}
+
+# total = total + the results of `count` slots * scales, in the order of the slots. A slot with
+# the scale 0 does not change a row, so a row does not depend on the experts of the other rows.
+def expert_sums(total, a, first, count) {
+    let part = hidden / cores
+    let lane = part / 4
+    let results = bf16[experts, batch, hidden] at a[3, :]
+    let scales = bf16[experts, 1 + batch, 16] at a[1, :]
+    one = load unity
+    buffer before bf16[batch, part]
+    for l in 0..4 {
+        before[:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
+    }
+    buffer sum[count] bf16[batch, part]
+    for m in 0..count {
+        r = load results[first + m, :, core * part..+part]
+        s = load scales[first + m, 1.., :]
+        for l in 0..4 {
+            let own = l * lane..+lane
+            if m == 0 && m == count - 1 {
+                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
+            }
+            if m == 0 && m < count - 1 {
+                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
+            }
+            if m > 0 && m < count - 1 {
+                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
+            }
+            if m > 0 && m == count - 1 {
+                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
+            }
+        }
     }
 }

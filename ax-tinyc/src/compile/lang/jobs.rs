@@ -362,14 +362,11 @@ impl Machine<'_> {
             return Err(format!("{} needs {} operands", call.op, op.ports().len()));
         }
         let largest = inputs.iter().max_by_key(|i| i.elements());
+        let largest = target.as_ref().or(largest);
         let shape = largest.ok_or("a job needs an operand")?.shape();
         let mut reads = Vec::new();
         for input in inputs {
-            // An operand with one element has the same value at all positions.
-            if input.elements() != 1 || input.element != BF16 {
-                expect_shape("an operand", input, BF16, &shape)?;
-            }
-            reads.push(read(input, input.rows()?)?);
+            reads.push(vector_operand(input, &shape)?);
         }
         let to = self.target(target, BF16, &shape, keep)?;
         let job = VectorJob {
@@ -512,6 +509,31 @@ impl Machine<'_> {
         self.kernel.push(unit, Job::Conv(job));
         Ok(target)
     }
+}
+
+/// An operand of a vector job. It has the shape of the results, one row for all rows, one element
+/// for each row, or one element.
+fn vector_operand(input: &Slice, shape: &[u32]) -> Result<Read> {
+    // The shape of one element can be empty.
+    let size = |shape: &[u32]| match shape.split_last() {
+        Some((&row, outer)) => (outer.iter().product(), row),
+        None => (1, 1),
+    };
+    let (rows, row): (u32, u32) = size(shape);
+    let own = size(&input.shape());
+    let mut view = input.rows()?;
+    if own == (1, row) && rows > 1 && row > 1 {
+        view.loops.push(Loop {
+            stride: 0,
+            count: rows,
+        });
+    } else if own != (rows, 1) && own != (1, 1) {
+        expect_shape("an operand", input, BF16, shape)?;
+    }
+    if input.element != BF16 {
+        return Err(format!("an operand is {}, not bf16", input.element.name()));
+    }
+    read(input, view)
 }
 
 fn group128(results: FloatType) -> Format {

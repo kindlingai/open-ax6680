@@ -2,7 +2,7 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{write_axmodel, Module};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
-use ax_tinyc::kernels::{ECHO, MATMUL_NVFP4};
+use ax_tinyc::kernels::{ECHO, MATMUL_NVFP4, QWEN4_RESIDENT};
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
 
@@ -168,4 +168,32 @@ copy()
     let outside = format!("{source}segment {{\n    y[:] = store big[..1024]\n}}\n");
     let error = build(&outside).expect_err("a name of the group");
     assert!(error.contains("no value has the name big"), "{error}");
+}
+
+#[test]
+fn the_resident_kernel_compiles_for_all_batches() {
+    let source = Source::parse(QWEN4_RESIDENT).expect("a source");
+    let small = ["n_cores=1", "experts=3", "vocabulary=6144", "drafter=0"];
+    for definitions in [&[][..], &["batch=1"], &small] {
+        let module = source.module(definitions).expect("a module");
+        write_axmodel(&module).expect("a kernel");
+    }
+}
+
+#[test]
+fn a_vector_operand_can_have_one_element_for_each_row() {
+    let build = |factor: &str| {
+        let source = format!(
+            "kernel k\ninput x bf16[4, 64]\noutput y bf16[4, 64]\nsegment {{\n a = load x\n \
+             b = teng.mul(a, a[{factor}])\n y[:] = store b\n}}"
+        );
+        Source::parse(&source)?.module(&[]).map(|_| ())
+    };
+    for factor in ["0, 0", "0, :", ":, ..1"] {
+        build(factor).expect(factor);
+    }
+    for factor in ["..3, ..1", ":, ..2", "..2, :"] {
+        let error = build(factor).expect_err(factor);
+        assert!(error.contains("an operand is"), "{factor}: {error}");
+    }
 }
