@@ -2,8 +2,9 @@
 mod cases;
 mod device;
 
-use ax_tinyc::asm::write_axmodel;
+use ax_tinyc::asm::{write_axmodel, Module};
 use ax_tinyc::axmodel::crc32_mpeg2;
+use ax_tinyc::compile::Source;
 use cases::{Case, Random, CASES};
 use device::{Device, Kernel};
 use std::io::Write;
@@ -13,6 +14,8 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   ax-bench <model.axmodel> [runs]   measure the time of a kernel, with inputs of zeros
   ax-bench test [name]...           run kernels from the compiler, and compare their output
+  ax-bench run <kernel.axk> [-D <name>=<value>]...
+                                    compile a kernel, and show its time and output checksums
   ax-bench list                     show the names of the kernels for `test`";
 
 const WARMUP_RUNS: usize = 5;
@@ -60,10 +63,9 @@ fn bench(device: &Device, path: &str, runs: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Run one case. The result is a list of the errors that it found.
-fn test(device: &Device, case: &Case) -> Result<Vec<String>, String> {
-    let module = (case.kernel)()?;
-    let mut kernel = Kernel::load(device, &write_axmodel(&module)?)?;
+/// Run a kernel with random inputs. Gives the checksums of its outputs and a list of errors.
+fn check(device: &Device, name: &str, module: &Module) -> Result<(Vec<u32>, Vec<String>), String> {
+    let mut kernel = Kernel::load(device, &write_axmodel(module)?)?;
     let mut random = Random::new(1);
     for (tensor, argument) in kernel.inputs.iter_mut().zip(&module.inputs) {
         if tensor.name != argument.name || tensor.data().len() as u64 != argument.bytes() {
@@ -87,24 +89,54 @@ fn test(device: &Device, case: &Case) -> Result<Vec<String>, String> {
             different += 1;
         }
     }
-    println!("{}: {}", case.name, Times::new(times));
+    println!("{name}: {}", Times::new(times));
     let mut errors = Vec::new();
     if different > 0 {
         errors.push(format!("{different} runs gave different output"));
     }
     let sums: Vec<u32> = first.iter().map(|o| crc32_mpeg2(o)).collect();
+    for tensor in kernel.inputs.iter().chain(&kernel.outputs) {
+        if !tensor.guard_is_intact() {
+            errors.push(format!("the kernel wrote after the end of {}", tensor.name));
+        }
+    }
+    Ok((sums, errors))
+}
+
+/// Run one case. The result is a list of the errors that it found.
+fn test(device: &Device, case: &Case) -> Result<Vec<String>, String> {
+    let (sums, mut errors) = check(device, case.name, &(case.kernel)()?)?;
     if sums != case.outputs {
         errors.push(format!(
             "output checksums {sums:#010x?}, expected {:#010x?}",
             case.outputs
         ));
     }
-    for tensor in kernel.inputs.iter().chain(&kernel.outputs) {
-        if !tensor.guard_is_intact() {
-            errors.push(format!("the kernel wrote after the end of {}", tensor.name));
+    Ok(errors)
+}
+
+/// Compile and run a kernel in the kernel language.
+fn run_source(device: &Device, args: &[String]) -> Result<bool, String> {
+    let (path, rest) = args.split_first().ok_or(USAGE)?;
+    let mut definitions = Vec::new();
+    for pair in rest.chunks(2) {
+        match pair {
+            [flag, definition] if flag == "-D" => definitions.push(definition.as_str()),
+            _ => return Err(USAGE.into()),
         }
     }
-    Ok(errors)
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let module = Source::parse(&text).and_then(|source| source.module(&definitions));
+    let module = module.map_err(|e| format!("{path}: {e}"))?;
+    let name = [&[path.as_str()], definitions.as_slice()]
+        .concat()
+        .join(" ");
+    let (sums, errors) = check(device, &name, &module)?;
+    println!("{name}: checksums {sums:08x?}");
+    for error in &errors {
+        println!("{name}: FAILED: {error}");
+    }
+    Ok(errors.is_empty())
 }
 
 fn test_all(device: &Device, names: &[String]) -> Result<bool, String> {
@@ -138,6 +170,9 @@ fn run(args: &[String]) -> Result<bool, String> {
     println!("runtime {}", device.version()?);
     if command == "test" {
         return test_all(&device, rest);
+    }
+    if command == "run" {
+        return run_source(&device, rest);
     }
     let runs = match rest {
         [] => BENCH_RUNS,
