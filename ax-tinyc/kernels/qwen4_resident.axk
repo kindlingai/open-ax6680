@@ -31,7 +31,7 @@ param qsa_outputs = 10240 in 512..=1048576 step 512
 param attention = 4096 in 512..=1048576 step 512
 param vocabulary = 27648 in 512..=1048576 step 512
 # Products of 128 outputs that have their weights in one load.
-param product_joined = 4 in [1, 2, 4, 8]
+param product_joined = 2 in [1, 2, 4, 8]
 # Buffers for these loads. More buffers let loads start earlier.
 param product_buffers = 4 in 1..=1024
 
