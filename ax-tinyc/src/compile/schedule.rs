@@ -2,11 +2,12 @@
 
 use super::kernel::OCM_START;
 use super::kernel::{
-    Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Pass, Read, TensorId, View,
-    Write,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Kernel, LookupJob, Pass, Read,
+    Repeat, TensorId, VectorJob, View, Write,
 };
 use super::matmul::{FloatType, Format};
 use super::stream::Stream;
+use super::vector::{function_core, vector_core};
 use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{
@@ -209,10 +210,15 @@ impl Scheduler {
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
             }
             Job::Conv(conv) => self.conv(eu, conv),
-            Job::Lookup(lookup) => self.lookup(eu, lookup),
+            Job::Lookup(lookup) => {
+                let reads = [(TENG_INPUT, &lookup.table), (TENG_INPUT, &lookup.codes)];
+                self.teng(eu, &reads, &lookup.output, |core| lookup_core(core, lookup))
+            }
+            Job::Vector(vector) => self.vector(eu, vector),
+            Job::Function(function) => self.function(eu, function),
             Job::Arrange(arrange) => self.arrange(eu, arrange),
             Job::Exchange(exchange) => {
-                self.stream(eu, SDMA_TARGET).exchange(exchange)?;
+                self.stream(eu, SDMA_TARGET).exchange(exchange);
                 self.post_write(eu, SDMA_TARGET, exchange.done)?;
                 Ok(())
             }
@@ -251,19 +257,38 @@ impl Scheduler {
         Ok(())
     }
 
-    fn lookup(&mut self, eu: EuId, job: &LookupJob) -> Result<(), String> {
-        for read in [&job.table, &job.codes] {
-            self.read(eu, TENG_INPUT, read)?;
+    /// One TENG job. `reads` has the input port of each read.
+    fn teng(
+        &mut self,
+        eu: EuId,
+        reads: &[(usize, &Read)],
+        output: &Write,
+        core: impl FnOnce(&mut Stream) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (port, read) in reads {
+            self.read(eu, *port, read)?;
         }
-        lookup_core(self.stream(eu, TENG_CORE), job)?;
-        let Write { tensor, view } = &job.output;
-        self.await_readers(eu, TENG_OUTPUT, *tensor)?;
-        self.stream(eu, TENG_OUTPUT).ocm_transfer(view)?;
-        let done = self.post_write(eu, TENG_OUTPUT, *tensor)?;
-        for read in [&job.table, &job.codes] {
+        core(self.stream(eu, TENG_CORE))?;
+        self.await_readers(eu, TENG_OUTPUT, output.tensor)?;
+        self.stream(eu, TENG_OUTPUT).ocm_transfer(&output.view)?;
+        let done = self.post_write(eu, TENG_OUTPUT, output.tensor)?;
+        for (_, read) in reads {
             self.end_read(eu, read.tensor, done);
         }
         Ok(())
+    }
+
+    fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<(), String> {
+        let mut reads = Vec::new();
+        for (port, read) in job.op.ports().iter().zip(&job.inputs) {
+            reads.push((TENG_INPUT + port, read));
+        }
+        self.teng(eu, &reads, &job.output, |core| vector_core(core, job))
+    }
+
+    fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<(), String> {
+        let reads = [(TENG_INPUT, &job.table), (TENG_INPUT, &job.input)];
+        self.teng(eu, &reads, &job.output, |core| function_core(core, job))
     }
 }
 
@@ -652,6 +677,41 @@ struct ProgramCode<'a> {
     first: Option<Inst>,
     /// Runs before the first streams start.
     before_streams: Option<Inst>,
+    repeat: Option<Repeat>,
+    /// Sync registers to clear before the segments run again.
+    counters: &'a [u16],
+}
+
+/// Dispatcher registers of a loop. Both programs of a core use the same registers.
+const LEFT_GPR: u8 = 4;
+const RUN_GPR: u8 = 5;
+/// The value of this register is always 0, so a jump goes only to its offset.
+const ZERO_GPR: u8 = 63;
+const LOOP_START: &str = "repeat";
+const LOOP_END: &str = "end";
+
+/// Go to the start of the loop, or continue after `LOOP_END`. All units are idle here, and the
+/// programs have equal numbers of barriers.
+fn repeat(code: &ProgramCode, repeat: Repeat) -> Vec<Statement> {
+    let exit_if_zero = |gpr| {
+        let label = Symbol::Offset(LOOP_END.into());
+        Statement::with_symbol(Inst::branchz(gpr, 0), label)
+    };
+    let mut statements: Vec<Statement> = Vec::new();
+    if code.vnpu == COMPUTE {
+        for &counter in code.counters {
+            statements.push(Inst::sync(0, 0, counter, 0, 0, 0, false, 0).into());
+        }
+        statements.push(Inst::add(AddType::AddImm, LEFT_GPR, 0, -1).into());
+        statements.push(Inst::ldm_dispatcher(RUN_GPR, 0, 0, repeat.run / 4).into());
+    }
+    statements.push(Inst::barrier().into());
+    statements.push(exit_if_zero(RUN_GPR));
+    statements.push(exit_if_zero(LEFT_GPR));
+    let start = Symbol::Offset(LOOP_START.into());
+    let jump = Inst::jump(ZERO_GPR, false, false, 0);
+    statements.push(Statement::with_symbol(jump, start));
+    statements
 }
 
 fn program(code: &ProgramCode) -> Program {
@@ -660,9 +720,17 @@ fn program(code: &ProgramCode) -> Program {
     // Both programs of a core must have the same number of barriers.
     let mut statements: Vec<Statement> = vec![Inst::wait_idle(WAIT_IDMA).into()];
     statements.extend(code.first.map(Statement::from));
+    if let (COMPUTE, Some(repeat)) = (code.vnpu, code.repeat) {
+        let set = Inst::add(AddType::SetImm, LEFT_GPR, 0, repeat.times as i32);
+        statements.push(set.into());
+    }
     statements.push(Inst::barrier().into());
+    // The microcode of a single segment stays in OCM.
+    let copy_again = code.segments.len() > 1;
+    let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
     let mut before_streams = code.before_streams;
     for sections in &code.segments {
+        let segment_start = statements.len();
         for (index, section) in sections.iter().enumerate() {
             if index > 0 {
                 statements.push(Inst::wait_idle(WAIT_IDMA).into());
@@ -677,11 +745,14 @@ fn program(code: &ProgramCode) -> Program {
         }
         statements.push(Inst::wait_idle(WAIT_IDMA).into());
         statements.extend(before_streams.take().map(Statement::from));
+        let streams_start = statements.len();
         let mut enabled = 0u16;
         for stream in sections.iter().flat_map(|s| &s.streams) {
             enabled |= 1 << (stream.eu as u8 - 1);
         }
-        statements.push(Inst::wait_auth(enabled).into());
+        if enabled != 0 {
+            statements.push(Inst::wait_auth(enabled).into());
+        }
         let mut last = None;
         for stream in sections.iter().flat_map(|s| &s.streams) {
             if last.replace(stream.eu) != Some(stream.eu) {
@@ -691,8 +762,21 @@ fn program(code: &ProgramCode) -> Program {
         }
         // The next segment replaces the microcode and the tensors of both programs.
         statements.extend([Inst::wait_idle(WAIT_UNITS).into(), Inst::barrier().into()]);
+        if loop_start.is_some() {
+            let start = if copy_again {
+                segment_start
+            } else {
+                streams_start
+            };
+            statements[start].label = loop_start.take();
+        }
     }
-    statements.push(Inst::barrier().into());
+    if let Some(looped) = code.repeat {
+        statements.extend(repeat(code, looped));
+    }
+    let mut end = Statement::from(Inst::barrier());
+    end.label = code.repeat.map(|_| LOOP_END.to_string());
+    statements.push(end);
     if code.vnpu == IO {
         statements.push(Inst::interrupt().into());
     }
@@ -770,6 +854,13 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             0,
         )
     };
+    if kernel.repeat.is_some() && shared_register.is_some() {
+        return Err("a kernel with exchanges between cores cannot repeat".into());
+    }
+    let mut counters = Vec::new();
+    for &eu in scheduler.units.keys() {
+        counters.push(sync_reg(eu)?);
+    }
     let dram_bytes = scheduler.dram_bytes;
     let traffic = Inst::ldi(EuId::Dispatcher, dispatcher::DRAM_BYTES, dram_bytes);
     let programs = vec![
@@ -778,12 +869,16 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             segments: segments.iter().map(|s| s.compute.as_slice()).collect(),
             first: shared_register.map(clear),
             before_streams: None,
+            repeat: kernel.repeat,
+            counters: &counters,
         }),
         program(&ProgramCode {
             vnpu: IO,
             segments: segments.iter().map(|s| s.io.as_slice()).collect(),
             first: None,
             before_streams: Some(traffic),
+            repeat: kernel.repeat,
+            counters: &counters,
         }),
     ];
     let mut code = Vec::new();

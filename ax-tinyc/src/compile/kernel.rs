@@ -1,5 +1,6 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
+use super::function::Function;
 use super::matmul::Format;
 use crate::isa::EuId;
 
@@ -124,6 +125,46 @@ pub struct LookupJob {
     pub output: Write,
 }
 
+/// Arithmetic of the FP part of a TENG unit. The unit has three input ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorOp {
+    /// Port 0 times port 1.
+    Multiply,
+    /// Port 0 plus port 2.
+    Add,
+    /// Port 0 times port 1, plus port 2.
+    MultiplyAdd,
+}
+
+impl VectorOp {
+    /// Ports of the inputs, in their order.
+    pub fn ports(self) -> &'static [usize] {
+        match self {
+            Self::Multiply => &[0, 1],
+            Self::Add => &[0, 2],
+            Self::MultiplyAdd => &[0, 1, 2],
+        }
+    }
+}
+
+/// Calculates one BF16 output from the BF16 elements at the same position of the inputs. An
+/// input with only one element has the same value at all positions.
+#[derive(Clone, Debug)]
+pub struct VectorJob {
+    pub op: VectorOp,
+    pub inputs: Vec<Read>,
+    pub output: Write,
+}
+
+/// Replaces each BF16 element with the value of a function.
+#[derive(Clone, Debug)]
+pub struct FunctionJob {
+    pub function: Function,
+    pub table: Read,
+    pub input: Read,
+    pub output: Write,
+}
+
 /// What a DAU job does with its input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arrange {
@@ -162,6 +203,8 @@ pub enum Job {
     },
     Conv(ConvJob),
     Lookup(LookupJob),
+    Vector(VectorJob),
+    Function(FunctionJob),
     Arrange(ArrangeJob),
     Exchange(Exchange),
 }
@@ -181,11 +224,20 @@ pub struct Exchange {
     pub done: TensorId,
 }
 
+/// Repeats all segments of a kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Repeat {
+    pub times: u32,
+    /// OCM address of a 32-bit value that a job writes. The kernel stops when it is 0.
+    pub run: u32,
+}
+
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
     /// Jobs with their units. The order must be valid for execution one by one.
     segments: Vec<Vec<(EuId, Job)>>,
+    pub repeat: Option<Repeat>,
     tensors: usize,
     small_used: u32,
     main_used: u32,
@@ -260,15 +312,15 @@ impl Kernel {
         Ok(Tensor { id, address })
     }
 
-    /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in the main
-    /// part of OCM. A job can write new data to a tensor again when no SDMA job reads the old
+    /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in `free` bytes
+    /// of the main part of OCM. A job can write new data to a tensor again when no SDMA job reads the old
     /// data.
     pub fn groups_that_fit(
         &mut self,
         bytes: &[u32],
         count: u32,
+        free: u32,
     ) -> Result<Vec<Vec<Tensor>>, String> {
-        let free = self.free_bytes();
         let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
         let mut groups = Vec::new();
         for _ in 0..count.min((free / group).max(1)) {
