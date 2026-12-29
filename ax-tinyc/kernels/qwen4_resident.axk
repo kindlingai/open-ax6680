@@ -21,8 +21,9 @@ cores n_cores
 compress compressed
 
 resident {
-    # One command runs its kernels in this order. The two chains of a layer are `block_out`,
-    # `step_router` and `experts`, `step`, `gdn_in` or `qsa_in`.
+    # One command runs its kernels in this order. The chains of a layer are `block_out`,
+    # `step_router` and `experts`, `step`, `gdn_in`, `gdn_conv`, `gdn_state`, or `experts`, `step`,
+    # `qsa_in`.
     run block_out = "product_nvfp4.axk" (n_cores, batch, inputs = 4096, outputs = hidden)
     run experts = "expert_slots_nvfp4.axk" (n_cores, batch, hidden, experts)
     run mix = "hyper_mix_nvfp4.axk" (n_cores, batch, hidden)
@@ -31,6 +32,8 @@ resident {
     run step_router = "hyper_step_nvfp4.axk" (n_cores, batch, hidden, routes)
     run gdn_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 12800)
     run qsa_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 10240)
+    # The keys and queries for `gdn_state`, from the result of `gdn_in`.
+    run gdn_conv = "causal_conv_heads_bf16.axk" (n_cores, batch)
     # Rows of keys, and then rows of queries. The state of a head has a row for each value channel.
     run gdn_state = "recurrent_state_bf16.axk" (n_cores, rows = 2 * batch)
     run gdn_state_update = "recurrent_state_bf16.axk" (n_cores, rows = 2 * batch, update = 1)

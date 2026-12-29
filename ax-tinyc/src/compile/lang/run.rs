@@ -311,6 +311,13 @@ fn binary_int(operator: &str, a: i64, b: i64) -> Result<i64> {
     value.ok_or_else(|| format!("{a} {operator} {b} is too large"))
 }
 
+fn square_root(value: f64) -> Result<Value> {
+    if value < 0.0 {
+        return Err(format!("no square root of {value}"));
+    }
+    Ok(Value::Float(value.sqrt() as f32))
+}
+
 fn call(name: &str, arguments: &[i64]) -> Result<i64> {
     match (name, arguments) {
         ("min", [first, rest @ ..]) => Ok(rest.iter().fold(*first, |a, b| a.min(*b))),
@@ -955,9 +962,13 @@ impl<'a> Machine<'a> {
                 Ok(Value::Range(start, binary_int("+", start, length)?))
             }
             ExprKind::Call(name, arguments) => {
-                let values = arguments.iter().map(|a| self.eval(a)?.int());
-                let values = values.collect::<Result<Vec<i64>>>()?;
-                call(name, &values).map(Value::Int)
+                let values = arguments.iter().map(|a| self.eval(a));
+                let values = values.collect::<Result<Vec<Value>>>()?;
+                if let ("sqrt", [value]) = (name.as_str(), &values[..]) {
+                    return square_root(number(value)?);
+                }
+                let values = values.iter().map(Value::int);
+                call(name, &values.collect::<Result<Vec<i64>>>()?).map(Value::Int)
             }
             ExprKind::Bytes(shape) => {
                 let elements: u32 = self.shape(shape)?.iter().product();
