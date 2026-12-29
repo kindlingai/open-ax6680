@@ -430,6 +430,15 @@ impl<'a> Machine<'a> {
                 self.header.cores = Some(count);
                 Ok(())
             }
+            StmtKind::Compress(value) => {
+                let stored = match self.eval(value)?.int()? {
+                    0 => true,
+                    1 => false,
+                    other => return Err(format!("compress has the value {other}: use 0 or 1")),
+                };
+                self.kernel.set_stored(stored);
+                Ok(())
+            }
             StmtKind::Repeat { times, flag } => self.repeat(times, flag),
             StmtKind::Const {
                 name,

@@ -116,6 +116,8 @@ pub enum StmtKind {
     Let(String, Expr),
     Assert(Expr, String),
     Cores(Expr),
+    /// Whether the microcode in the file is compressed.
+    Compress(Expr),
     /// Run all segments again, up to `times` times, while the first element of `flag` is not 0.
     Repeat {
         times: Expr,
@@ -536,6 +538,7 @@ impl Parser {
                 }
             }
             "cores" => StmtKind::Cores(self.binary(0)?),
+            "compress" => StmtKind::Compress(self.binary(0)?),
             "repeat" => {
                 let times = self.binary(0)?;
                 if !self.take_word("while") {

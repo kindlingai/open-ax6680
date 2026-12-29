@@ -74,22 +74,31 @@ pub fn decompress(input: &[u8], history: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn push_literals(out: &mut Vec<u8>, bytes: &[u8]) {
+    for run in bytes.chunks(MAX_LIT_LEN) {
+        out.push((run.len() - 1) as u8);
+        out.extend_from_slice(run);
+    }
+}
+
+/// Put raw bytes in the compressed format without matches.
+pub fn store(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stored_bytes(raw.len()));
+    push_literals(&mut out, raw);
+    out
+}
+
+/// Length of the result of `store`.
+pub fn stored_bytes(raw: usize) -> usize {
+    raw + raw.div_ceil(MAX_LIT_LEN)
+}
+
 /// Compress raw bytes with a greedy longest match. `history` is the decoder window contents.
 pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
     let input: &[u8] = &[history, raw].concat();
     let mut out = Vec::with_capacity(raw.len());
     let mut pos = history.len();
     let mut lit_start = pos;
-
-    let flush_literals = |out: &mut Vec<u8>, start: usize, end: usize| {
-        let mut p = start;
-        while p < end {
-            let chunk = (end - p).min(MAX_LIT_LEN);
-            out.push((chunk - 1) as u8);
-            out.extend_from_slice(&input[p..p + chunk]);
-            p += chunk;
-        }
-    };
 
     while pos < input.len() {
         let max_d = pos.min(MAX_DIST);
@@ -125,7 +134,7 @@ pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
         }
 
         if best_len >= MIN_USED_MATCH_LEN {
-            flush_literals(&mut out, lit_start, pos);
+            push_literals(&mut out, &input[lit_start..pos]);
             let low = (best_dist & 0x03) as u8;
             let high = (best_dist >> 2) as u8;
             if best_len <= MAX_SHORT_MATCH_LEN {
@@ -144,7 +153,7 @@ pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
         }
     }
 
-    flush_literals(&mut out, lit_start, input.len());
+    push_literals(&mut out, &input[lit_start..]);
     out
 }
 

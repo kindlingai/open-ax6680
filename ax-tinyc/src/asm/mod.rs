@@ -173,6 +173,8 @@ pub struct Code {
     pub name: String,
     /// The addresses that a program copies the section to.
     pub ocm: Vec<u32>,
+    /// Do not compress the section. The device decodes it in less time, but the file is larger.
+    pub stored: bool,
     pub streams: Vec<StreamCode>,
 }
 

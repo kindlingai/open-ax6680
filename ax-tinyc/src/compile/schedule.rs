@@ -10,6 +10,7 @@ use super::stream::Stream;
 use super::vector::{function_core, vector_core};
 use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
+use crate::lz;
 use crate::regs::{
     conv_core as conv_regs, dau_core, dispatcher, sdma_core as sdma_regs, teng_core, unit,
 };
@@ -611,17 +612,25 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     stream.start(conv::START_COMPUTE);
 }
 
-/// Put streams in sections of `COPY_BYTES` or less, one after the other in `range`.
-fn sections(name: &str, range: Range<u32>, streams: Vec<StreamCode>) -> Result<Vec<Code>, String> {
+/// Put streams in sections, one after the other in `range`. The data of a section has
+/// `COPY_BYTES` or less in OCM and in the file.
+fn sections(
+    name: &str,
+    range: Range<u32>,
+    streams: Vec<StreamCode>,
+    stored: bool,
+) -> Result<Vec<Code>, String> {
+    let copied = |raw| if stored { lz::stored_bytes(raw) } else { raw };
     let mut sections: Vec<Code> = Vec::new();
     let mut used = 0;
     let mut in_section = 0;
     for stream in streams {
         let bytes = stream.lines() * LINE_BYTES;
-        if sections.is_empty() || in_section + bytes > COPY_BYTES {
+        if sections.is_empty() || copied(in_section + bytes) > COPY_BYTES {
             sections.push(Code {
                 name: format!("{name}.{}", sections.len()),
                 ocm: vec![range.start + used as u32],
+                stored,
                 streams: Vec::new(),
             });
             in_section = 0;
@@ -886,7 +895,7 @@ struct Segment {
 
 impl Scheduler {
     /// Take the streams of the segment `index`. The counts of completed writes continue.
-    fn end_segment(&mut self, index: usize) -> Result<Segment, String> {
+    fn end_segment(&mut self, index: usize, stored: bool) -> Result<Segment, String> {
         let mut compute = Vec::new();
         let mut io = Vec::new();
         for (&unit_index, unit) in &mut self.units {
@@ -910,8 +919,8 @@ impl Scheduler {
             }
         }
         Ok(Segment {
-            io: sections(&format!("io{index}"), IO_CODE, io)?,
-            compute: sections(&format!("compute{index}"), COMPUTE_CODE, compute)?,
+            io: sections(&format!("io{index}"), IO_CODE, io, stored)?,
+            compute: sections(&format!("compute{index}"), COMPUTE_CODE, compute, stored)?,
         })
     }
 }
@@ -931,7 +940,7 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             }
             scheduler.job(*eu, job)?;
         }
-        segments.push(scheduler.end_segment(index)?);
+        segments.push(scheduler.end_segment(index, kernel.stored())?);
         let done = scheduler.units.iter();
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);
