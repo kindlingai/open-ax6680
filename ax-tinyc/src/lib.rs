@@ -1,10 +1,13 @@
 //! Tiny direct AX8860P (Neutron v7) EU descriptor encoder and binary patcher.
 //! Offsets verified directly against axnn-9.0 __cfg_t on aarch64.
 
+pub mod asm;
 pub mod axmodel;
 pub mod compile;
 pub mod isa;
 pub mod lz;
+pub mod regs;
+pub mod unit;
 
 pub const CONV_CFG_SIZE: usize = 460;
 pub const CONV_LOAD_WEIGHT_EN_OFF: usize = 0x148;

@@ -1,18 +1,26 @@
 //! Turns jobs into instruction streams, and streams into dispatcher programs.
 
-use super::kernel::{ConvJob, DramAddress, Job, Kernel, Pass, Read, TensorId, View, Write};
-use super::stream::{Stream, REG_CRC};
-use crate::axmodel::{compressed_crc, crc32_mpeg2, idma};
+use super::kernel::OCM_START;
+use super::kernel::{
+    ConvJob, DramAddress, Job, Kernel, LookupJob, Pass, Read, TensorId, View, Write,
+};
+use super::stream::Stream;
+use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
 use crate::isa::{AddType, EuId, Inst};
-use crate::lz;
+use crate::regs::{conv_core as conv_regs, dispatcher, sdma_core as sdma_regs, teng_core, unit};
+use crate::unit::UnitKind;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
-/// Streams of a CONV or SDMA unit.
+/// Streams of a unit, in the order of `UnitKind::streams`.
 const CONV_INPUT: usize = 0;
 const CONV_SUMS: usize = 1;
 const CONV_WEIGHTS: usize = 2;
 const CONV_CORE: usize = 3;
 const CONV_OUTPUT: usize = 4;
+const TENG_INPUT: usize = 0;
+const TENG_CORE: usize = 3;
+const TENG_OUTPUT: usize = 4;
 const SDMA_SOURCE: usize = 0;
 const SDMA_OCM_SOURCE: usize = 1;
 const SDMA_CORE: usize = 2;
@@ -24,24 +32,11 @@ const IO: u8 = 0;
 const COMPUTE: u8 = 1;
 
 /// OCM ranges for the microcode of the two dispatcher programs.
-const IO_CODE: std::ops::Range<u32> = 0x800..0xbc00;
-const COMPUTE_CODE: std::ops::Range<u32> = 0xbc00..super::kernel::OCM_START;
-const CODE_UNIT: usize = 32;
-
-/// Microcode of one core, in the layout of the container.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreCode {
-    pub words: Vec<u64>,
-    pub programs: Vec<ProgramSpan>,
-}
-
-/// Byte range of a dispatcher program in the microcode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProgramSpan {
-    pub vnpu: u8,
-    pub offset: u32,
-    pub bytes: u32,
-}
+const IO_CODE: Range<u32> = 0x800..0xbc00;
+const COMPUTE_CODE: Range<u32> = 0xbc00..OCM_START;
+/// Bytes that one copy moves to OCM. Larger copies are not known to operate on the hardware.
+/// A stream that is longer has its own copy.
+const COPY_BYTES: usize = 0x12000;
 
 struct Unit {
     streams: [Stream; SLOTS],
@@ -50,14 +45,24 @@ struct Unit {
     conv_jobs: u32,
 }
 
+/// The jobs that use the data of a tensor. Each unit counts its writes, and a count
+/// identifies a job.
+#[derive(Default)]
+struct Uses {
+    /// The writes that complete the data, by unit.
+    writers: BTreeMap<u8, u16>,
+    /// The writes that show that a job has read the data, by unit.
+    readers: BTreeMap<u8, u16>,
+    /// An SDMA unit does not count its DRAM writes, so these reads have no count.
+    uncounted_reads: bool,
+    /// The readers of the data that was in the tensor before.
+    old_readers: BTreeMap<u8, u16>,
+}
+
 #[derive(Default)]
 struct Scheduler {
     units: BTreeMap<u8, Unit>,
-    /// The writes that complete each tensor: a unit and its count.
-    writers: Vec<(TensorId, u8, u16)>,
-    /// The writes that show that a job has read each tensor. An SDMA unit does not count its
-    /// DRAM writes, so its reads have none.
-    readers: Vec<(TensorId, Option<(u8, u16)>)>,
+    uses: BTreeMap<TensorId, Uses>,
     dram_bytes: u32,
 }
 
@@ -65,6 +70,7 @@ struct Scheduler {
 fn sync_reg(eu: u8) -> Result<u16, String> {
     match eu {
         1..=4 => Ok(2 + u16::from(eu)),
+        5..=8 => Ok(2 * u16::from(eu) - 1),
         9..=10 => Ok(u16::from(eu) - 2),
         _ => Err(format!("unit {eu} has no sync register")),
     }
@@ -83,41 +89,40 @@ impl Scheduler {
         &mut self.unit(eu).streams[slot]
     }
 
-    /// Make a stream wait for all writes to a tensor.
-    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
-        let mut last = BTreeMap::new();
-        for (written, writer, count) in &self.writers {
-            if *written == tensor {
-                last.insert(*writer, *count);
-            }
-        }
-        if last.is_empty() {
-            return Err(format!("{tensor:?} is read before a job writes it"));
-        }
-        for (writer, count) in last {
-            self.stream(eu, slot).wait_for(sync_reg(writer)?, count);
+    fn wait_for_all(
+        &mut self,
+        eu: EuId,
+        slot: usize,
+        jobs: BTreeMap<u8, u16>,
+    ) -> Result<(), String> {
+        for (unit, count) in jobs {
+            self.stream(eu, slot).wait_for(sync_reg(unit)?, count);
         }
         Ok(())
     }
 
-    /// Before a write: if jobs read the old data of the tensor, wait for them and drop it.
+    /// Make a stream wait for all writes to a tensor.
+    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
+        let writers = self.uses.entry(tensor).or_default().writers.clone();
+        if writers.is_empty() {
+            return Err(format!("{tensor:?} is read before a job writes it"));
+        }
+        self.wait_for_all(eu, slot, writers)
+    }
+
+    /// Before a write. The first write after a read starts new data. Each write of new data
+    /// waits for the jobs that read the old data.
     fn await_readers(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
-        let mut last = BTreeMap::new();
-        for (read, done) in &self.readers {
-            if *read == tensor {
-                let (reader, count) = done.ok_or("a tensor of an SDMA read is written again")?;
-                last.insert(reader, count);
-            }
+        let uses = self.uses.entry(tensor).or_default();
+        if uses.uncounted_reads {
+            return Err(format!("{tensor:?} is written again after an SDMA read"));
         }
-        if last.is_empty() {
-            return Ok(());
+        if !uses.readers.is_empty() {
+            uses.old_readers = std::mem::take(&mut uses.readers);
+            uses.writers.clear();
         }
-        for (reader, count) in last {
-            self.stream(eu, slot).wait_for(sync_reg(reader)?, count);
-        }
-        self.readers.retain(|(read, _)| *read != tensor);
-        self.writers.retain(|(written, _, _)| *written != tensor);
-        Ok(())
+        let readers = uses.old_readers.clone();
+        self.wait_for_all(eu, slot, readers)
     }
 
     fn post_write(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
@@ -128,8 +133,19 @@ impl Scheduler {
             .ok_or("sync register overflow")?;
         unit.writes_done = count;
         unit.streams[slot].post(sync_reg(eu as u8)?, count);
-        self.writers.push((tensor, eu as u8, count));
+        let uses = self.uses.entry(tensor).or_default();
+        uses.writers.insert(eu as u8, count);
         Ok(count)
+    }
+
+    /// The write `count` of a unit shows that it has read a tensor.
+    fn end_read(&mut self, eu: EuId, tensor: TensorId, count: u16) {
+        let uses = self.uses.entry(tensor).or_default();
+        uses.readers.insert(eu as u8, count);
+    }
+
+    fn uncounted_read(&mut self, tensor: TensorId) {
+        self.uses.entry(tensor).or_default().uncounted_reads = true;
     }
 
     fn read(&mut self, eu: EuId, slot: usize, read: &Read) -> Result<(), String> {
@@ -146,7 +162,7 @@ impl Scheduler {
     ) -> Result<(), String> {
         if let Some(tensor) = offset {
             self.await_tensor(eu, slot, tensor)?;
-            self.readers.push((tensor, None));
+            self.uncounted_read(tensor);
         }
         self.dram_bytes += view.bytes();
         self.stream(eu, slot).dram_transfer(at, view)
@@ -176,11 +192,12 @@ impl Scheduler {
                 target,
             } => {
                 self.read(eu, SDMA_OCM_SOURCE, from)?;
-                self.readers.push((from.tensor, None));
+                self.uncounted_read(from.tensor);
                 sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &from.view, target)?;
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
             }
             Job::Conv(conv) => self.conv(eu, conv),
+            Job::Lookup(lookup) => self.lookup(eu, lookup),
         }
     }
 
@@ -211,7 +228,22 @@ impl Scheduler {
         }
         let done = self.post_write(eu, CONV_OUTPUT, *tensor)?;
         for (_, read) in reads {
-            self.readers.push((read.tensor, Some((eu as u8, done))));
+            self.end_read(eu, read.tensor, done);
+        }
+        Ok(())
+    }
+
+    fn lookup(&mut self, eu: EuId, job: &LookupJob) -> Result<(), String> {
+        for read in [&job.table, &job.codes] {
+            self.read(eu, TENG_INPUT, read)?;
+        }
+        lookup_core(self.stream(eu, TENG_CORE), job)?;
+        let Write { tensor, view } = &job.output;
+        self.await_readers(eu, TENG_OUTPUT, *tensor)?;
+        self.stream(eu, TENG_OUTPUT).ocm_transfer(view)?;
+        let done = self.post_write(eu, TENG_OUTPUT, *tensor)?;
+        for read in [&job.table, &job.codes] {
+            self.end_read(eu, read.tensor, done);
         }
         Ok(())
     }
@@ -227,11 +259,73 @@ fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result
     }
     let beats = from.beats() - 1;
     let from_dram = source == 2;
-    stream.set(0x2, source);
-    stream.set(0x3, if from_dram { beats } else { 0 });
-    stream.set(0x4, if from_dram { 0 } else { beats });
-    stream.set(0x5, beats);
-    stream.set(REG_CRC, 0);
+    stream.set(sdma_regs::FLAGS, source);
+    stream.set(sdma_regs::DRAM_BEATS_M1, if from_dram { beats } else { 0 });
+    stream.set(sdma_regs::OCM_BEATS_M1, if from_dram { 0 } else { beats });
+    stream.set(sdma_regs::OUT_BEATS_M1, beats);
+    stream.set(sdma_regs::CRC, 0);
+    stream.start(1);
+    stream.wait_idle();
+    Ok(())
+}
+
+/// Fields of the TENG core registers for a table lookup.
+mod lookup {
+    pub const TABLE_ENTRIES: u32 = 256;
+    pub const ENTRY_BYTES: u32 = 2;
+    /// Flags: use input 0, and write the output.
+    pub const READ: u32 = 0x28;
+    pub const READ_AND_WRITE: u32 = 0x128;
+    pub const LOAD_TABLE: u32 = 0x22_0000;
+    pub const LOOK_UP: u32 = 0x24_0000;
+    /// Registers of the arithmetic that a lookup does not use. They must be 0.
+    pub const UNUSED: [Range<u8>; 3] = [0x8..0x11, 0x3a..0x3d, 0x4a..0x4b];
+    /// The length minus one again, in the high half.
+    pub const REG_LEN_HIGH: u8 = 0x3e;
+    pub const REG_ENTRY_MODE: u8 = 0x3f;
+    pub const ENTRY_16_BITS: u32 = 0x2000_0000;
+
+    use std::ops::Range;
+}
+
+/// Load the table, then replace each byte of the codes with its entry.
+fn lookup_core(stream: &mut Stream, job: &LookupJob) -> Result<(), String> {
+    const TABLE_BYTES: u32 = lookup::TABLE_ENTRIES * lookup::ENTRY_BYTES;
+    let codes = &job.codes.view;
+    let output = &job.output.view;
+    if job.table.view.line_bytes != TABLE_BYTES
+        || output.line_bytes != codes.line_bytes * lookup::ENTRY_BYTES
+        || output.lines() != codes.lines()
+    {
+        return Err("the sizes of a table lookup do not agree".into());
+    }
+    stream.set(teng_core::FLAGS, lookup::READ);
+    for addr in lookup::UNUSED.into_iter().flatten() {
+        stream.set(addr, 0);
+    }
+    for (addr, value) in [
+        (teng_core::IN0_BEATS_M1, job.table.view.beats() - 1),
+        (teng_core::LUT_MODE, lookup::LOAD_TABLE),
+        (teng_core::LUT_LEN_M1, lookup::TABLE_ENTRIES - 1),
+        (lookup::REG_LEN_HIGH, 0),
+        (lookup::REG_ENTRY_MODE, 0),
+        (teng_core::CRC, 0),
+    ] {
+        stream.set(addr, value);
+    }
+    stream.start(1);
+    stream.wait_idle();
+    for (addr, value) in [
+        (teng_core::FLAGS, lookup::READ_AND_WRITE),
+        (teng_core::IN0_BEATS_M1, codes.beats() - 1),
+        (teng_core::OUT_BEATS_M1, output.beats() - 1),
+        (teng_core::LUT_MODE, lookup::LOOK_UP),
+        (teng_core::LUT_LEN_M1, codes.line_bytes - 1),
+        (lookup::REG_LEN_HIGH, (codes.line_bytes - 1) << 16),
+        (lookup::REG_ENTRY_MODE, lookup::ENTRY_16_BITS),
+    ] {
+        stream.set(addr, value);
+    }
     stream.start(1);
     stream.wait_idle();
     Ok(())
@@ -241,7 +335,6 @@ fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result
 mod conv {
     pub const CHANNEL_BLOCK: u32 = 16;
     pub const INPUT_BLOCK: u32 = 32;
-    pub const REG_IDLE_MASK: u8 = 0x2;
     pub const IGNORE_LOAD: u32 = 1;
     pub const IGNORE_COMPUTE: u32 = 2;
     pub const START_COMPUTE: u32 = 1;
@@ -269,6 +362,8 @@ mod conv {
     /// Mode for a batch that is shorter than the array.
     pub const SINGLE_ROW: u32 = 0xc000_0000;
     pub const BATCH: u32 = 12;
+    /// Always 1.0 as a 32-bit float.
+    pub const REG_SCALE: u8 = 0x14;
 }
 
 fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
@@ -288,181 +383,194 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     let rows = conv::BUFFER_CHANNELS / job.input_channels;
     let compute = conv::COMPUTE | partial_output | (bank << conv::COMPUTE_BANK);
 
-    stream.set(0x4, ((out_blocks - 1) << 13) | (in_blocks - 1));
-    stream.set(0x5, conv::LOAD_WEIGHTS | (bank << conv::LOAD_BANK));
-    stream.set(0x6, job.weights.view.beats() - 1);
-    for addr in 0x7..=0xe {
+    stream.set(
+        conv_regs::LOAD_SHAPE,
+        ((out_blocks - 1) << 13) | (in_blocks - 1),
+    );
+    stream.set(
+        conv_regs::LOAD_FLAGS,
+        conv::LOAD_WEIGHTS | (bank << conv::LOAD_BANK),
+    );
+    stream.set(conv_regs::LOAD_BEATS_M1, job.weights.view.beats() - 1);
+    for addr in conv_regs::WEIGHT_LUT0..=conv_regs::WEIGHT_LUT7 {
         stream.set(addr, 0);
     }
     stream.start(conv::START_LOAD);
-    stream.set(conv::REG_IDLE_MASK, conv::IGNORE_COMPUTE);
+    stream.set(conv_regs::IDLE_MASK, conv::IGNORE_COMPUTE);
     stream.wait_idle();
-    stream.set(0x5, conv::LOAD_PARAMS | (bank << conv::LOAD_BANK));
-    stream.set(0x6, job.params.view.beats() - 1);
+    stream.set(
+        conv_regs::LOAD_FLAGS,
+        conv::LOAD_PARAMS | (bank << conv::LOAD_BANK),
+    );
+    stream.set(conv_regs::LOAD_BEATS_M1, job.params.view.beats() - 1);
     stream.start(conv::START_LOAD);
     stream.wait_idle();
-    stream.set(conv::REG_IDLE_MASK, conv::IGNORE_LOAD);
+    stream.set(conv_regs::IDLE_MASK, conv::IGNORE_LOAD);
     stream.wait_idle();
     let mut ports = conv::PORTS;
     if let Pass::Last { sums } = &job.pass {
         ports |= conv::SUMS_PORT;
-        stream.set(0x16, sums.view.beats() - 1);
+        stream.set(conv_regs::SUMS_BEATS_M1, sums.view.beats() - 1);
     }
     for (addr, value) in [
-        (0x3, ports),
-        (0xf, batch),
-        (0x10, compute),
-        (0x11, mode),
-        (0x12, pass | batch),
-        (0x13, (rows << conv::BUFFER_ROWS) | 0x80),
-        (0x14, 1.0f32.to_bits()),
-        (0x15, job.input.view.beats() - 1),
-        (0x17, job.output.view.beats() - 1),
-        (REG_CRC, 0),
+        (conv_regs::PORTS, ports),
+        (conv_regs::BATCH, batch),
+        (conv_regs::COMPUTE, compute),
+        (conv_regs::MODE, mode),
+        (conv_regs::PASS, pass | batch),
+        (conv_regs::BUFFER, (rows << conv::BUFFER_ROWS) | 0x80),
+        (conv::REG_SCALE, 1.0f32.to_bits()),
+        (conv_regs::IN_BEATS_M1, job.input.view.beats() - 1),
+        (conv_regs::OUT_BEATS_M1, job.output.view.beats() - 1),
+        (conv_regs::CRC, 0),
     ] {
         stream.set(addr, value);
     }
     stream.start(conv::START_COMPUTE);
 }
 
-/// One dispatcher program with its microcode, before the source offset is known.
-struct Dispatcher {
-    vnpu: u8,
-    code: std::ops::Range<u32>,
-    microcode: Vec<u8>,
-    body: Vec<Inst>,
-}
-
-fn dispatcher(
-    vnpu: u8,
-    code: std::ops::Range<u32>,
-    units: &[(u8, &Unit)],
-    prologue: Vec<Inst>,
-) -> Result<Dispatcher, String> {
-    const FIFO: u8 = 0x40;
-    const FIFO_REGS: u8 = 3;
-    const DOORBELL: u8 = 0x52;
-    let scratch = 14 + vnpu;
-    let mut microcode = Vec::new();
-    let mut body = prologue;
-    let mut enabled = 0u16;
-    for (eu, _) in units {
-        enabled |= 1 << (eu - 1);
-    }
-    body.push(Inst::wait_auth(enabled));
-    for (eu, unit) in units {
-        let eu = EuId::from_index(*eu)?;
-        body.push(Inst::mv(eu, 0, 0, 0, u32::MAX));
-        for (slot, stream) in unit.streams.iter().enumerate() {
-            if stream.is_empty() {
-                continue;
-            }
-            let start = code.start as usize + microcode.len();
-            for inst in stream.insts() {
-                microcode.extend(inst.0.to_le_bytes());
-            }
-            microcode.resize(microcode.len().next_multiple_of(CODE_UNIT), 0);
-            let units = (code.start as usize + microcode.len() - start) / CODE_UNIT;
-            let fifo = FIFO + FIFO_REGS * slot as u8;
-            let address = (start / CODE_UNIT) as i32;
-            body.push(Inst::add(AddType::SetGprAndImm, scratch, 0, address));
-            body.push(Inst::mv(eu, scratch, fifo, 0, u32::MAX));
-            body.push(Inst::ldi(eu, fifo + 1, units as u32 - 1));
-            body.push(Inst::ldi(eu, DOORBELL, 1 << slot));
+/// Put streams in sections of `COPY_BYTES` or less, one after the other in `range`.
+fn sections(name: &str, range: Range<u32>, streams: Vec<StreamCode>) -> Result<Vec<Code>, String> {
+    let mut sections: Vec<Code> = Vec::new();
+    let mut used = 0;
+    let mut in_section = 0;
+    for stream in streams {
+        let bytes = stream.lines() * LINE_BYTES;
+        if sections.is_empty() || in_section + bytes > COPY_BYTES {
+            sections.push(Code {
+                name: format!("{name}{}", sections.len()),
+                ocm: vec![range.start + used as u32],
+                streams: Vec::new(),
+            });
+            in_section = 0;
         }
+        used += bytes;
+        in_section += bytes;
+        let section = sections.last_mut().expect("a section");
+        section.streams.push(stream);
     }
-    if microcode.len() > code.len() {
+    if used > range.len() {
         return Err(format!(
-            "a program has {} bytes of microcode, but its OCM range has {}",
-            microcode.len(),
-            code.len()
+            "the {name} streams have {used} bytes, but their OCM range has {}",
+            range.len()
         ));
     }
-    Ok(Dispatcher {
-        vnpu,
-        code,
-        microcode,
-        body,
-    })
+    Ok(sections)
 }
 
-/// Instructions that copy the compressed microcode at `source` to OCM.
-fn copy_microcode(program: &Dispatcher, source: usize, packed: &[u8]) -> Vec<Inst> {
+/// Copy a section of compressed microcode to OCM.
+fn copy(section: &Code) -> Vec<Statement> {
+    let base = |gpr, addr| Inst::mv(EuId::Dispatcher, gpr, addr, 0, u32::MAX).into();
     let set = |addr, value| Inst::ldi(EuId::Dispatcher, addr, value);
-    let base = |gpr, addr| Inst::mv(EuId::Dispatcher, gpr, addr, 0, u32::MAX);
+    let symbol = |addr, symbol: fn(String) -> Symbol| {
+        Statement::with_symbol(set(addr, 0), symbol(section.name.clone()))
+    };
     vec![
-        base(1, 0x4),
-        base(2, 0x5),
-        base(0, 0x7),
-        set(idma::SRC, source as u32),
-        set(idma::DST, program.code.start),
-        set(idma::COMPRESSED_LEN_M1, packed.len() as u32 - 1),
-        set(idma::RAW_LEN_M1, program.microcode.len() as u32 - 1),
-        set(idma::LZ_ENABLE, 1),
-        set(idma::COMPRESSED_CRC, compressed_crc(packed)),
-        set(idma::RAW_CRC, crc32_mpeg2(&program.microcode)),
-        set(idma::START, 1),
+        base(1, dispatcher::IDMA_SRC_BASE_LO),
+        base(2, dispatcher::IDMA_SRC_BASE_HI),
+        base(0, dispatcher::IDMA_DST_BASE),
+        symbol(dispatcher::IDMA_SRC, Symbol::Source),
+        symbol(dispatcher::IDMA_DST, |name| {
+            Symbol::Ocm(Copy { name, place: 0 })
+        }),
+        symbol(dispatcher::IDMA_PACKED_LEN_M1, Symbol::PackedLenM1),
+        symbol(dispatcher::IDMA_RAW_LEN_M1, Symbol::RawLenM1),
+        set(dispatcher::IDMA_LZ, 1).into(),
+        symbol(dispatcher::IDMA_PACKED_CRC, Symbol::PackedCrc),
+        symbol(dispatcher::IDMA_RAW_CRC, Symbol::RawCrc),
+        set(dispatcher::IDMA_START, 1).into(),
     ]
 }
 
-/// Schedule the jobs of a kernel on one core.
-pub fn schedule(kernel: &Kernel) -> Result<CoreCode, String> {
-    const REG_DRAM_BYTES: u8 = 0x3;
+/// Give a stream to its unit. The unit starts it immediately.
+fn start(stream: &StreamCode, scratch: u8) -> [Statement; 4] {
+    const FIFO_REGS: u8 = unit::FIFO1_ADDRESS - unit::FIFO0_ADDRESS;
+    let fifo = unit::FIFO0_ADDRESS + FIFO_REGS * stream.slot as u8;
+    let name = stream.label.clone();
+    let line = Symbol::Line(Copy { name, place: 0 });
+    let lines = Symbol::LinesM1(stream.label.clone());
+    [
+        Statement::with_symbol(Inst::add(AddType::SetGprAndImm, scratch, 0, 0), line),
+        Inst::mv(stream.eu, scratch, fifo, 0, u32::MAX).into(),
+        Statement::with_symbol(Inst::ldi(stream.eu, fifo + 1, 0), lines),
+        Inst::ldi(stream.eu, unit::DOORBELL, 1 << stream.slot).into(),
+    ]
+}
+
+fn program(vnpu: u8, sections: &[Code], prologue: Option<Inst>) -> Program {
     const WAIT_IDMA: u8 = 1;
     const WAIT_UNITS: u8 = 2;
+    // Both programs of a core must have the same number of barriers.
+    let mut statements: Vec<Statement> =
+        vec![Inst::wait_idle(WAIT_IDMA).into(), Inst::barrier().into()];
+    for (index, section) in sections.iter().enumerate() {
+        statements.extend(copy(section));
+        if index == 0 {
+            statements.push(Inst::barrier().into());
+        }
+        statements.push(Inst::wait_idle(WAIT_IDMA).into());
+    }
+    statements.extend(prologue.map(Statement::from));
+    let mut enabled = 0u16;
+    for stream in sections.iter().flat_map(|s| &s.streams) {
+        enabled |= 1 << (stream.eu as u8 - 1);
+    }
+    statements.push(Inst::wait_auth(enabled).into());
+    let mut last = None;
+    for stream in sections.iter().flat_map(|s| &s.streams) {
+        if last.replace(stream.eu) != Some(stream.eu) {
+            statements.push(Inst::mv(stream.eu, 0, unit::OCM_BASE, 0, u32::MAX).into());
+        }
+        statements.extend(start(stream, 14 + vnpu));
+    }
+    statements.extend([
+        Inst::wait_idle(WAIT_UNITS).into(),
+        Inst::barrier().into(),
+        Inst::barrier().into(),
+    ]);
+    if vnpu == IO {
+        statements.push(Inst::interrupt().into());
+    }
+    statements.push(Inst::exit().into());
+    Program { vnpu, statements }
+}
+
+/// Schedule the jobs of a kernel on one core.
+pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
     let mut scheduler = Scheduler::default();
     for (eu, job) in &kernel.jobs {
         scheduler.job(*eu, job)?;
     }
     let mut compute = Vec::new();
     let mut io = Vec::new();
-    for (eu, unit) in &scheduler.units {
-        let is_sdma = *eu == EuId::Sdma0 as u8 || *eu == EuId::Sdma1 as u8;
-        if is_sdma { &mut io } else { &mut compute }.push((*eu, unit));
-    }
-    let traffic = Inst::ldi(EuId::Dispatcher, REG_DRAM_BYTES, scheduler.dram_bytes);
-    let io = dispatcher(IO, IO_CODE, &io, vec![traffic])?;
-    let compute = dispatcher(COMPUTE, COMPUTE_CODE, &compute, Vec::new())?;
-
-    let mut bytes = Vec::new();
-    let mut copies = Vec::new();
-    for program in [&io, &compute] {
-        bytes.resize(bytes.len().next_multiple_of(8), 0);
-        let packed = lz::compress(&program.microcode, &[]);
-        copies.push(copy_microcode(program, bytes.len(), &packed));
-        bytes.extend(packed);
-    }
-    bytes.resize(bytes.len().next_multiple_of(CODE_UNIT), 0);
-
-    let mut programs = Vec::new();
-    for (program, copy) in [(&compute, &copies[1]), (&io, &copies[0])] {
-        let mut insts = vec![Inst::wait_idle(WAIT_IDMA), Inst::barrier()];
-        insts.extend(copy);
-        insts.extend([Inst::barrier(), Inst::wait_idle(WAIT_IDMA)]);
-        insts.extend(&program.body);
-        insts.extend([
-            Inst::wait_idle(WAIT_UNITS),
-            Inst::barrier(),
-            Inst::barrier(),
-        ]);
-        if program.vnpu == IO {
-            insts.push(Inst::interrupt());
+    for (index, unit) in scheduler.units {
+        let eu = EuId::from_index(index)?;
+        let kind = UnitKind::of(eu)?;
+        let streams = if kind == UnitKind::Sdma {
+            &mut io
+        } else {
+            &mut compute
+        };
+        for ((slot, stream), (name, _)) in unit.streams.iter().enumerate().zip(kind.streams()) {
+            if !stream.is_empty() {
+                streams.push(StreamCode {
+                    label: format!("{}.{name}", eu.name()),
+                    eu,
+                    slot,
+                    insts: stream.insts().to_vec(),
+                });
+            }
         }
-        insts.push(Inst::exit());
-        let offset = bytes.len() as u32;
-        for inst in &insts {
-            bytes.extend(inst.0.to_le_bytes());
-        }
-        programs.push(ProgramSpan {
-            vnpu: program.vnpu,
-            offset,
-            bytes: bytes.len() as u32 - offset,
-        });
     }
-    programs.sort_by_key(|p| p.vnpu);
-    let mut words = Vec::new();
-    for word in bytes.chunks_exact(8) {
-        words.push(u64::from_le_bytes(word.try_into().expect("8 bytes")));
-    }
-    Ok(CoreCode { words, programs })
+    let io = sections("io", IO_CODE, io)?;
+    let compute = sections("compute", COMPUTE_CODE, compute)?;
+    let dram_bytes = scheduler.dram_bytes;
+    let traffic = Inst::ldi(EuId::Dispatcher, dispatcher::DRAM_BYTES, dram_bytes);
+    let programs = vec![
+        program(COMPUTE, &compute, None),
+        program(IO, &io, Some(traffic)),
+    ];
+    let mut code = io;
+    code.extend(compute);
+    Ok(Core { code, programs })
 }

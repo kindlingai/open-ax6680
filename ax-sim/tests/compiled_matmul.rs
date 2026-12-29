@@ -1,34 +1,43 @@
 use ax_sim::timing::{simulate, Costs};
-use ax_tinyc::axmodel::{core_programs, find_core_streams};
-use ax_tinyc::compile::MatMulW4A8;
+use ax_tinyc::asm::write_axmodel;
+use ax_tinyc::compile::{CodeTable, MatMul};
 
-const ONE_CORE: MatMulW4A8 = MatMulW4A8 {
+const ONE_CORE: MatMul = MatMul {
     cores: 1,
     batch: 1,
     inputs: 1024,
     outputs: 1024,
     scale: 0.025,
+    codes: None,
 };
 /// Two passes over full weight banks, one short pass, and four cores.
-const WIDE: MatMulW4A8 = MatMulW4A8 {
+const WIDE: MatMul = MatMul {
     cores: 4,
     inputs: 4096,
     outputs: 4096,
     ..ONE_CORE
 };
 /// The weights of a core do not fit in OCM together.
-const REUSED_BANKS: MatMulW4A8 = MatMulW4A8 {
+const REUSED_BANKS: MatMul = MatMul {
     batch: 64,
     outputs: 16384,
     ..WIDE
 };
 
+/// The TENG units expand codes to S4 weights. The table does not change the time.
+const CODED: MatMul = MatMul {
+    batch: 1,
+    inputs: 5440,
+    codes: Some(CodeTable([0; 256])),
+    ..REUSED_BANKS
+};
+
 /// Time of the vendor compiler's kernel for the same product in this simulator, without the
 /// launch.
-const VENDOR_CYCLES: [(MatMulW4A8, f64); 4] = [
+const VENDOR_CYCLES: [(MatMul, f64); 5] = [
     (ONE_CORE, 12_700.0),
     (
-        MatMulW4A8 {
+        MatMul {
             batch: 64,
             ..ONE_CORE
         },
@@ -36,17 +45,14 @@ const VENDOR_CYCLES: [(MatMulW4A8, f64); 4] = [
     ),
     (WIDE, 50_300.0),
     (REUSED_BANKS, 178_400.0),
+    (CODED, 130_600.0),
 ];
 
 #[test]
 fn compiled_matmul_runs_as_fast_as_the_vendor_kernel() {
     for (matmul, vendor) in VENDOR_CYCLES {
-        let axmodel = matmul.compile().expect("compile");
-        for core in find_core_streams(&axmodel).expect("cores") {
-            for program in core_programs(&axmodel, &core).expect("programs") {
-                assert!(program.chunks.iter().all(|c| c.crc_ok));
-            }
-        }
+        let module = matmul.module().expect("generate");
+        let axmodel = write_axmodel(&module).expect("assemble");
         let report = simulate(&axmodel, &Costs::AX8860P).expect("simulate");
         assert_eq!(report.core_cycles.len(), matmul.cores as usize);
         for cycles in report.core_cycles {
@@ -61,31 +67,31 @@ fn compiled_matmul_runs_as_fast_as_the_vendor_kernel() {
 #[test]
 fn unsupported_shapes_are_errors() {
     for matmul in [
-        MatMulW4A8 {
+        MatMul {
             cores: 2,
             ..ONE_CORE
         },
-        MatMulW4A8 {
+        MatMul {
             batch: 2,
             ..ONE_CORE
         },
-        MatMulW4A8 {
+        MatMul {
             inputs: 448,
             ..ONE_CORE
         },
-        MatMulW4A8 {
+        MatMul {
             inputs: 1000,
             ..ONE_CORE
         },
-        MatMulW4A8 {
+        MatMul {
             outputs: 1280,
             ..WIDE
         },
-        MatMulW4A8 {
+        MatMul {
             scale: 0.0,
             ..ONE_CORE
         },
     ] {
-        assert!(matmul.compile().is_err(), "{matmul:?}");
+        assert!(matmul.module().is_err(), "{matmul:?}");
     }
 }

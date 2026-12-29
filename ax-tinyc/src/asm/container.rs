@@ -1,80 +1,46 @@
-//! Writes a compiled kernel as an `.axmodel`: an ONNX model with one `neu mode` node.
+//! The `.axmodel` container: an ONNX model with one `neu mode` node.
 
-use super::kernel::{Pointer, OCM_END, OCM_START};
-use super::schedule::CoreCode;
+use super::{Argument, Module};
 use flatbuffers::{FlatBufferBuilder, TableFinishedWIPOffset, WIPOffset};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElementType {
-    U8,
-    S8,
-}
-
-impl ElementType {
-    fn onnx(self) -> u64 {
-        match self {
-            Self::U8 => 2,
-            Self::S8 => 3,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::U8 => "U8",
-            Self::S8 => "S8",
-        }
-    }
-}
-
-/// A tensor in DRAM that the caller supplies.
+/// Microcode of one core, in the layout of the container.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Argument {
-    pub name: &'static str,
-    pub element: ElementType,
-    pub shape: Vec<u32>,
+pub struct CoreCode {
+    pub words: Vec<u64>,
+    pub programs: Vec<ProgramSpan>,
 }
 
-impl Argument {
-    fn bytes(&self) -> u64 {
-        self.shape.iter().map(|&n| u64::from(n)).product()
-    }
+/// Byte range of a dispatcher program in the microcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramSpan {
+    pub vnpu: u8,
+    pub offset: u32,
+    pub bytes: u32,
 }
 
-/// Arguments of a kernel in the order of its DRAM pointers.
-///
-/// The runtime supplies shared memory, then each argument and the byte offset in it, then
-/// the constants.
-#[derive(Clone, Debug)]
-pub struct Signature {
-    pub name: &'static str,
-    pub inputs: Vec<Argument>,
-    pub output: Argument,
-    pub params: Vec<u8>,
-}
-
-/// Pointers to an argument and to its byte offset.
-#[derive(Clone, Copy, Debug)]
-pub struct ArgumentPointers {
-    pub data: Pointer,
-    pub offset: Pointer,
-}
-
-impl Signature {
-    pub fn argument(&self, index: usize) -> ArgumentPointers {
-        let data = 1 + 2 * index as u32;
-        ArgumentPointers {
-            data: Pointer(data),
-            offset: Pointer(data + 1),
+/// Names of the DRAM pointers that the runtime writes at OCM address 0, in order: memory that
+/// is not for one core, each argument and its byte offset, the constants, then core memory.
+pub fn pointer_names(module: &Module) -> Vec<String> {
+    let core_region = |name: &str| name == CORE_SHARED_MEMORY;
+    let mut names = Vec::new();
+    for region in &module.shared {
+        if !core_region(&region.name) {
+            names.push(region.name.clone());
         }
     }
-
-    pub fn output_pointers(&self) -> ArgumentPointers {
-        self.argument(self.inputs.len())
+    for argument in module.inputs.iter().chain(&module.outputs) {
+        names.push(argument.name.clone());
+        names.push(offset_name(argument));
     }
-
-    pub fn params_pointer(&self) -> Pointer {
-        Pointer(1 + 2 * (self.inputs.len() as u32 + 1))
+    if !module.constants.is_empty() {
+        names.push(PARAMS.into());
     }
+    for region in &module.shared {
+        if core_region(&region.name) {
+            names.push(region.name.clone());
+        }
+    }
+    names
 }
 
 type Table = WIPOffset<TableFinishedWIPOffset>;
@@ -114,12 +80,7 @@ fn tensor(fbb: &mut FlatBufferBuilder, name: &str, bytes: u64) -> Table {
     table(fbb, &[(0, name), (2, Field::U64(bytes))])
 }
 
-fn core_table(
-    fbb: &mut FlatBufferBuilder,
-    signature: &Signature,
-    code: &CoreCode,
-    multicore: bool,
-) -> Table {
+fn core_table(fbb: &mut FlatBufferBuilder, module: &Module, code: &CoreCode) -> Table {
     let words = Field::Ref(fbb.create_vector(&code.words).value());
     let mut programs = Vec::new();
     for span in &code.programs {
@@ -133,22 +94,12 @@ fn core_table(
     let programs = tables(fbb, &programs);
     let microcode = table(fbb, &[(0, programs), (1, words)]);
     let ocm = [
-        (0, Field::U32(OCM_END - OCM_START)),
-        (1, Field::U32(OCM_START)),
+        (0, Field::U32(module.ocm.end - module.ocm.start)),
+        (1, Field::U32(module.ocm.start)),
     ];
     let ocm = table(fbb, &ocm);
-
-    let mut names = vec![SHARED_MEMORY.to_string()];
-    for argument in signature.inputs.iter().chain([&signature.output]) {
-        names.push(argument.name.to_string());
-        names.push(offset_name(argument));
-    }
-    names.push(PARAMS.to_string());
-    if multicore {
-        names.push(CORE_SHARED_MEMORY.to_string());
-    }
     let mut pointers = Vec::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in pointer_names(module).iter().enumerate() {
         let name = text(fbb, name);
         pointers.push(table(fbb, &[(0, name), (1, Field::U32(index as u32))]));
     }
@@ -161,60 +112,57 @@ fn core_table(
     table(fbb, &fields)
 }
 
-const SHARED_MEMORY: &str = "shmem";
 /// Memory for data that cores share. A kernel for many cores must declare it.
-const CORE_SHARED_MEMORY: &str = "_sys_global_sm_base";
-const PARAMS: &str = "params";
-const NEU_TENSOR: &str = "npu_0_dot_neu";
+pub const CORE_SHARED_MEMORY: &str = "_sys_global_sm_base";
+pub const PARAMS: &str = "params";
+pub const NEU_TENSOR: &str = "npu_0_dot_neu";
 
-fn offset_name(argument: &Argument) -> String {
+pub fn offset_name(argument: &Argument) -> String {
     format!("{}_offset", argument.name)
 }
 
-fn neu(signature: &Signature, cores: &[CoreCode]) -> Vec<u8> {
+fn neu(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
     const OFFSET_BYTES: u64 = 4;
-    const SHARED_MEMORY_BYTES: u64 = 6 << 20;
-    const SHARED_MEMORY_KIND: u8 = 2;
-    const CORE_SHARED_MEMORY_BYTES: u64 = 0x30;
-    const CORE_SHARED_MEMORY_KIND: u8 = 3;
     const TARGET_AX8860P: u8 = 4;
     let fbb = &mut FlatBufferBuilder::new();
-    let multicore = cores.len() > 1;
     let mut core_tables = Vec::new();
     for code in cores {
-        core_tables.push(core_table(fbb, signature, code, multicore));
+        core_tables.push(core_table(fbb, module, code));
     }
     let core_tables = tables(fbb, &core_tables);
 
-    let contents = Field::Ref(fbb.create_vector(&signature.params).value());
-    let name = text(fbb, PARAMS);
-    let constants = [table(fbb, &[(0, contents), (1, name)])];
+    let mut constants = Vec::new();
+    let mut params = Vec::new();
+    if !module.constants.is_empty() {
+        let contents = Field::Ref(fbb.create_vector(&module.constants).value());
+        let name = text(fbb, PARAMS);
+        constants.push(table(fbb, &[(0, contents), (1, name)]));
+        params.push(tensor(fbb, PARAMS, module.constants.len() as u64));
+    }
     let constants = tables(fbb, &constants);
+    let params = tables(fbb, &params);
 
     let mut inputs = Vec::new();
-    for argument in &signature.inputs {
-        inputs.push(tensor(fbb, argument.name, argument.bytes()));
+    for argument in &module.inputs {
+        inputs.push(tensor(fbb, &argument.name, argument.bytes()));
         inputs.push(tensor(fbb, &offset_name(argument), OFFSET_BYTES));
     }
-    inputs.push(tensor(fbb, &offset_name(&signature.output), OFFSET_BYTES));
+    let mut outputs = Vec::new();
+    for argument in &module.outputs {
+        inputs.push(tensor(fbb, &offset_name(argument), OFFSET_BYTES));
+        outputs.push(tensor(fbb, &argument.name, argument.bytes()));
+    }
     let inputs = tables(fbb, &inputs);
-    let outputs = [tensor(fbb, signature.output.name, signature.output.bytes())];
     let outputs = tables(fbb, &outputs);
     let swaps = tables(fbb, &[]);
-    let params = [tensor(fbb, PARAMS, signature.params.len() as u64)];
-    let params = tables(fbb, &params);
-    let mut regions = vec![(SHARED_MEMORY, SHARED_MEMORY_BYTES, SHARED_MEMORY_KIND)];
-    if multicore {
-        regions.push((
-            CORE_SHARED_MEMORY,
-            CORE_SHARED_MEMORY_BYTES,
-            CORE_SHARED_MEMORY_KIND,
-        ));
-    }
     let mut shared = Vec::new();
-    for (name, bytes, kind) in regions {
-        let name = text(fbb, name);
-        let fields = [(0, name), (2, Field::U64(bytes)), (3, Field::U8(kind))];
+    for region in &module.shared {
+        let name = text(fbb, &region.name);
+        let fields = [
+            (0, name),
+            (2, Field::U64(region.bytes)),
+            (3, Field::U8(region.kind)),
+        ];
         shared.push(table(fbb, &fields));
     }
     let shared = tables(fbb, &shared);
@@ -231,7 +179,7 @@ fn neu(signature: &Signature, cores: &[CoreCode]) -> Vec<u8> {
 
     let version = table(fbb, &[(0, Field::U8(1)), (1, Field::U8(1))]);
     let target = table(fbb, &[(0, Field::U8(TARGET_AX8860P))]);
-    let name = text(fbb, signature.name);
+    let name = text(fbb, &module.name);
     let fields = [
         (0, Field::Ref(version.value())),
         (1, Field::Ref(target.value())),
@@ -300,26 +248,29 @@ fn value_info(argument: &Argument) -> Message {
         .number(1, argument.element.onnx())
         .message(2, shape);
     Message::default()
-        .text(1, argument.name)
+        .text(1, &argument.name)
         .message(2, Message::default().message(1, tensor))
 }
 
-fn node(signature: &Signature) -> Message {
+fn node(module: &Module) -> Message {
     const TYPE_INT: u64 = 2;
     let mut node = Message::default();
-    for input in &signature.inputs {
-        node = node.text(1, input.name);
+    for input in &module.inputs {
+        node = node.text(1, &input.name);
     }
-    let output = &signature.output;
-    let outputs_info = format!(
-        "{{\"{}\": [\"{}\", {:?}]}}",
-        output.name,
-        output.element.name(),
-        output.shape
-    );
-    node.text(1, NEU_TENSOR)
-        .text(2, output.name)
-        .text(3, "npu_0")
+    node = node.text(1, NEU_TENSOR);
+    let mut outputs_info = Vec::new();
+    for output in &module.outputs {
+        node = node.text(2, &output.name);
+        outputs_info.push(format!(
+            "\"{}\": [\"{}\", {:?}]",
+            output.name,
+            output.element.name(),
+            output.shape
+        ));
+    }
+    let outputs_info = format!("{{{}}}", outputs_info.join(", "));
+    node.text(3, "npu_0")
         .text(4, "neu mode")
         .message(5, text_attribute("neu_name", "npu_0"))
         .message(5, text_attribute("npu_graph_info", "null"))
@@ -334,27 +285,29 @@ fn node(signature: &Signature) -> Message {
 }
 
 /// Write the model file for a kernel.
-pub fn axmodel(signature: &Signature, cores: &[CoreCode]) -> Vec<u8> {
+pub fn axmodel(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
     const IR_VERSION: u64 = 10;
     const OPSET: u64 = 18;
     const TENSOR_UINT8: u64 = 2;
     /// Format version of the container: a small protobuf message in base64.
     const EXTRA_DATA: &str = "EgEwIgAoCQ==";
-    let neu = neu(signature, cores);
+    let neu = neu(module, cores);
     let tensor = Message::default()
         .number(1, neu.len() as u64)
         .number(2, TENSOR_UINT8)
         .text(8, NEU_TENSOR)
         .bytes(9, &neu);
     let mut graph = Message::default()
-        .message(1, node(signature))
+        .message(1, node(module))
         .text(2, "ax-model")
         .message(5, tensor);
-    for input in &signature.inputs {
+    for input in &module.inputs {
         graph = graph.message(11, value_info(input));
     }
-    graph = graph.message(12, value_info(&signature.output));
-    for argument in signature.inputs.iter().chain([&signature.output]) {
+    for output in &module.outputs {
+        graph = graph.message(12, value_info(output));
+    }
+    for argument in module.inputs.iter().chain(&module.outputs) {
         graph = graph.message(13, value_info(argument));
     }
     let extra = Message::default().text(1, "extra_data").text(2, EXTRA_DATA);

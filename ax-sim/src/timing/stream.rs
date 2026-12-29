@@ -149,6 +149,7 @@ impl Stream {
                     count_m1,
                     offset_4b,
                     wr_start_en: false,
+                    ..
                 } => {
                     cycles += costs.unit;
                     for i in 0..=count_m1 {

@@ -1,20 +1,56 @@
 //! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with S8 activations
-//! and S4 weights to the jobs of each core.
+//! and S4 weights to the jobs of each core. The weights can be codes of a table.
 
-use super::container::{Argument, ArgumentPointers, ElementType, Signature};
-use super::kernel::{ConvJob, DramAddress, Job, Kernel, Loop, Pass, Read, Tensor, View, Write};
+use super::kernel::{
+    ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor, View, Write,
+    BEAT_BYTES, OCM_END, OCM_START,
+};
+use super::schedule::schedule;
+use crate::asm::{
+    Argument, ArgumentPointers, ElementType, Module, SharedRegion, CORE_SHARED_MEMORY, PARAMS,
+};
 use crate::axmodel::crc32_mpeg2;
 use crate::isa::EuId;
 
+/// Four S4 weights for each value of a code byte. The first weight is in the low bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeTable(pub [u16; 256]);
+
+impl CodeTable {
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .iter()
+            .flat_map(|entry| entry.to_le_bytes())
+            .collect()
+    }
+}
+
 /// Product of S8 activations and S4 weights with S8 results.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MatMulW4A8 {
+pub struct MatMul {
     pub cores: u32,
     pub batch: u32,
     pub inputs: u32,
     pub outputs: u32,
     /// Activation scale times weight scale, divided by output scale.
     pub scale: f32,
+    /// With a table, each byte of the weight argument is a code for four weights. Without a
+    /// table, it holds two S4 weights.
+    pub codes: Option<CodeTable>,
+}
+
+/// Memory that each kernel of the vendor compiler declares.
+fn shared_regions(cores: u32) -> Vec<SharedRegion> {
+    let region = |name: &str, bytes, kind| SharedRegion {
+        name: name.into(),
+        bytes,
+        kind,
+    };
+    let mut regions = vec![region("shmem", 6 << 20, 2)];
+    if cores > 1 {
+        regions.push(region(CORE_SHARED_MEMORY, 0x30, 3));
+    }
+    regions
 }
 
 /// Output channels of one CONV product. The array computes them together.
@@ -31,11 +67,37 @@ const MIN_PASS_INPUTS: u32 = 512;
 const MIN_PARTIAL_ROWS: u32 = 8;
 /// Partial sum tensors for each CONV unit: one in use, and one for the next outputs.
 const PARTIALS_PER_UNIT: u32 = 2;
+/// Output channels that one TENG job looks up.
+const LOOKUP_ROWS: u32 = 64;
 
 const CONV_UNITS: [EuId; 4] = [EuId::Conv3, EuId::Conv2, EuId::Conv1, EuId::Conv0];
+const TENG_UNITS: [EuId; 4] = [EuId::Teng0, EuId::Teng1, EuId::Teng2, EuId::Teng3];
 const SDMA_UNITS: [EuId; 2] = [EuId::Sdma1, EuId::Sdma0];
 
-impl MatMulW4A8 {
+/// A value in DRAM and the tensor that holds its loaded byte offset.
+#[derive(Clone, Copy)]
+struct Placed {
+    pointers: ArgumentPointers,
+    offset: Tensor,
+}
+
+impl Placed {
+    fn address(&self) -> DramAddress {
+        DramAddress {
+            pointer: self.pointers.data,
+            offset_at: Some(self.offset.address),
+            crc: 0,
+        }
+    }
+}
+
+/// OCM for the weights of one CONV product, and for their codes.
+struct Bank {
+    weights: Tensor,
+    codes: Option<Tensor>,
+}
+
+impl MatMul {
     fn check(&self) -> Result<(), String> {
         // The container format is known for these two only.
         if self.cores != 1 && self.cores != 4 {
@@ -66,8 +128,17 @@ impl MatMulW4A8 {
         Ok(())
     }
 
+    /// Bytes of S4 weights for one output channel.
     fn weight_row_bytes(&self) -> u32 {
         self.inputs / 2
+    }
+
+    /// Bytes of the weight argument for one output channel.
+    fn argument_row_bytes(&self) -> u32 {
+        match self.codes {
+            Some(_) => self.inputs / 4,
+            None => self.weight_row_bytes(),
+        }
     }
 
     /// Zero offsets, then scales, for the channels of one CONV product.
@@ -81,24 +152,40 @@ impl MatMulW4A8 {
         out
     }
 
-    pub fn signature(&self) -> Signature {
-        let argument = |name, element, shape: [u32; 2]| Argument {
-            name,
+    /// The kernel as an assembly module.
+    pub fn module(&self) -> Result<Module, String> {
+        self.check()?;
+        let mut module = self.header();
+        for core in 0..self.cores {
+            let kernel = self.lower(&module, core)?;
+            module.cores.push(schedule(&kernel)?);
+        }
+        Ok(module)
+    }
+
+    fn header(&self) -> Module {
+        let argument = |name: &str, element, shape: [u32; 2]| Argument {
+            name: name.into(),
             element,
             shape: shape.to_vec(),
         };
-        Signature {
-            name: "matmul_w4a8",
+        let mut constants = self.codes.map_or(Vec::new(), |table| table.bytes());
+        constants.extend(self.params());
+        Module {
+            name: "matmul".into(),
+            ocm: OCM_START..OCM_END,
             inputs: vec![
                 argument("a", ElementType::S8, [self.batch, self.inputs]),
                 argument(
                     "w",
                     ElementType::U8,
-                    [self.outputs, self.weight_row_bytes()],
+                    [self.outputs, self.argument_row_bytes()],
                 ),
             ],
-            output: argument("out", ElementType::S8, [self.batch, self.outputs]),
-            params: self.params(),
+            outputs: vec![argument("out", ElementType::S8, [self.batch, self.outputs])],
+            shared: shared_regions(self.cores),
+            constants,
+            cores: Vec::new(),
         }
     }
 
@@ -120,15 +207,33 @@ impl MatMulW4A8 {
     }
 
     /// Jobs that calculate the outputs of one core.
-    pub fn lower(&self, core: u32) -> Result<Kernel, String> {
-        self.check()?;
-        let signature = self.signature();
+    fn lower(&self, module: &Module, core: u32) -> Result<Kernel, String> {
+        let [activations, weights] = module.inputs.as_slice() else {
+            return Err("a matmul has two inputs".into());
+        };
+        let [output] = module.outputs.as_slice() else {
+            return Err("a matmul has one output".into());
+        };
         let mut kernel = Kernel::default();
-        let input = self.load_input(&mut kernel, signature.argument(0))?;
-        let params = load_params(&mut kernel, &signature)?;
-        let weights = signature.argument(1);
-        let weights_offset = load_offset(&mut kernel, SDMA_UNITS[0], weights)?;
-        let output = signature.output_pointers();
+        let activations = place(
+            &mut kernel,
+            SDMA_UNITS[1],
+            module.argument_pointers(activations)?,
+        )?;
+        let input = self.load_input(&mut kernel, activations)?;
+        let constants = module.pointer(PARAMS)?;
+        let table = match self.codes {
+            Some(table) => Some(load_constant(&mut kernel, constants, 0, &table.bytes())?),
+            None => None,
+        };
+        let params_at = self.codes.map_or(0, |table| table.bytes().len() as u32);
+        let params = load_constant(&mut kernel, constants, params_at, &self.params())?;
+        let weights = place(
+            &mut kernel,
+            SDMA_UNITS[0],
+            module.argument_pointers(weights)?,
+        )?;
+        let output = module.argument_pointers(output)?;
         let passes = self.passes();
 
         let tiles = self.outputs / self.cores / TILE_OUTPUTS;
@@ -144,12 +249,15 @@ impl MatMulW4A8 {
                 partials.push(kernel.tensor(self.partial_bytes())?);
             }
         }
-        let banks = kernel.tensors_that_fit(JOB_OUTPUTS * self.weight_row_bytes(), products)?;
+        let banks = self.banks(&mut kernel, products)?;
 
         for product in 0..products {
-            let bank = banks[product as usize % banks.len()];
+            let bank = &banks[product as usize % banks.len()];
             let index = 2 * first_tile + product;
-            self.load_weights(&mut kernel, weights, weights_offset, index, bank);
+            self.load_weights(&mut kernel, weights, index, bank);
+            if let (Some(table), Some(codes)) = (&table, bank.codes) {
+                self.look_up(&mut kernel, table, codes, bank.weights, index);
+            }
             let result = results[product as usize / 2];
             let address = result.address + product % 2 * JOB_OUTPUTS;
             let result = Write {
@@ -177,13 +285,10 @@ impl MatMulW4A8 {
                 let job = ConvJob {
                     pass,
                     weights: Read {
-                        tensor: bank.id,
-                        view: self.weight_order(bank.address + start / 2, width),
+                        tensor: bank.weights.id,
+                        view: self.weight_order(bank.weights.address + start / 2, width),
                     },
-                    params: Read {
-                        tensor: params.id,
-                        view: View::line(params.address, signature.params.len() as u32),
-                    },
+                    params: params.clone(),
                     input: Read {
                         tensor: input.id,
                         view: View::rows(input.address + start, width, self.inputs, self.batch),
@@ -199,7 +304,7 @@ impl MatMulW4A8 {
 
         // An SDMA unit runs its jobs in order. A store that waits for a product must not
         // delay the load of other weights.
-        let offset = load_offset(&mut kernel, SDMA_UNITS[0], output)?;
+        let output = place(&mut kernel, SDMA_UNITS[0], output)?;
         for (tile, result) in results.iter().enumerate() {
             let start = (first_tile + tile as u32) * TILE_OUTPUTS;
             let store = Job::Store {
@@ -207,8 +312,8 @@ impl MatMulW4A8 {
                     tensor: result.id,
                     view: View::rows(result.address, TILE_OUTPUTS, TILE_OUTPUTS, self.batch),
                 },
-                to: at(output, offset),
-                offset: Some(offset.id),
+                to: output.address(),
+                offset: Some(output.offset.id),
                 target: View::rows(start, TILE_OUTPUTS, self.outputs, self.batch),
             };
             kernel.jobs.push((pick(&SDMA_UNITS, tile as u32), store));
@@ -220,13 +325,30 @@ impl MatMulW4A8 {
         JOB_OUTPUTS * self.batch.max(MIN_PARTIAL_ROWS) * size_of::<f32>() as u32
     }
 
+    /// Tensors for the weights of `products`, or of as many as fit. Later products use them
+    /// again.
+    fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>, String> {
+        let mut sizes = vec![JOB_OUTPUTS * self.weight_row_bytes()];
+        if self.codes.is_some() {
+            sizes.push(JOB_OUTPUTS * self.code_stride());
+        }
+        let mut banks = Vec::new();
+        for group in kernel.groups_that_fit(&sizes, products)? {
+            banks.push(Bank {
+                weights: group[0],
+                codes: group.get(1).copied(),
+            });
+        }
+        Ok(banks)
+    }
+
+    /// Bytes from one row of codes to the next in OCM.
+    fn code_stride(&self) -> u32 {
+        self.argument_row_bytes().next_multiple_of(BEAT_BYTES)
+    }
+
     /// Load the activations. Both SDMA units share the rows of a batch.
-    fn load_input(
-        &self,
-        kernel: &mut Kernel,
-        pointers: ArgumentPointers,
-    ) -> Result<Tensor, String> {
-        let offset = load_offset(kernel, SDMA_UNITS[1], pointers)?;
+    fn load_input(&self, kernel: &mut Kernel, activations: Placed) -> Result<Tensor, String> {
         let input = kernel.tensor(self.batch * self.inputs)?;
         let parts = if self.batch == 1 {
             1
@@ -236,8 +358,8 @@ impl MatMulW4A8 {
         let bytes = self.batch * self.inputs / parts;
         for part in 0..parts {
             let load = Job::Load {
-                from: at(pointers, offset),
-                offset: Some(offset.id),
+                from: activations.address(),
+                offset: Some(activations.offset.id),
                 source: View::line(part * bytes, bytes),
                 to: Write {
                     tensor: input.id,
@@ -249,31 +371,72 @@ impl MatMulW4A8 {
         Ok(input)
     }
 
-    fn load_weights(
-        &self,
-        kernel: &mut Kernel,
-        pointers: ArgumentPointers,
-        offset: Tensor,
-        index: u32,
-        bank: Tensor,
-    ) {
-        let bytes = JOB_OUTPUTS * self.weight_row_bytes();
+    fn load_weights(&self, kernel: &mut Kernel, weights: Placed, index: u32, bank: &Bank) {
+        let row = self.argument_row_bytes();
+        let bytes = JOB_OUTPUTS * row;
+        let (source, to) = match bank.codes {
+            Some(codes) => {
+                let view = View::rows(codes.address, row, self.code_stride(), JOB_OUTPUTS);
+                let source = View::rows(index * bytes, row, row, JOB_OUTPUTS);
+                (
+                    source,
+                    Write {
+                        tensor: codes.id,
+                        view,
+                    },
+                )
+            }
+            None => {
+                let view = View::line(bank.weights.address, bytes);
+                let tensor = bank.weights.id;
+                (View::line(index * bytes, bytes), Write { tensor, view })
+            }
+        };
         let load = Job::Load {
-            from: at(pointers, offset),
-            offset: Some(offset.id),
-            source: View::line(index * bytes, bytes),
-            to: Write {
-                tensor: bank.id,
-                view: View::line(bank.address, bytes),
-            },
+            from: weights.address(),
+            offset: Some(weights.offset.id),
+            source,
+            to,
         };
         kernel.jobs.push((pick(&SDMA_UNITS, index), load));
+    }
+
+    /// Replace the codes of one product with S4 weights. Two TENG units share the rows.
+    fn look_up(
+        &self,
+        kernel: &mut Kernel,
+        table: &Read,
+        codes: Tensor,
+        weights: Tensor,
+        index: u32,
+    ) {
+        let parts = JOB_OUTPUTS / LOOKUP_ROWS;
+        for part in 0..parts {
+            let first = part * LOOKUP_ROWS;
+            let rows = |address, line, stride| {
+                View::rows(address + first * stride, line, stride, LOOKUP_ROWS)
+            };
+            let row = self.weight_row_bytes();
+            let job = LookupJob {
+                table: table.clone(),
+                codes: Read {
+                    tensor: codes.id,
+                    view: rows(codes.address, self.argument_row_bytes(), self.code_stride()),
+                },
+                output: Write {
+                    tensor: weights.id,
+                    view: rows(weights.address, row, row),
+                },
+            };
+            let unit = pick(&TENG_UNITS, index * parts + part);
+            kernel.jobs.push((unit, Job::Lookup(job)));
+        }
     }
 
     /// The array takes one line of input channels for 16 output channels at a time.
     fn weight_order(&self, address: u32, inputs: u32) -> View {
         const GROUP: u32 = 16;
-        const LINE: u32 = super::kernel::BEAT_BYTES;
+        const LINE: u32 = BEAT_BYTES;
         let row = self.weight_row_bytes();
         View {
             address,
@@ -300,22 +463,10 @@ fn pick(units: &[EuId], index: u32) -> EuId {
     units[index as usize % units.len()]
 }
 
-fn at(pointers: ArgumentPointers, offset: Tensor) -> DramAddress {
-    DramAddress {
-        pointer: pointers.data,
-        offset_at: Some(offset.address),
-        crc: 0,
-    }
-}
-
 /// Load the byte offset that the runtime supplies for an argument.
-fn load_offset(
-    kernel: &mut Kernel,
-    unit: EuId,
-    pointers: ArgumentPointers,
-) -> Result<Tensor, String> {
+fn place(kernel: &mut Kernel, unit: EuId, pointers: ArgumentPointers) -> Result<Placed, String> {
     const BYTES: u32 = 4;
-    let tensor = kernel.tensor(BYTES)?;
+    let offset = kernel.tensor(BYTES)?;
     let load = Job::Load {
         from: DramAddress {
             pointer: pointers.offset,
@@ -325,30 +476,40 @@ fn load_offset(
         offset: None,
         source: View::line(0, BYTES),
         to: Write {
-            tensor: tensor.id,
-            view: View::line(tensor.address, BYTES),
+            tensor: offset.id,
+            view: View::line(offset.address, BYTES),
         },
     };
     kernel.jobs.push((unit, load));
-    Ok(tensor)
+    Ok(Placed { pointers, offset })
 }
 
-fn load_params(kernel: &mut Kernel, signature: &Signature) -> Result<Tensor, String> {
-    let bytes = signature.params.len() as u32;
+/// Load `data`, which is at `start` in the constants.
+fn load_constant(
+    kernel: &mut Kernel,
+    pointer: u32,
+    start: u32,
+    data: &[u8],
+) -> Result<Read, String> {
+    let bytes = data.len() as u32;
     let tensor = kernel.tensor(bytes)?;
+    let view = View::line(tensor.address, bytes);
     let load = Job::Load {
         from: DramAddress {
-            pointer: signature.params_pointer(),
+            pointer,
             offset_at: None,
-            crc: crc32_mpeg2(&signature.params),
+            crc: crc32_mpeg2(data),
         },
         offset: None,
-        source: View::line(0, bytes),
+        source: View::line(start, bytes),
         to: Write {
             tensor: tensor.id,
-            view: View::line(tensor.address, bytes),
+            view: view.clone(),
         },
     };
     kernel.jobs.push((SDMA_UNITS[1], load));
-    Ok(tensor)
+    Ok(Read {
+        tensor: tensor.id,
+        view,
+    })
 }

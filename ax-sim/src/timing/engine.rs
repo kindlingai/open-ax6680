@@ -8,7 +8,8 @@ use super::unit::{
     SLOTS, UNITS,
 };
 use ax_tinyc::axmodel::{core_programs, find_core_streams};
-use ax_tinyc::isa::{Decoded, Inst, SyncOp};
+use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
+use ax_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
@@ -227,10 +228,9 @@ impl Unit {
         if self.kind != UnitKind::Conv {
             return Ok(self.lane_idle(LANE_COMPUTE));
         }
-        const REG_IDLE_MASK: u8 = 0x2;
         const IGNORE_LOAD: u32 = 1 << 0;
         const IGNORE_COMPUTE: u32 = 1 << 1;
-        let mask = slot.stream.regs.get(REG_IDLE_MASK)?;
+        let mask = slot.stream.regs.get(conv_core::IDLE_MASK)?;
         Ok((mask & IGNORE_LOAD != 0 || self.lane_idle(LANE_LOAD))
             && (mask & IGNORE_COMPUTE != 0 || self.lane_idle(LANE_COMPUTE)))
     }
@@ -800,8 +800,7 @@ impl<'a> Engine<'a> {
             }
             Decoded::Ldi { eu, addr, value } => {
                 dispatcher.regs.insert((eu as usize, addr), Some(value));
-                const DOORBELL: u8 = 0x52;
-                if addr == DOORBELL {
+                if addr == unit::DOORBELL {
                     push_streams(dispatcher, eu as usize, value).map_err(|e| error(pc, e))?;
                 }
             }
@@ -893,10 +892,9 @@ fn reads_ready(active: &ActiveJob, slots: &[Slot], fraction: f64) -> bool {
 
 /// Queue the stream code that the doorbell bits select.
 fn push_streams(dispatcher: &mut Dispatcher, eu: usize, doorbell: u32) -> Result<(), String> {
-    const FIRST_FIFO: u8 = 0x40;
-    const FIFO_REGS: u8 = 3;
+    const FIFO_REGS: u8 = unit::FIFO1_ADDRESS - unit::FIFO0_ADDRESS;
     const CODE_UNIT: usize = 32;
-    let kind = UnitKind::of(eu)?;
+    let kind = UnitKind::of(EuId::from_index(eu as u8)?)?;
     for slot in 0..32u8 {
         if doorbell & (1 << slot) == 0 {
             continue;
@@ -906,7 +904,7 @@ fn push_streams(dispatcher: &mut Dispatcher, eu: usize, doorbell: u32) -> Result
             Some(Some(value)) => Ok(*value as usize),
             _ => Err(format!("unit {eu} register {addr:#x} has no known value")),
         };
-        let fifo = FIRST_FIFO + FIFO_REGS * slot;
+        let fifo = unit::FIFO0_ADDRESS + FIFO_REGS * slot;
         let addr = reg(fifo)? * CODE_UNIT;
         let len = (reg(fifo + 1)? + 1) * CODE_UNIT;
         let code = dispatcher
@@ -926,7 +924,6 @@ fn push_streams(dispatcher: &mut Dispatcher, eu: usize, doorbell: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ax_tinyc::isa::EuId;
 
     const START: u8 = 0;
 
