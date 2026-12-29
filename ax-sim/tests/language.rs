@@ -322,3 +322,24 @@ fn incorrect_resident_blocks_give_the_reason() {
     let found = source.module(&[]).map(|_| ()).expect_err("flags");
     assert!(found.contains("can have flags"), "{found}");
 }
+
+#[test]
+#[test]
+fn microcode_does_not_replace_the_pointers_of_many_inputs() {
+    let source = "kernel k
+for i in 0..200 {
+    input x[i] u8[1024]
+}
+output y u8[1024]
+segment {
+    last = load x[199]
+    y[:] = store last
+}
+";
+    let module = Source::parse(source).expect("a source");
+    let mut module = module.module(&[]).expect("a module");
+    write_axmodel(&module).expect("a kernel");
+    module.cores[0].code[0].ocm[0] = 0x800;
+    let error = write_axmodel(&module).expect_err("an overlap");
+    assert!(error.contains("DRAM pointers"), "{error}");
+}
