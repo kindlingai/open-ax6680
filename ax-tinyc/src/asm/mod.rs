@@ -13,7 +13,7 @@ use crate::isa::{EuId, Inst};
 use crate::unit::UnitKind;
 use std::ops::Range;
 
-pub use container::{CORE_SHARED_MEMORY, PARAMS};
+pub use container::{pointer_names, CORE_SHARED_MEMORY, PARAMS};
 pub use inst::{parse_inst, print_inst};
 pub use read::read_axmodel;
 pub use text::{parse, print};

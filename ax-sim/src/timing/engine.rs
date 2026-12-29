@@ -2,7 +2,7 @@
 
 use super::cost::{Costs, BEAT_BYTES};
 use super::dram::Dram;
-use super::stream::{Action, Gprs, Local, Ocm, Stream};
+use super::stream::{check_sync, Action, Gprs, Local, Ocm, Stream};
 use super::unit::{
     core_job, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD,
     SLOTS, UNITS,
@@ -258,7 +258,7 @@ struct Dispatcher {
 }
 
 struct Core {
-    sync: HashMap<(u8, u16), u16>,
+    sync: HashMap<u16, u16>,
     programs: Vec<Dispatcher>,
     done: f64,
 }
@@ -269,6 +269,9 @@ struct Engine<'a> {
     order: u64,
     events: BinaryHeap<Timed>,
     cores: Vec<Core>,
+    /// Sync registers that all cores share.
+    shared_sync: HashMap<u16, u16>,
+    shared_sync_changed: bool,
     dram: Dram<At>,
     /// A `DramDone` event is valid only if it has the current generation.
     dram_generation: u64,
@@ -308,6 +311,8 @@ impl<'a> Engine<'a> {
             order: 0,
             events: BinaryHeap::new(),
             cores: Vec::new(),
+            shared_sync: HashMap::new(),
+            shared_sync_changed: false,
             dram: Dram::new(costs.dram_bytes),
             dram_generation: 0,
         };
@@ -373,6 +378,11 @@ impl<'a> Engine<'a> {
                 Event::Stream(at) => {
                     self.reach(at)?;
                     self.settle(at.core)?;
+                    if std::mem::take(&mut self.shared_sync_changed) {
+                        for core in 0..self.cores.len() {
+                            self.settle(core)?;
+                        }
+                    }
                 }
                 Event::Part(at) => {
                     self.end_part(at)?;
@@ -543,7 +553,7 @@ impl<'a> Engine<'a> {
                 wait,
                 ..
             }) => {
-                let now = self.cores[at.core].sync.get(&(group, reg));
+                let now = self.sync_registers(at.core, group).get(&reg);
                 Ok(!wait || now.is_some_and(|v| *v >= value))
             }
             Action::Wait { disable } => self
@@ -551,6 +561,19 @@ impl<'a> Engine<'a> {
                 .wait_done(at.index, disable)
                 .map_err(|e| place(at, e)),
         }
+    }
+
+    fn sync_registers(&mut self, core: usize, group: u8) -> &mut HashMap<u16, u16> {
+        if group == SyncOp::SHARED_GROUP {
+            &mut self.shared_sync
+        } else {
+            &mut self.cores[core].sync
+        }
+    }
+
+    fn post(&mut self, core: usize, group: u8, reg: u16, value: u16) {
+        self.sync_registers(core, group).insert(reg, value);
+        self.shared_sync_changed |= group == SyncOp::SHARED_GROUP;
     }
 
     /// A stream arrives at an action.
@@ -572,7 +595,7 @@ impl<'a> Engine<'a> {
                 value,
                 ..
             }) => {
-                self.cores[at.core].sync.insert((group, reg), value);
+                self.post(at.core, group, reg, value);
             }
             Action::Start(value) => self.start(at, value).map_err(|e| place(at, e))?,
             Action::Sync(_) | Action::Wait { .. } => {}
@@ -803,6 +826,10 @@ impl<'a> Engine<'a> {
                 if addr == unit::DOORBELL {
                     push_streams(dispatcher, eu as usize, value).map_err(|e| error(pc, e))?;
                 }
+            }
+            Decoded::Sync(op) if !op.wait => {
+                check_sync(&op).map_err(|e| error(pc, e))?;
+                self.post(core, op.group, op.reg, op.value);
             }
             other => return Err(error(pc, format!("{other:?} is not supported"))),
         }

@@ -69,6 +69,19 @@ pub enum Action {
     Wait { disable: u8 },
 }
 
+/// The runtime gives all cores the same base for the shared registers, so the base does not
+/// change which registers are the same.
+pub fn check_sync(op: &SyncOp) -> Result<(), String> {
+    if op.value_from_gpr {
+        return Err("SYNC with a value from a register is not supported".into());
+    }
+    match (op.group == SyncOp::SHARED_GROUP, op.addr_base_gpr != 0) {
+        (true, false) => Err("SYNC of a shared register without the base from the runtime".into()),
+        (false, true) => Err("SYNC with a base register is not supported".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Result of a run of local instructions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Local {
@@ -161,9 +174,7 @@ impl Stream {
                     }
                 }
                 Decoded::Sync(op) => {
-                    if op.addr_base_gpr != 0 || op.value_from_gpr {
-                        return Err("SYNC with a base register is not supported".into());
-                    }
+                    check_sync(&op)?;
                     return Ok(Local::Reached {
                         action: Action::Sync(op),
                         cycles,

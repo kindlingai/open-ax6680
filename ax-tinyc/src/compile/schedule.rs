@@ -6,7 +6,7 @@ use super::kernel::{
 };
 use super::stream::Stream;
 use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
-use crate::isa::{AddType, EuId, Inst};
+use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{conv_core as conv_regs, dispatcher, sdma_core as sdma_regs, teng_core, unit};
 use crate::unit::UnitKind;
 use std::collections::BTreeMap;
@@ -175,9 +175,13 @@ impl Scheduler {
             Job::Load {
                 from,
                 offset,
+                after,
                 source,
                 to: Write { tensor, view },
             } => {
+                if let Some(after) = after {
+                    self.await_tensor(eu, SDMA_SOURCE, *after)?;
+                }
                 self.dram((eu, SDMA_SOURCE), from, *offset, source)?;
                 sdma_core(self.stream(eu, SDMA_CORE), FROM_DRAM, source, view)?;
                 self.await_readers(eu, SDMA_TARGET, *tensor)?;
@@ -198,6 +202,11 @@ impl Scheduler {
             }
             Job::Conv(conv) => self.conv(eu, conv),
             Job::Lookup(lookup) => self.lookup(eu, lookup),
+            Job::Exchange(exchange) => {
+                self.stream(eu, SDMA_TARGET).exchange(exchange)?;
+                self.post_write(eu, SDMA_TARGET, exchange.done)?;
+                Ok(())
+            }
         }
     }
 
@@ -438,7 +447,7 @@ fn sections(name: &str, range: Range<u32>, streams: Vec<StreamCode>) -> Result<V
         let bytes = stream.lines() * LINE_BYTES;
         if sections.is_empty() || in_section + bytes > COPY_BYTES {
             sections.push(Code {
-                name: format!("{name}{}", sections.len()),
+                name: format!("{name}.{}", sections.len()),
                 ocm: vec![range.start + used as u32],
                 streams: Vec::new(),
             });
@@ -497,80 +506,152 @@ fn start(stream: &StreamCode, scratch: u8) -> [Statement; 4] {
     ]
 }
 
-fn program(vnpu: u8, sections: &[Code], prologue: Option<Inst>) -> Program {
+/// Code of one dispatcher program for each segment.
+struct ProgramCode<'a> {
+    vnpu: u8,
+    segments: Vec<&'a [Code]>,
+    /// Runs before all other work of the core.
+    first: Option<Inst>,
+    /// Runs before the first streams start.
+    before_streams: Option<Inst>,
+}
+
+fn program(code: &ProgramCode) -> Program {
     const WAIT_IDMA: u8 = 1;
     const WAIT_UNITS: u8 = 2;
     // Both programs of a core must have the same number of barriers.
-    let mut statements: Vec<Statement> =
-        vec![Inst::wait_idle(WAIT_IDMA).into(), Inst::barrier().into()];
-    for (index, section) in sections.iter().enumerate() {
-        statements.extend(copy(section));
-        if index == 0 {
+    let mut statements: Vec<Statement> = vec![Inst::wait_idle(WAIT_IDMA).into()];
+    statements.extend(code.first.map(Statement::from));
+    statements.push(Inst::barrier().into());
+    let mut before_streams = code.before_streams;
+    for sections in &code.segments {
+        for (index, section) in sections.iter().enumerate() {
+            if index > 0 {
+                statements.push(Inst::wait_idle(WAIT_IDMA).into());
+            }
+            statements.extend(copy(section));
+            if index == 0 {
+                statements.push(Inst::barrier().into());
+            }
+        }
+        if sections.is_empty() {
             statements.push(Inst::barrier().into());
         }
         statements.push(Inst::wait_idle(WAIT_IDMA).into());
-    }
-    statements.extend(prologue.map(Statement::from));
-    let mut enabled = 0u16;
-    for stream in sections.iter().flat_map(|s| &s.streams) {
-        enabled |= 1 << (stream.eu as u8 - 1);
-    }
-    statements.push(Inst::wait_auth(enabled).into());
-    let mut last = None;
-    for stream in sections.iter().flat_map(|s| &s.streams) {
-        if last.replace(stream.eu) != Some(stream.eu) {
-            statements.push(Inst::mv(stream.eu, 0, unit::OCM_BASE, 0, u32::MAX).into());
+        statements.extend(before_streams.take().map(Statement::from));
+        let mut enabled = 0u16;
+        for stream in sections.iter().flat_map(|s| &s.streams) {
+            enabled |= 1 << (stream.eu as u8 - 1);
         }
-        statements.extend(start(stream, 14 + vnpu));
+        statements.push(Inst::wait_auth(enabled).into());
+        let mut last = None;
+        for stream in sections.iter().flat_map(|s| &s.streams) {
+            if last.replace(stream.eu) != Some(stream.eu) {
+                statements.push(Inst::mv(stream.eu, 0, unit::OCM_BASE, 0, u32::MAX).into());
+            }
+            statements.extend(start(stream, 14 + code.vnpu));
+        }
+        // The next segment replaces the microcode and the tensors of both programs.
+        statements.extend([Inst::wait_idle(WAIT_UNITS).into(), Inst::barrier().into()]);
     }
-    statements.extend([
-        Inst::wait_idle(WAIT_UNITS).into(),
-        Inst::barrier().into(),
-        Inst::barrier().into(),
-    ]);
-    if vnpu == IO {
+    statements.push(Inst::barrier().into());
+    if code.vnpu == IO {
         statements.push(Inst::interrupt().into());
     }
     statements.push(Inst::exit().into());
-    Program { vnpu, statements }
+    Program {
+        vnpu: code.vnpu,
+        statements,
+    }
+}
+
+/// Microcode of one segment.
+struct Segment {
+    io: Vec<Code>,
+    compute: Vec<Code>,
+}
+
+impl Scheduler {
+    /// Take the streams of the segment `index`. The counts of completed writes continue.
+    fn end_segment(&mut self, index: usize) -> Result<Segment, String> {
+        let mut compute = Vec::new();
+        let mut io = Vec::new();
+        for (&unit_index, unit) in &mut self.units {
+            let eu = EuId::from_index(unit_index)?;
+            let kind = UnitKind::of(eu)?;
+            let out = if kind == UnitKind::Sdma {
+                &mut io
+            } else {
+                &mut compute
+            };
+            let streams = std::mem::take(&mut unit.streams);
+            for ((slot, stream), (name, _)) in streams.iter().enumerate().zip(kind.streams()) {
+                if !stream.is_empty() {
+                    out.push(StreamCode {
+                        label: format!("{}.{name}.{index}", eu.name()),
+                        eu,
+                        slot,
+                        insts: stream.insts().to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(Segment {
+            io: sections(&format!("io{index}"), IO_CODE, io)?,
+            compute: sections(&format!("compute{index}"), COMPUTE_CODE, compute)?,
+        })
+    }
 }
 
 /// Schedule the jobs of a kernel on one core.
 pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
+    /// The runtime sets this dispatcher register to the base of the shared sync registers.
+    const SHARED_SYNC_GPR: u8 = 3;
     let mut scheduler = Scheduler::default();
-    for (eu, job) in &kernel.jobs {
-        scheduler.job(*eu, job)?;
-    }
-    let mut compute = Vec::new();
-    let mut io = Vec::new();
-    for (index, unit) in scheduler.units {
-        let eu = EuId::from_index(index)?;
-        let kind = UnitKind::of(eu)?;
-        let streams = if kind == UnitKind::Sdma {
-            &mut io
-        } else {
-            &mut compute
-        };
-        for ((slot, stream), (name, _)) in unit.streams.iter().enumerate().zip(kind.streams()) {
-            if !stream.is_empty() {
-                streams.push(StreamCode {
-                    label: format!("{}.{name}", eu.name()),
-                    eu,
-                    slot,
-                    insts: stream.insts().to_vec(),
-                });
+    let mut segments = Vec::new();
+    let mut shared_register = None;
+    for (index, jobs) in kernel.segments().iter().enumerate() {
+        for (eu, job) in jobs {
+            if let Job::Exchange(exchange) = job {
+                shared_register = Some(exchange.register);
             }
+            scheduler.job(*eu, job)?;
         }
+        segments.push(scheduler.end_segment(index)?);
     }
-    let io = sections("io", IO_CODE, io)?;
-    let compute = sections("compute", COMPUTE_CODE, compute)?;
+    // A shared register keeps its value from the last kernel.
+    let clear = |register| {
+        Inst::sync(
+            0,
+            SyncOp::SHARED_GROUP,
+            register,
+            SHARED_SYNC_GPR,
+            0,
+            0,
+            false,
+            0,
+        )
+    };
     let dram_bytes = scheduler.dram_bytes;
     let traffic = Inst::ldi(EuId::Dispatcher, dispatcher::DRAM_BYTES, dram_bytes);
     let programs = vec![
-        program(COMPUTE, &compute, None),
-        program(IO, &io, Some(traffic)),
+        program(&ProgramCode {
+            vnpu: COMPUTE,
+            segments: segments.iter().map(|s| s.compute.as_slice()).collect(),
+            first: shared_register.map(clear),
+            before_streams: None,
+        }),
+        program(&ProgramCode {
+            vnpu: IO,
+            segments: segments.iter().map(|s| s.io.as_slice()).collect(),
+            first: None,
+            before_streams: Some(traffic),
+        }),
     ];
-    let mut code = io;
-    code.extend(compute);
+    let mut code = Vec::new();
+    for segment in segments {
+        code.extend(segment.io);
+        code.extend(segment.compute);
+    }
     Ok(Core { code, programs })
 }
