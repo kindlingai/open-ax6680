@@ -70,6 +70,8 @@ pub enum ExprKind {
     /// The start and the length.
     Span(Box<Expr>, Box<Expr>),
     Index(Box<Expr>, Vec<Item>),
+    /// Data in DRAM, and the tensor in OCM with its address.
+    At(Type, Box<Expr>),
     /// A function of integers.
     Call(String, Vec<Expr>),
     /// The bytes of a tensor with this type.
@@ -131,7 +133,18 @@ pub enum StmtKind {
         index: Option<Expr>,
         shape: Type,
     },
-    Segment(Vec<Stmt>),
+    /// Use the statements of another file.
+    Include(String),
+    /// With `until`, the segment runs again until the first element of a tensor is not 0.
+    Segment {
+        until: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    /// Segments that run only if the first element of a tensor is not 0.
+    When {
+        word: Expr,
+        body: Vec<Stmt>,
+    },
     For {
         name: String,
         range: Expr,
@@ -397,6 +410,14 @@ impl Parser {
             self.expect(")")?;
             return Ok(ExprKind::Bytes(shape));
         }
+        if self.is("[") && Element::NAMES.iter().any(|(n, _)| *n == name) {
+            self.at -= 1;
+            let shape = self.shape()?;
+            if !self.take_word("at") {
+                return self.unexpected("at");
+            }
+            return Ok(ExprKind::At(shape, Box::new(self.unary()?)));
+        }
         if self.is(".") {
             let op = self.path(name)?;
             self.expect("(")?;
@@ -548,7 +569,23 @@ impl Parser {
                     shape,
                 }
             }
-            "segment" => StmtKind::Segment(self.block()?),
+            "include" => match self.next() {
+                Token::Text(name) => StmtKind::Include(name),
+                _ => return Err("expected the name of a file in quotes".into()),
+            },
+            "segment" => {
+                let until = match self.take_word("until") {
+                    true => Some(self.unary()?),
+                    false => None,
+                };
+                let body = self.block()?;
+                StmtKind::Segment { until, body }
+            }
+            "when" => {
+                let word = self.unary()?;
+                let body = self.block()?;
+                StmtKind::When { word, body }
+            }
             "for" => {
                 let name = self.name()?;
                 if !self.take_word("in") {
@@ -629,22 +666,25 @@ impl Parser {
     }
 }
 
-/// The name of the kernel and its statements.
-pub fn parse(source: &str) -> Result<(String, Vec<Stmt>)> {
+/// The statements of a file. A kernel starts with its name, and an included file does not.
+pub fn parse(source: &str, is_kernel: bool) -> Result<(String, Vec<Stmt>)> {
     let mut parser = Parser {
         tokens: tokens(source)?,
         at: 0,
     };
     let mut statements = Vec::new();
     let mut run = |parser: &mut Parser| {
-        while *parser.peek() == Token::Newline {
-            parser.at += 1;
+        let mut name = String::new();
+        if is_kernel {
+            while *parser.peek() == Token::Newline {
+                parser.at += 1;
+            }
+            if !parser.take_word("kernel") {
+                return parser.unexpected("kernel");
+            }
+            name = parser.name()?;
+            parser.end_line()?;
         }
-        if !parser.take_word("kernel") {
-            return parser.unexpected("kernel");
-        }
-        let name = parser.name()?;
-        parser.end_line()?;
         while *parser.peek() != Token::End {
             parser.stmt(&mut statements)?;
         }

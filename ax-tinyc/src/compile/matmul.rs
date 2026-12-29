@@ -4,7 +4,7 @@
 use super::fused::{Activation, Fused, Stage};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
-    TensorId, View, Write, BEAT_BYTES,
+    TensorId, View, Write, BEAT_BYTES, POINTER_BYTES,
 };
 use super::vector::{load_silu_table, SiluGate};
 use crate::asm::{Argument, ArgumentPointers, ElementType, Module};
@@ -191,7 +191,7 @@ pub(super) struct Placed {
 impl Placed {
     pub fn address(&self) -> DramAddress {
         DramAddress {
-            pointer: self.pointers.data,
+            pointer_at: self.pointers.data * POINTER_BYTES,
             offset_at: Some(self.offset.address),
             crc: 0,
         }
@@ -1011,7 +1011,7 @@ pub(super) fn place(
     let offset = kernel.tensor(BYTES)?;
     let load = Job::Load {
         from: DramAddress {
-            pointer: pointers.offset,
+            pointer_at: pointers.offset * POINTER_BYTES,
             offset_at: None,
             crc: 0,
         },
@@ -1040,7 +1040,7 @@ pub(super) fn load_constant(
     let view = View::line(tensor.address, bytes);
     let load = Job::Load {
         from: DramAddress {
-            pointer,
+            pointer_at: pointer * POINTER_BYTES,
             offset_at: None,
             crc: crc32_mpeg2(data),
         },

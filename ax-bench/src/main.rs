@@ -125,8 +125,7 @@ fn run_source(device: &Device, args: &[String]) -> Result<bool, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let module = Source::parse(&text).and_then(|source| source.module(&definitions));
+    let module = Source::read(path.as_ref()).and_then(|source| source.module(&definitions));
     let module = module.map_err(|e| format!("{path}: {e}"))?;
     let name = [&[path.as_str()], definitions.as_slice()]
         .concat()

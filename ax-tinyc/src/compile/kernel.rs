@@ -3,6 +3,8 @@
 use super::function::Function;
 use super::matmul::Format;
 use crate::isa::EuId;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub const BEAT_BYTES: u32 = 32;
 /// OCM for tensors. The microcode uses the addresses below it.
@@ -11,10 +13,13 @@ pub const OCM_END: u32 = 0x70_0000;
 /// Tensors that fit go in the last part of OCM, away from the weights.
 const SMALL_START: u32 = 0x6f_8000;
 
+pub const POINTER_BYTES: u32 = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DramAddress {
-    /// Index in the table of DRAM pointers.
-    pub pointer: u32,
+    /// OCM address of the 64-bit pointer, which is a physical address divided by 32. The table
+    /// of DRAM pointers is at OCM address 0.
+    pub pointer_at: u32,
     /// OCM address of a loaded byte offset that the runtime supplies.
     pub offset_at: Option<u32>,
     pub crc: u32,
@@ -262,12 +267,22 @@ pub struct Repeat {
     pub run: u32,
 }
 
+/// Segments that run only if a 32-bit value in OCM is not 0.
+#[derive(Clone, Debug)]
+pub struct When {
+    pub word: u32,
+    pub segments: Range<usize>,
+}
+
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
     /// Jobs with their units. The order must be valid for execution one by one.
     segments: Vec<Vec<(EuId, Job)>>,
     repeat: Option<Repeat>,
+    /// Segments that run again until the 32-bit value at an OCM address is not 0.
+    until: BTreeMap<usize, u32>,
+    when: Vec<When>,
     tensors: usize,
     small_used: u32,
     main_used: u32,
@@ -281,6 +296,25 @@ impl Kernel {
 
     pub fn repeat(&self) -> Option<Repeat> {
         self.repeat
+    }
+
+    pub fn until(&self) -> &BTreeMap<usize, u32> {
+        &self.until
+    }
+
+    pub fn when(&self) -> &[When] {
+        &self.when
+    }
+
+    /// Run the last segment again until the value at the OCM address `word` is not 0.
+    pub fn set_until(&mut self, word: u32) {
+        self.until.insert(self.segments.len() - 1, word);
+    }
+
+    /// Run the segments from `first` only if the value at the OCM address `word` is not 0.
+    pub fn set_when(&mut self, word: u32, first: usize) {
+        let segments = first..self.segments.len();
+        self.when.push(When { word, segments });
     }
 
     /// Repeat all segments. If the cores exchange data, they also complete each iteration
@@ -297,6 +331,11 @@ impl Kernel {
         };
         first.clear = Some(Exchange::step_register(first.register, 1));
         let first = first.clone();
+        // These exchanges must also occur if the last segments do not run.
+        let segments = self.segments.len();
+        if self.when.last().is_some_and(|w| w.segments.end == segments) {
+            self.next_segment();
+        }
         for step in 1..LOOP_STEPS {
             let done = self.tensor_id();
             self.push(eu, Job::Exchange(first.step(step, done)));
@@ -340,6 +379,15 @@ impl Kernel {
             ));
         }
         Ok(())
+    }
+
+    pub fn kept_bytes(&self) -> u32 {
+        self.kept
+    }
+
+    /// Let the next segments use the OCM of the tensors kept after `kept_bytes` gave `kept`.
+    pub fn release_kept(&mut self, kept: u32) {
+        self.kept = kept;
     }
 
     /// A tensor that later segments can also use.

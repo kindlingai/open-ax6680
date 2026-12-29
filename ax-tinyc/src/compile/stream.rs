@@ -1,6 +1,7 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, Exchange, View};
+use super::kernel::{DramAddress, Exchange, View, POINTER_BYTES};
+use super::schedule::SLOTS;
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{ocm_dma, system_dma};
 use std::collections::HashMap;
@@ -12,12 +13,15 @@ const LOOPS: u8 = 4;
 const REPLACE: u32 = 0;
 const ADD_PARTIAL_SUMS: u32 = 0xb;
 
-/// The dispatcher sets the first registers of each stream to the core's OCM base.
+/// The dispatcher sets the first registers of a unit to the core's OCM base.
 const FIRST_FREE_GPR: u8 = 2;
-const GPRS: u8 = 64;
+/// All streams of a unit use the same registers, and they run at the same time. Thus each
+/// stream has its own part.
+const STREAM_GPRS: u8 = (64 - FIRST_FREE_GPR) / SLOTS as u8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Cached {
+    /// Pointer at an OCM address.
     Pointer(u32),
     /// Value of the scalar at an OCM address.
     Scalar(u32),
@@ -34,24 +38,26 @@ pub struct Stream {
     regs: [Option<u32>; 256],
     /// The first register and the number of registers of each value.
     gprs: HashMap<Cached, (u8, u8)>,
+    first_gpr: u8,
     next_gpr: u8,
     /// Highest value of each sync register that the stream waited for.
     awaited: HashMap<u16, u16>,
 }
 
-impl Default for Stream {
-    fn default() -> Self {
+impl Stream {
+    /// A stream in a slot of a unit.
+    pub fn new(slot: usize) -> Self {
+        let first_gpr = FIRST_FREE_GPR + STREAM_GPRS * slot as u8;
         Self {
             insts: Vec::new(),
             regs: [None; 256],
             gprs: HashMap::new(),
-            next_gpr: FIRST_FREE_GPR,
+            first_gpr,
+            next_gpr: first_gpr,
             awaited: HashMap::new(),
         }
     }
-}
 
-impl Stream {
     pub fn is_empty(&self) -> bool {
         self.insts.is_empty()
     }
@@ -96,7 +102,7 @@ impl Stream {
     /// other cores do the same.
     pub fn exchange(&mut self, exchange: &Exchange) {
         let key = Cached::SharedSync(exchange.base);
-        let base = self.load_cached(key, exchange.base * 8, 1);
+        let base = self.load_cached(key, exchange.base * POINTER_BYTES, 1);
         if let Some(register) = exchange.clear {
             let clear = Inst::sync(0, SyncOp::SHARED_GROUP, register, base, 0, 0, false, 0);
             self.insts.push(clear);
@@ -144,7 +150,7 @@ impl Stream {
     /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
     pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
         self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
-        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer * 8, 2);
+        let pointer = self.load_cached(Cached::Pointer(from.pointer_at), from.pointer_at, 2);
         self.move_gprs(pointer, system_dma::BASE_LO, 2);
         match from.offset_at {
             Some(scalar) => {
@@ -196,13 +202,13 @@ impl Stream {
     }
 
     /// Register for a value, and whether it is new. New values replace the oldest ones when all
-    /// registers are in use.
+    /// registers of the stream are in use.
     fn gpr(&mut self, key: Cached, count: u8) -> (u8, bool) {
         if let Some(&(gpr, _)) = self.gprs.get(&key) {
             return (gpr, false);
         }
-        if self.next_gpr + count > GPRS {
-            self.next_gpr = FIRST_FREE_GPR;
+        if self.next_gpr + count > self.first_gpr + STREAM_GPRS {
+            self.next_gpr = self.first_gpr;
         }
         let gpr = self.next_gpr;
         self.next_gpr += count;
@@ -219,5 +225,45 @@ impl Stream {
                 .push(Inst::ldm_eu(gpr, 0, words - 1, address / 4, false, 0));
         }
         gpr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::Decoded;
+
+    #[test]
+    fn the_streams_of_a_unit_use_different_registers() {
+        let mut owner = HashMap::new();
+        for slot in 0..SLOTS {
+            let mut stream = Stream::new(slot);
+            for pointer_at in (0..64).map(|i| 8 * i) {
+                let from = DramAddress {
+                    pointer_at,
+                    offset_at: Some(1024 + pointer_at),
+                    crc: 0,
+                };
+                let view = View {
+                    address: 0,
+                    line_bytes: 32,
+                    loops: Vec::new(),
+                };
+                stream.dram_transfer(&from, &view).expect("a transfer");
+            }
+            for inst in stream.insts() {
+                if let Decoded::Ldm {
+                    gpr_start,
+                    count_m1,
+                    ..
+                } = inst.decode().expect("an instruction")
+                {
+                    for gpr in gpr_start..=gpr_start + count_m1 {
+                        assert!((FIRST_FREE_GPR..64).contains(&gpr));
+                        assert_eq!(*owner.entry(gpr).or_insert(slot), slot);
+                    }
+                }
+            }
+        }
     }
 }

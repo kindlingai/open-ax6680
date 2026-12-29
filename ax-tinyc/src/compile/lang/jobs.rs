@@ -7,8 +7,8 @@ use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
-    Arrange, ArrangeJob, ConvJob, FunctionJob, Job, Loop, Pass, Read, VectorJob, VectorOp, View,
-    Write, BEAT_BYTES,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Loop, Pass, Read, TensorId,
+    VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, FloatType, Format, MatMul, CONV_UNITS,
@@ -19,6 +19,7 @@ use crate::DEFAULT_S4_LUT_FP8_E4M3;
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(super) const S32: Element = Element::Whole(ElementType::S32);
 const U8: Element = Element::Whole(ElementType::U8);
 const BF16: Element = Element::Whole(ElementType::BF16);
 const FP32: Element = Element::Whole(ElementType::FP32);
@@ -47,6 +48,20 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
             }
             let beat = BEAT_BYTES as usize / size_of::<u16>();
             Ok((bits.to_le_bytes().repeat(beat), BF16, vec![1]))
+        }
+        ("sdma.words", [_, ..]) => {
+            let mut data = Vec::new();
+            for &operand in operands {
+                let word = operand as i32;
+                if word as f32 != operand {
+                    return Err(format!(
+                        "{operand} is not an s32 value that is exact in fp32"
+                    ));
+                }
+                data.extend(word.to_le_bytes());
+            }
+            data.resize(data.len().next_multiple_of(BEAT_BYTES as usize), 0);
+            Ok((data, S32, vec![operands.len() as u32]))
         }
         ("conv.scale", [scale]) => {
             if !scale.is_finite() || *scale <= 0.0 {
@@ -149,7 +164,8 @@ impl Machine<'_> {
     ) -> Result<Slice> {
         let module = self.module.ok_or("a load must be in a segment")?;
         let argument = match from.place {
-            Place::Dram(argument) => argument,
+            Place::Dram(argument) => Some(argument),
+            Place::At(..) => None,
             Place::Constant(index) => {
                 let whole = self.constant_type(index);
                 if (from.element, from.shape()) != whole || target.is_some() || keep {
@@ -167,18 +183,20 @@ impl Machine<'_> {
             }
             Place::Ocm(_) => return Err("the data is in OCM already".into()),
         };
-        let is_output = argument >= module.inputs.len();
-        if is_output && self.stored.contains(&argument) {
+        let is_output = argument.is_some_and(|a| a >= module.inputs.len());
+        if argument.is_some_and(|a| self.stored.contains(&a)) {
             return Err("a segment cannot load an output that it stores".into());
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
-        let placed = self.placed(argument)?;
+        let (address, loaded) = self.dram_address(from)?;
+        // Another core can write the data at a loaded address.
+        let after = self.exchanged.filter(|_| is_output || argument.is_none());
         let to = self.target(target, from.element, &from.shape(), keep)?;
         let (source, view) = copy_views(from, &to)?;
         let job = Job::Load {
-            from: placed.address(),
-            offset: Some(placed.offset.id),
-            after: self.exchanged.filter(|_| is_output),
+            from: address,
+            offset: Some(loaded),
+            after,
             source,
             to: write(&to, view)?,
         };
@@ -192,21 +210,41 @@ impl Machine<'_> {
     fn store(&mut self, call: &Call, from: &Slice, target: Slice) -> Result<Slice> {
         let module = self.module.ok_or("a store must be in a segment")?;
         let argument = match target.place {
-            Place::Dram(argument) if argument >= module.inputs.len() => argument,
+            Place::Dram(argument) if argument >= module.inputs.len() => Some(argument),
+            Place::At(..) => None,
             _ => return Err("the target of a store must be a part of an output".into()),
         };
         let unit = self.unit("store", &SDMA_UNITS, call.unit.as_ref())?;
-        let placed = self.placed(argument)?;
+        let (address, loaded) = self.dram_address(&target)?;
         let (source, view) = copy_views(from, &target)?;
         let job = Job::Store {
             from: read(from, source)?,
-            to: placed.address(),
-            offset: Some(placed.offset.id),
+            to: address,
+            offset: Some(loaded),
             target: view,
         };
         self.kernel.push(unit, job);
-        self.stored.insert(argument);
+        self.stored.extend(argument);
         Ok(target)
+    }
+
+    /// The address of data in DRAM. Also returns the tensor that the address depends on.
+    fn dram_address(&mut self, slice: &Slice) -> Result<(DramAddress, TensorId)> {
+        match slice.place {
+            Place::Dram(argument) => {
+                let placed = self.placed(argument)?;
+                Ok((placed.address(), placed.offset.id))
+            }
+            Place::At(tensor, pointer_at) => {
+                let address = DramAddress {
+                    pointer_at,
+                    offset_at: None,
+                    crc: 0,
+                };
+                Ok((address, tensor))
+            }
+            _ => Err("the data is not in DRAM".into()),
+        }
     }
 
     /// The byte offset of a DRAM tensor. The first use in a segment loads it.

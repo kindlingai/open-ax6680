@@ -96,8 +96,7 @@ fn definitions(args: &[String]) -> Result<Vec<&str>, String> {
 }
 
 fn read_source(path: &str) -> Result<Source, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    Source::parse(&text).map_err(|e| format!("{path}: {e}"))
+    Source::read(path.as_ref()).map_err(|e| format!("{path}: {e}"))
 }
 
 fn build(args: &[String]) -> Result<(), String> {

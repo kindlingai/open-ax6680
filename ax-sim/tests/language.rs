@@ -84,3 +84,88 @@ fn cores_that_exchange_data_must_stop_together() {
         "{error}"
     );
 }
+
+/// A kernel that gets its commands and its addresses from DRAM.
+const COMMANDS: &str = "kernel k
+cores 4
+input unused s32[8]
+output command s32[8]
+output addresses s32[1, 2]
+if core == 0 {
+    segment until go[0] {
+        keep go = load unused
+        command[:] = store go
+    }
+}
+segment {
+    exchange
+    keep words = load command
+    keep table = load addresses
+}
+when words[1] {
+    segment {
+        let block = bf16[4, 64] at table[0, :]
+        a = load block[core, :]
+        b = teng.add(a, a)
+        block[core, :] = store b
+    }
+}
+repeat 100 while words[0]
+";
+
+#[test]
+fn commands_and_addresses_come_from_dram() {
+    let build = |source: &str| {
+        let module = Source::parse(source)?.module(&[])?;
+        write_axmodel(&module).map(|_| ())
+    };
+    build(COMMANDS).expect("a kernel");
+    for (from, to, error) in [
+        ("] at table[0, :]", "]", "expected at"),
+        ("at table[0, :]", "at words", "two s32 elements"),
+        ("at table[0, :]", "at table", ""),
+        (
+            "    segment {\n        let",
+            "    segment {\n        exchange\n        let",
+            "",
+        ),
+        ("when words[1]", "when table[0, :]", "one s32 element"),
+        (
+            "segment until go[0] {",
+            "segment until go {",
+            "one s32 element",
+        ),
+    ] {
+        assert!(COMMANDS.contains(from), "{from}");
+        let result = build(&COMMANDS.replacen(from, to, 1));
+        match error {
+            "" => result.expect(to),
+            _ => assert!(result.expect_err(to).contains(error), "{to}"),
+        }
+    }
+}
+
+#[test]
+fn a_kept_tensor_belongs_to_the_block_that_has_its_segment() {
+    // Each block needs more than half of OCM.
+    let source = "kernel k
+input x u8[1024]
+output y u8[1024]
+def copy() {
+    segment {
+        keep buffer big u8[4 * 1024 * 1024]
+        big[..1024] = load x
+    }
+    segment {
+        y[:] = store big[..1024]
+    }
+}
+copy()
+copy()
+";
+    let build = |source: &str| Source::parse(source)?.module(&[]).map(|_| ());
+    build(source).expect("the second group uses the memory of the first");
+    let outside = format!("{source}segment {{\n    y[:] = store big[..1024]\n}}\n");
+    let error = build(&outside).expect_err("a name of the group");
+    assert!(error.contains("no value has the name big"), "{error}");
+}

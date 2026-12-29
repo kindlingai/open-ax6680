@@ -1,5 +1,6 @@
 //! Values of the kernel language.
 
+use super::jobs::S32;
 use super::parse::Element;
 use crate::compile::kernel::{Loop, TensorId, View};
 
@@ -16,6 +17,8 @@ pub enum Place {
     Dram(usize),
     /// A constant, with its index.
     Constant(usize),
+    /// Data in DRAM. Its pointer is in a tensor, at this OCM address.
+    At(TensorId, u32),
     Ocm(TensorId),
 }
 
@@ -67,10 +70,20 @@ impl Slice {
     pub fn ocm(&self) -> Result<TensorId, String> {
         match self.place {
             Place::Ocm(id) => Ok(id),
-            Place::Dram(_) | Place::Constant(_) => {
+            Place::Dram(_) | Place::Constant(_) | Place::At(..) => {
                 Err("a unit can use only data in OCM: use load or store".into())
             }
         }
+    }
+
+    /// The place of data with this address. An address is two s32 elements in OCM, with the low
+    /// half first. As in the pointers of the runtime, it is the physical address divided by 32.
+    pub fn pointer(&self) -> Result<Place, String> {
+        let view = self.line()?;
+        if self.element != S32 || self.elements() != 2 || !view.address.is_multiple_of(8) {
+            return Err("an address must be two s32 elements, such as addresses[0, :]".into());
+        }
+        Ok(Place::At(self.ocm()?, view.address))
     }
 
     /// Dimensions that have more than one element.

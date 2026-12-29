@@ -1,0 +1,93 @@
+# The low-rank mix of streams of hyper_mix_nvfp4.axk, with addresses from a table. It needs
+# nvfp4.axk, the parameters `streams`, `hidden`, `rank` and `routes`, and the constants `silu`,
+# `sigmoid` and `mean`.
+
+# Products of 128 outputs of `up` that have their weights in one load.
+param up_joined = 4 in [1, 2, 4]
+
+let mix_inputs = streams * hidden / cores
+let mix_width = hidden / cores
+assert mix_inputs % 512 == 0, "each core must have full passes of 512 inputs"
+assert mix_width % 512 == 0, "each core must have full passes of 512 channels"
+
+def load_up(up, up_scales, up_w, up_s) {
+    for s in 0..streams {
+        for p in 0..mix_width / 128 / up_joined {
+            let into = 128 * up_joined * p..+128 * up_joined
+            let rows = s * hidden + core * mix_width + 128 * up_joined * p..+128 * up_joined
+            up_w[s][into, :] = load up[rows, :] on sdma[1 - s % 2]
+            up_s[s][into, :] = load up_scales[rows, :] on sdma[s % 2]
+        }
+    }
+}
+
+# Rows of `a`: x, scales, down, down_scales, up, up_scales, router, router_scales, y, scores,
+# parts.
+def hyper_mix(a, with_router) {
+    segment {
+        keep buffer up_w[streams] fp4[mix_width, rank]
+        keep buffer up_s[streams] fp8[mix_width, 32]
+        keep xs = load bf16[1, streams * hidden] at a[0, :]
+        keep factors = load bf16[2, 16] at a[1, :]
+        keep buffer part bf16[1, rank]
+        let first = core * mix_inputs
+        let down = fp4[rank, streams * hidden] at a[2, :]
+        let down_scales = fp8[rank, streams * hidden / 16] at a[3, :]
+        split_product(xs[:, first..+mix_inputs], down, down_scales, first, mix_inputs, part, rank)
+        if cores > 1 {
+            let parts = bf16[cores, rank] at a[10, :]
+            parts[core, :] = store part[0]
+        }
+        let up = fp4[streams * hidden, rank] at a[4, :]
+        let up_scales = fp8[streams * hidden, 32] at a[5, :]
+        load_up(up, up_scales, up_w, up_s)
+    }
+    segment {
+        if cores > 1 {
+            exchange
+        }
+        silu_table = load silu
+        sigmoid_table = load sigmoid
+        divisor = load mean
+        buffer total bf16[1, rank]
+        if cores == 1 {
+            total[:] = teng.mul(part, factors[0, 0]) on teng[0]
+        } else {
+            buffer sum bf16[1, rank]
+            let parts = bf16[cores, rank] at a[10, :]
+            sum_cores(sum, parts, rank)
+            total[:] = teng.mul(sum, factors[0, 0]) on teng[0]
+        }
+        d = teng.silu(silu_table, total) on teng[0]
+
+        buffer mixed[streams] bf16[1, mix_width]
+        for s in 0..streams {
+            buffer gate_in bf16[1, mix_width]
+            for p in 0..mix_width / 128 {
+                turned = dau.transpose(up_s[s][128 * p..+128, :])
+                params = dau.add_zeros(turned[..rank / 16])
+                gate_in[:, 128 * p..+128] = conv.nvfp4(d, up_w[s][128 * p..+128, :], params) on conv[3 - p % 4]
+            }
+            let unit = s % 4
+            scaled = teng.mul(gate_in, factors[1, 0]) on teng[unit]
+            gate = teng.sigmoid(sigmoid_table, scaled) on teng[unit]
+            let xp = xs[:, s * hidden + core * mix_width..+mix_width]
+            if s == 0 {
+                mixed[s][:] = teng.mul(xp, gate) on teng[unit]
+            } else {
+                mixed[s][:] = teng.mul_add(xp, gate, mixed[s - 1]) on teng[unit]
+            }
+        }
+        out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
+        let y = bf16[1, hidden] at a[8, :]
+        y[:, core * mix_width..+mix_width] = store out
+        if with_router {
+            buffer routed bf16[1, routes]
+            let router = fp4[routes, hidden] at a[6, :]
+            let router_scales = fp8[routes, hidden / 16] at a[7, :]
+            split_product(out, router, router_scales, core * mix_width, mix_width, routed, routes)
+            let scores = bf16[cores, routes] at a[9, :]
+            scores[core, :] = store routed[0]
+        }
+    }
+}
