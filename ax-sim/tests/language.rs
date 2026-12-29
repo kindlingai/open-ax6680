@@ -84,3 +84,71 @@ fn cores_that_exchange_data_must_stop_together() {
         "{error}"
     );
 }
+
+/// A kernel that gets its commands and its addresses from DRAM.
+const COMMANDS: &str = "kernel k
+cores 4
+input unused s32[8]
+output command s32[8]
+output addresses s32[1, 2]
+layout block bf16[4, 64]
+if core == 0 {
+    segment until go[0] {
+        keep go = load unused
+        command[:] = store go
+    }
+}
+segment {
+    exchange
+    keep words = load command
+    keep table = load addresses
+}
+when words[1] {
+    segment {
+        a = load block[core, :] at table[0, :]
+        b = teng.add(a, a)
+        block[core, :] = store b at table[0, :]
+    }
+}
+repeat 100 while words[0]
+";
+
+#[test]
+fn commands_and_addresses_come_from_dram() {
+    let build = |source: &str| {
+        let module = Source::parse(source)?.module(&[])?;
+        write_axmodel(&module).map(|_| ())
+    };
+    build(COMMANDS).expect("a kernel");
+    for (from, to, error) in [
+        (
+            "load block[core, :] at table[0, :]",
+            "load block[core, :]",
+            "the data has no address",
+        ),
+        (
+            "load command",
+            "load command at table[0, :]",
+            "only a layout can have an address",
+        ),
+        ("at table[0, :]\n        b", "at table\n        b", ""),
+        (
+            "    segment {\n        a =",
+            "    segment {\n        exchange\n        a =",
+            "",
+        ),
+        ("when words[1]", "when table[0, :]", "one s32 element"),
+        (
+            "segment until go[0] {",
+            "segment until go {",
+            "one s32 element",
+        ),
+    ] {
+        assert!(COMMANDS.contains(from), "{from}");
+        let result = build(&COMMANDS.replacen(from, to, 1));
+        match error {
+            "" => result.expect(to),
+            _ => assert!(result.expect_err(to).contains(error), "{to}"),
+        }
+    }
+}
