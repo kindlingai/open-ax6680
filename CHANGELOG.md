@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/kindlingai/open-ax8860/compare/v0.1.2...v0.2.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ax-tinyc:** MatMul has a format field in place of scale, and Stage has a scales field.
+
+### Features
+
+* **ax-tinyc:** compile matmuls with any batch size and with group scales ([#13](https://github.com/kindlingai/open-ax8860/issues/13)) ([759672e](https://github.com/kindlingai/open-ax8860/commit/759672e44b581ae6232140a81c99fd2fe992170e))
+* **ax-tinyc:** join matmuls in one kernel ([#9](https://github.com/kindlingai/open-ax8860/issues/9)) ([8add6ad](https://github.com/kindlingai/open-ax8860/commit/8add6ad031c0930ef98c31f44ee6f0351d205bf7))
+
 ## [0.1.2](https://github.com/kindlingai/open-ax8860/compare/v0.1.1...v0.1.2) (2026-12-29)
 
 
