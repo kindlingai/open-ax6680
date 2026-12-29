@@ -3,8 +3,10 @@
 
 mod jobs;
 mod parse;
+mod resident;
 mod run;
 mod token;
 mod value;
 
+pub use resident::{Command, Commands, Flag};
 pub use run::{Param, Source};

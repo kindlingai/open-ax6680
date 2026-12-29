@@ -1,260 +1,40 @@
-# The products of a Qwen4 step. The kernel stays on the device and runs commands from the host.
+# The kernels of a Qwen4 step and of its drafter. `ax-tinyc commands` shows how the host selects
+# them.
 #
-# The host writes `command`, with element 0 last. Core 0 waits until this element is not 0. Then
-# all cores run the operations that the command selects, and write the command to `done`.
-# Elements of a command:
-#   0  start: not 0
-#   1  0 stops the kernel after this command
-#   2  a number for the host
-#   3  mix the streams
-#   4  mix the streams and calculate the router scores
-#   5  the inputs of a GDN block
-#   6  the inputs of a QSA block, or the key and value of the n-gram embedding
-#   7  the output of a block
-#   8  a part of the vocabulary
-#   9  the sum of gated experts
-#   10 to 16  the experts in the groups of 1, 2, 4, 8, 16 and 32 slots, and in the last group
-#   17 to 21  the products of the drafter, in the order below
-#   22 one or more products of the drafter
-#   23 a step of hyper-connections: add the results of the last block, normalize, and mix
-#   24 the same step, and the router scores
-#   25 the gated block of the drafter
-#   32 to 53  addresses of the tables for elements 3 and 4, 5, 6, 7, 8, 9 and 17 to 21
-#   54 to 57  addresses of the tables for elements 23 and 24, and 25
-# The operations run in this order, so a product can use the result of the mix.
-# An address is the physical address divided by 32, in two elements, with the low half first.
-#
-# All operations calculate `batch` rows. The result of a row depends on this row only. A host
-# with fewer rows does not use the other results.
+# All kernels calculate `batch` rows. The result of a row depends on this row only. A host with
+# fewer rows does not use the other results.
 kernel qwen4_resident
 
 param n_cores = 4 in [1, 4]
-param times = 1000000000 in 1..=2147483647
 param batch = 8 in 1..=8
 param hidden = 2048 in 512..=1048576 step 512
-
-param streams = 4 in [1, 2, 4, 8]
-param rank = 256 in [128, 256, 384, 512]
 param routes = 512 in 128..=4096 step 128
-
-param gdn_outputs = 12800 in 512..=1048576 step 512
-param qsa_outputs = 10240 in 512..=1048576 step 512
-param attention = 4096 in 512..=1048576 step 512
 param vocabulary = 27648 in 512..=1048576 step 512
-# Products of 128 outputs that have their weights in one load.
-param product_joined = 2 in [1, 2, 4, 8]
-# Buffers for these loads. More buffers let loads start earlier.
-param product_buffers = 4 in 1..=1024
-
 # Slots for different experts in one command.
 param experts = 65 in 1..=127
-param inner = 512 in 512..=1048576 step 512
-
-# 1 adds the products of the drafter.
+# 1 adds the kernels of the drafter.
 param drafter = 1 in [0, 1]
-
 # The device decodes microcode without compression in less time, but the file is 5 times larger.
 param compressed = 0 in [0, 1]
 
 cores n_cores
 compress compressed
-include "nvfp4.axk"
-include "hyper_mix.axk"
-include "hyper_step.axk"
-include "experts.axk"
-include "gated_ffn.axk"
 
-input unused s32[8]
-output command s32[64]
-output shared s32[64]
-output done s32[cores, 64]
-
-const idle = sdma.words(0, 0, 0, 0, 0, 0, 0, 0)
-const silu = teng.silu_table()
-const sigmoid = teng.sigmoid_table()
-const mean = teng.value(1.0 / streams)
-const zero = teng.value(0.0)
-const unity = teng.value(1.0)
-const unity32 = teng.fp32(1.0)
-const two32 = teng.fp32(2.0)
-const mean32 = teng.fp32(1.0 / streams)
-const share32 = teng.fp32(1.0 / hidden)
-const epsilon32 = teng.fp32(0.000001)
-
-assert hidden % (cores * 16) == 0, "the cores cannot divide the channels into full beats"
-
-if core == 0 {
-    segment until go[0] {
-        keep go = load command[..8]
-    }
-    # The host can write the other elements during the load that gets the start.
-    segment {
-        keep all = load command
-    }
-    segment {
-        none = load idle
-        command[..8] = store none
-        shared[:] = store all
+resident {
+    run mix = "hyper_mix_nvfp4.axk" (n_cores, batch, hidden)
+    run mix_router = "hyper_mix_nvfp4.axk" (n_cores, batch, hidden, routes)
+    run step = "hyper_step_nvfp4.axk" (n_cores, batch, hidden)
+    run step_router = "hyper_step_nvfp4.axk" (n_cores, batch, hidden, routes)
+    run gdn_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 12800)
+    run qsa_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 10240)
+    run block_out = "product_nvfp4.axk" (n_cores, batch, inputs = 4096, outputs = hidden)
+    run head = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = vocabulary)
+    run experts = "expert_slots_nvfp4.axk" (n_cores, batch, hidden, experts)
+    if drafter {
+        run draft_in = "product_nvfp4.axk" (n_cores, batch, inputs = 10240, outputs = hidden)
+        run draft_qkv = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 2560)
+        run draft_out = "product_nvfp4.axk" (n_cores, batch, inputs = 2048, outputs = hidden)
+        run draft_small = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 512)
+        run draft_block = "gated_block_nvfp4.axk" (n_cores, batch, inputs = hidden)
     }
 }
-segment {
-    if cores > 1 {
-        exchange
-    }
-    keep words = load shared
-    keep buffer expert_table s32[4 + 4 * experts, 2]
-    keep buffer expert_total bf16[batch, hidden / cores]
-}
-
-# Rows of the table: x, scales, down, down_scales, up, up_scales, router, router_scales, y,
-# scores, parts.
-def mix(at, with_router) {
-    let table = s32[12, 2] at at
-    segment {
-        keep a = load table
-    }
-    hyper_mix(a, with_router)
-}
-when words[3] {
-    mix(words[32..34], 0)
-}
-when words[4] {
-    mix(words[32..34], 1)
-}
-
-# Rows of the table: the rows for the mix, and then hyper, last, gains, norm, inject, next_gains,
-# gain_parts.
-def step(at, with_router) {
-    let table = s32[20, 2] at at
-    segment {
-        keep a = load table
-    }
-    hyper_step(a, with_router)
-}
-when words[23] {
-    step(words[54..56], 0)
-}
-when words[24] {
-    step(words[54..56], 1)
-}
-
-# out[batch, outputs] = in[batch, inputs] * w[outputs, inputs] * factors[outputs]
-# Rows of the table: in, w, scales, factors, out.
-def command_product(at, inputs, outputs) {
-    let table = s32[6, 2] at at
-    segment {
-        keep a = load table
-    }
-    segment {
-        if cores > 1 {
-            exchange
-        }
-        let own = core * (outputs / cores)..+outputs / cores
-        let w = fp4[outputs, inputs] at a[1, :]
-        let w_scales = fp8[outputs, inputs / 16] at a[2, :]
-        x = load bf16[batch, inputs] at a[0, :]
-        let all_factors = bf16[1, outputs] at a[3, :]
-        factors = load all_factors[:, own]
-        buffer sums bf16[batch, outputs / cores]
-        let own_outputs = outputs / cores
-        let buffers = min(product_buffers, div_ceil(own_outputs / 128, product_joined))
-        product(sums, x, w[own, :], w_scales[own, :], inputs, own_outputs, product_joined, buffers)
-        result = teng.mul(sums, factors)
-        let out = bf16[batch, outputs] at a[4, :]
-        out[:, own] = store result
-    }
-}
-when words[5] {
-    command_product(words[34..36], hidden, gdn_outputs)
-}
-when words[6] {
-    command_product(words[36..38], hidden, qsa_outputs)
-}
-when words[7] {
-    command_product(words[38..40], attention, hidden)
-}
-when words[8] {
-    command_product(words[40..42], hidden, vocabulary)
-}
-
-# The host puts the experts in the slots of the groups that it selects, in the same order for all
-# commands. Rows of the table: x, scales, y, results, and then gate_up, gate_up_scales, down and
-# down_scales of each slot. scales[slot, 0, 0] is the scale of gate and up, and
-# scales[slot, 1 + row, 0] is the factor of the slot in the sum of a row, or 0.
-when words[9] {
-    segment {
-        let table = s32[4 + 4 * experts, 2] at words[42..44]
-        expert_table[:, :] = load table
-        nothing = load zero
-        expert_total[:, :] = teng.mul(nothing, nothing)
-    }
-    for g in 0..7 {
-        let first = (1 << g) - 1
-        let count = min(1 << g, experts - first)
-        if count > 0 {
-            when words[10 + g] {
-                segment {
-                    expert_group(expert_table, first, count)
-                }
-            }
-        }
-    }
-    if cores > 1 {
-        segment {
-            exchange
-        }
-    }
-    for g in 0..7 {
-        let first = (1 << g) - 1
-        let count = min(1 << g, experts - first)
-        if count > 0 {
-            when words[10 + g] {
-                segment {
-                    expert_sums(expert_total, expert_table, first, count)
-                }
-            }
-        }
-    }
-    segment {
-        let y = bf16[batch, hidden] at expert_table[2, :]
-        y[:, core * (hidden / cores)..+hidden / cores] = store expert_total
-    }
-}
-
-# The products of the drafter.
-if drafter {
-    when words[22] {
-        when words[17] {
-            command_product(words[44..46], 10240, 2048)
-        }
-        when words[18] {
-            command_product(words[46..48], 2048, 2560)
-        }
-        when words[19] {
-            command_product(words[48..50], 2048, 2048)
-        }
-        when words[20] {
-            command_product(words[50..52], 2048, 512)
-        }
-        when words[21] {
-            command_product(words[52..54], 6144, 2048)
-        }
-        # Rows of the table: in, gate_up, gate_up_scales, gate_up_factors, down, down_scales,
-        # down_factors, out, parts.
-        when words[25] {
-            segment {
-                let table = s32[12, 2] at words[56..58]
-                keep a = load table
-            }
-            gated_ffn(a, 2048, 6144)
-        }
-    }
-}
-
-segment {
-    if cores > 1 {
-        exchange
-    }
-    done[core, :] = store words
-}
-repeat times while words[1]

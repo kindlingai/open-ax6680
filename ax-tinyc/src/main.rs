@@ -14,6 +14,7 @@ use std::fs;
 const USAGE: &str = "usage:
   ax-tinyc build <in.axk> <out.axmodel> [-D <name>=<value>]...
   ax-tinyc params <in.axk> [-D <name>=<value>]...
+  ax-tinyc commands <in.axk> [-D <name>=<value>]...
   ax-tinyc asm <in.asm> <out.axmodel> [addresses file]
   ax-tinyc disasm <in.axmodel> <out.asm>
   ax-tinyc <in.axmodel> <out.axmodel> <nf4-fp8|lm16-fp8|nf4-bf16>
@@ -129,6 +130,37 @@ fn params(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn commands(args: &[String]) -> Result<(), String> {
+    let [input, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let commands = read_source(input)?.commands(&definitions(rest)?);
+    let commands = commands.map_err(|e| format!("{input}: {e}"))?;
+    println!("{} words", commands.words);
+    for command in commands.commands {
+        let (name, select, table) = (command.name, command.select, command.table);
+        println!(
+            "{name}: set words {select:?} to 1, table address in words {table} and {}",
+            table + 1
+        );
+        let tensors = command.inputs.iter().map(|a| ("input", a));
+        let tensors = tensors.chain(command.outputs.iter().map(|a| ("output", a)));
+        for (row, (kind, tensor)) in tensors.enumerate() {
+            println!(
+                "  row {row}: {kind} {} {:?}{:?}",
+                tensor.name, tensor.element, tensor.shape
+            );
+        }
+        for flag in command.flags {
+            println!(
+                "  flag {}: {} words from {}",
+                flag.name, flag.count, flag.word
+            );
+        }
+    }
+    Ok(())
+}
+
 fn ring(args: &[String]) -> Result<(), String> {
     let [collective, chips, chip, bytes, channels, path] = args else {
         return Err(USAGE.into());
@@ -208,6 +240,7 @@ fn main() {
         Some("matmul") => Some(matmul(&args[2..])),
         Some("build") => Some(build(&args[2..])),
         Some("params") => Some(params(&args[2..])),
+        Some("commands") => Some(commands(&args[2..])),
         Some("ring") => Some(ring(&args[2..])),
         Some("asm") => Some(assemble(&args[2..])),
         Some("disasm") => Some(disassemble(&args[2..])),

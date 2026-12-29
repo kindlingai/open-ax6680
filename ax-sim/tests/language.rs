@@ -2,7 +2,7 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{write_axmodel, Module};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
-use ax_tinyc::kernels::{ECHO, MATMUL_NVFP4, QWEN4_RESIDENT};
+use ax_tinyc::kernels::{ECHO, EXPERT_SLOTS_NVFP4, MATMUL_NVFP4, QWEN4_RESIDENT};
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
 
@@ -229,4 +229,76 @@ fn a_sum_gives_one_value_for_each_row() {
     build(":", "4, 1").expect("four rows");
     let error = build("0", "1, 1").expect_err("one row");
     assert!(error.contains("a sum needs two rows or more"), "{error}");
+}
+
+const RESIDENT: &str = "kernel k
+param batch = 2 in 1..=8
+cores 4
+resident {
+    run small = \"product_nvfp4.axk\" (n_cores = 4, batch, outputs = 512)
+    run mix = \"hyper_mix_nvfp4.axk\" (batch)
+    run sums = \"expert_slots_nvfp4.axk\" (batch, experts = 3)
+}
+";
+
+#[test]
+fn a_resident_block_gives_each_kernel_its_own_words() {
+    let source = Source::parse(RESIDENT).expect("a source");
+    for group in 1..=3 {
+        let definitions = [format!("command_group={group}")];
+        let definitions = [definitions[0].as_str()];
+        let commands = source.commands(&definitions).expect("commands");
+        let names: Vec<_> = commands.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["small", "mix", "sums"]);
+        let mut words = vec![0, 1, 2];
+        for command in &commands.commands {
+            assert_eq!(command.table % 2, 0);
+            words.extend(command.select.last());
+            words.extend([command.table, command.table + 1]);
+            words.extend(command.flags.iter().flat_map(|f| f.word..f.word + f.count));
+        }
+        let used = words.len();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(
+            words.len(),
+            used,
+            "two parts of a command use the same word"
+        );
+        assert!(words.iter().all(|w| *w < commands.words));
+        let module = source.module(&definitions).expect("a module");
+        write_axmodel(&module).expect("a kernel");
+    }
+}
+
+#[test]
+fn incorrect_resident_blocks_give_the_reason() {
+    for (from, to, error) in [
+        ("resident {", "if 1 {", "run must be in a resident block"),
+        ("run mix", "run small", "the name small is in use"),
+        (
+            "outputs = 512",
+            "outputs = 512, width = 1",
+            "no parameter width",
+        ),
+        ("n_cores = 4", "n_cores = 1", "command small: cores = 1"),
+        (
+            "resident {",
+            "input x s32[8]\nresident {",
+            "no tensors and segments of its own",
+        ),
+        (
+            "    run sums",
+            "    resident {\n    }\n    run sums",
+            "cannot be in another one",
+        ),
+    ] {
+        assert!(RESIDENT.contains(from), "{from}");
+        let source = Source::parse(&RESIDENT.replacen(from, to, 1)).expect(to);
+        let found = source.module(&[]).map(|_| ()).expect_err(to);
+        assert!(found.contains(error), "{to}: {found}");
+    }
+    let source = Source::parse(EXPERT_SLOTS_NVFP4).expect("a source");
+    let found = source.module(&[]).map(|_| ()).expect_err("flags");
+    assert!(found.contains("can have flags"), "{found}");
 }

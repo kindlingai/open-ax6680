@@ -1,0 +1,8 @@
+# The end of a resident block. All cores give the command back when it is complete.
+segment {
+    if cores > 1 {
+        exchange
+    }
+    done[core, :] = store words
+}
+repeat 2147483647 while words[1]
