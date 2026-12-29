@@ -1,0 +1,203 @@
+//! Instruction stream of one port or one compute core.
+
+use super::kernel::{DramAddress, Pointer, View};
+use crate::isa::{AddType, EuId, Inst};
+use std::collections::HashMap;
+
+/// Register that starts a job.
+pub const REG_START: u8 = 0x0;
+/// CRC of the data that a DMA stream moves. Zero turns the check off.
+pub const REG_CRC: u8 = 0x1;
+const REG_LINE_BYTES: u8 = 0x2;
+const REG_BASE: u8 = 0x3;
+
+/// Registers after `REG_LINE_BYTES` differ by one between the two DMA types.
+const OCM_ADDRESS: u8 = 0x4;
+const SYSTEM_ADDRESS: u8 = 0x5;
+const SYSTEM_TARGET: u8 = 0xe;
+const TARGET_OCM: u32 = 0;
+const TARGET_DRAM: u32 = 0x40;
+const LOOPS: u8 = 4;
+/// How a CONV output stream combines its data with the data in OCM.
+const OCM_WRITE_MODE: u8 = 0xd;
+const REPLACE: u32 = 0;
+const ADD_PARTIAL_SUMS: u32 = 0xb;
+
+/// The dispatcher sets the first registers of each stream to the core's OCM base.
+const FIRST_FREE_GPR: u8 = 2;
+const GPRS: u8 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Cached {
+    Pointer(Pointer),
+    /// Value of the scalar at an OCM address.
+    Scalar(u32),
+    /// Result of an address calculation.
+    Sum,
+}
+
+/// Emits a register write only if it changes the register.
+#[derive(Clone, Debug)]
+pub struct Stream {
+    insts: Vec<Inst>,
+    regs: [Option<u32>; 256],
+    gprs: HashMap<Cached, u8>,
+    next_gpr: u8,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self {
+            insts: Vec::new(),
+            regs: [None; 256],
+            gprs: HashMap::new(),
+            next_gpr: FIRST_FREE_GPR,
+        }
+    }
+}
+
+impl Stream {
+    pub fn is_empty(&self) -> bool {
+        self.insts.is_empty()
+    }
+
+    pub fn insts(&self) -> &[Inst] {
+        &self.insts
+    }
+
+    pub fn set(&mut self, addr: u8, value: u32) {
+        if self.regs[addr as usize] != Some(value) {
+            self.regs[addr as usize] = Some(value);
+            self.insts.push(Inst::ldi(EuId::Dispatcher, addr, value));
+        }
+    }
+
+    pub fn start(&mut self, value: u32) {
+        self.insts
+            .push(Inst::ldi(EuId::Dispatcher, REG_START, value));
+    }
+
+    pub fn wait_idle(&mut self) {
+        self.insts.push(Inst::wait_idle(0));
+    }
+
+    /// Set a sync register to `value`.
+    pub fn post(&mut self, reg: u16, value: u16) {
+        self.insts
+            .push(Inst::sync(0, 0, reg, 0, 0, 0, false, value));
+    }
+
+    /// Wait until a sync register is at least `value`.
+    pub fn wait_for(&mut self, reg: u16, value: u16) {
+        self.insts
+            .push(Inst::sync(1, 0, reg, 0, 0, 0, false, value));
+    }
+
+    /// One transfer of a stream that can only use OCM.
+    pub fn ocm_transfer(&mut self, view: &View) -> Result<(), String> {
+        self.ocm_transfer_in_mode(view, REPLACE)
+    }
+
+    /// Add partial sums to the partial sums in OCM.
+    pub fn ocm_add(&mut self, view: &View) -> Result<(), String> {
+        self.ocm_transfer_in_mode(view, ADD_PARTIAL_SUMS)
+    }
+
+    fn ocm_transfer_in_mode(&mut self, view: &View, mode: u32) -> Result<(), String> {
+        self.set(REG_LINE_BYTES, view.line_bytes - 1);
+        self.move_gprs(0, REG_BASE, 1);
+        self.set(OCM_ADDRESS, view.address);
+        self.loops(OCM_ADDRESS + 1, view)?;
+        self.set(OCM_WRITE_MODE, mode);
+        self.run_transfer(0);
+        Ok(())
+    }
+
+    /// One transfer of an SDMA system stream in OCM.
+    pub fn system_ocm_transfer(&mut self, view: &View) -> Result<(), String> {
+        self.set(REG_LINE_BYTES, view.line_bytes - 1);
+        self.move_gprs(0, REG_BASE, 2);
+        self.set(SYSTEM_ADDRESS, view.address);
+        self.loops(SYSTEM_ADDRESS + 1, view)?;
+        self.set(SYSTEM_TARGET, TARGET_OCM);
+        self.run_transfer(0);
+        Ok(())
+    }
+
+    /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
+    pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
+        self.set(REG_LINE_BYTES, view.line_bytes - 1);
+        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer.0 * 8, 2)?;
+        self.move_gprs(pointer, REG_BASE, 2);
+        match from.offset_at {
+            Some(scalar) => {
+                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1)?;
+                let (sum, _) = self.gpr(Cached::Sum, 1)?;
+                let imm = view.address as i32;
+                self.insts
+                    .push(Inst::add(AddType::SetGprAndImm, sum, offset, imm));
+                self.move_gprs(sum, SYSTEM_ADDRESS, 1);
+            }
+            None => self.set(SYSTEM_ADDRESS, view.address),
+        }
+        self.loops(SYSTEM_ADDRESS + 1, view)?;
+        self.set(SYSTEM_TARGET, TARGET_DRAM);
+        self.run_transfer(from.crc);
+        Ok(())
+    }
+
+    fn run_transfer(&mut self, crc: u32) {
+        self.set(REG_CRC, crc);
+        self.start(1);
+        self.wait_idle();
+    }
+
+    fn loops(&mut self, first: u8, view: &View) -> Result<(), String> {
+        if view.loops.len() > LOOPS as usize {
+            return Err(format!(
+                "a transfer has {} loops, not {LOOPS}",
+                view.loops.len()
+            ));
+        }
+        for i in 0..LOOPS {
+            let stride = view.loops.get(i as usize).map_or(0, |l| l.stride);
+            self.set(first + i, stride);
+        }
+        for i in 0..LOOPS {
+            let count = view.loops.get(i as usize).map_or(1, |l| l.count);
+            self.set(first + LOOPS + i, count - 1);
+        }
+        Ok(())
+    }
+
+    fn move_gprs(&mut self, gpr: u8, addr: u8, count: u8) {
+        for i in 0..count {
+            self.regs[(addr + i) as usize] = None;
+        }
+        self.insts
+            .push(Inst::mv(EuId::Dispatcher, gpr, addr, count - 1, u32::MAX));
+    }
+
+    /// Register for a value, and whether it is new.
+    fn gpr(&mut self, key: Cached, count: u8) -> Result<(u8, bool), String> {
+        if let Some(&gpr) = self.gprs.get(&key) {
+            return Ok((gpr, false));
+        }
+        let gpr = self.next_gpr;
+        if gpr + count > GPRS {
+            return Err("a stream needs more general registers than it has".into());
+        }
+        self.next_gpr += count;
+        self.gprs.insert(key, gpr);
+        Ok((gpr, true))
+    }
+
+    fn load_cached(&mut self, key: Cached, address: u32, words: u8) -> Result<u8, String> {
+        let (gpr, new) = self.gpr(key, words)?;
+        if new {
+            self.insts
+                .push(Inst::ldm_eu(gpr, 0, words - 1, address / 4, false, 0));
+        }
+        Ok(gpr)
+    }
+}

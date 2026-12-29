@@ -4,18 +4,15 @@
 //! 1. ONNX `ModelProto` protobuf:
 //!    - field 7 (`GraphProto`) -> field 5 (`TensorProto` named `"npu_0_dot_neu"`) -> field 9 (`raw_data`).
 //! 2. `raw_data` is a FlatBuffer whose root table field 7 is a vector of `NPUCoreInfo` tables.
-//! 3. Each core table's field 0 points to a microcode header:
-//!    - `+0x08`: `u32` total bytes (`f0_size`, includes trailing alignment padding)
-//!    - `+0x0c`: `u32` instruction count (`vec_u32`, stream length = `vec_u32 * 8`)
-//!    - `+0x10`: microcode bytes = LZ77 stream `[0..tail_start]` + uncompressed 8-byte
-//!      dispatcher tail starting at `tail_wait = 0x20`-aligned `WAIT 1; BARRIER`.
+//! 3. Field 0 of each core table refers to its microcode table:
+//!    - field 0: the dispatcher programs, with their byte offsets (field 2).
+//!    - field 1: `u64` words: LZ77 chunks, then the uncompressed dispatcher programs. Each
+//!      program ends with `EXIT`.
+//! 4. A dispatcher program loads its chunks through the instruction DMA. The DMA registers
+//!    give the source offset, the OCM address, both lengths and both CRCs of a chunk.
 
+use crate::isa::{Decoded, Inst};
 use crate::lz;
-
-const TAIL_WAIT_SIG: [u8; 16] = [
-    0xa3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xae, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
 
 /// Located `npu_0_dot_neu` FlatBuffer byte range inside an `.axmodel` file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,10 +29,8 @@ pub struct CoreStreamSpan {
     pub file_offset: usize,
     /// Total stream byte length (`vec_u32 * 8`).
     pub stream_len: usize,
-    /// Length of the LZ77-compressed prefix before the uncompressed dispatcher tail.
-    pub lz_len: usize,
-    /// Start offset (within the stream) of the `WAIT 1; BARRIER` tail signature.
-    pub tail_wait: usize,
+    /// Offset of the first dispatcher program in the stream.
+    pub programs_start: usize,
 }
 
 /// Summary of an `.axmodel` `weight_lut0..7` patch operation.
@@ -174,189 +169,362 @@ fn fb_i32(fb: &[u8], off: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Position of a table field, or `None` if the table does not store it.
+fn fb_field(fb: &[u8], table: usize, index: usize) -> Result<Option<usize>, String> {
+    let vtable = table as i64 - i64::from(fb_i32(fb, table)?);
+    let vtable = usize::try_from(vtable).map_err(|_| "FlatBuffer vtable out of bounds")?;
+    let slot = 4 + 2 * index;
+    if slot >= fb_u16(fb, vtable)? as usize {
+        return Ok(None);
+    }
+    let offset = fb_u16(fb, vtable + slot)? as usize;
+    Ok((offset != 0).then_some(table + offset))
+}
+
+/// Position that a required offset field refers to.
+fn fb_follow(fb: &[u8], table: usize, index: usize) -> Result<usize, String> {
+    let field = fb_field(fb, table, index)?
+        .ok_or_else(|| format!("FlatBuffer table at {table:#x} has no field {index}"))?;
+    Ok(field + fb_u32(fb, field)? as usize)
+}
+
+/// Positions of the tables in a vector.
+fn fb_tables(fb: &[u8], vector: usize) -> Result<Vec<usize>, String> {
+    let mut tables = Vec::new();
+    for i in 0..fb_u32(fb, vector)? as usize {
+        let at = vector + 4 + 4 * i;
+        tables.push(at + fb_u32(fb, at)? as usize);
+    }
+    Ok(tables)
 }
 
 /// Locate all `NPUCoreInfo` microcode streams inside an `.axmodel`.
 pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> {
+    const ROOT_CORES: usize = 7;
+    const CORE_MICROCODE: usize = 0;
+    const MICROCODE_PROGRAMS: usize = 0;
+    const MICROCODE_WORDS: usize = 1;
+    const PROGRAM_OFFSET: usize = 2;
     let span = find_dot_neu_span(axmodel)?;
     let fb = &axmodel[span.offset..span.offset + span.len];
     let root = fb_u32(fb, 0)? as usize;
-    let vt_rel = fb_i32(fb, root)? as isize;
-    let vt_pos = (root as isize - vt_rel) as usize;
-    let vt_size = fb_u16(fb, vt_pos)? as usize;
-    if vt_size < 4 + 2 * 8 {
-        return Err("unexpected DotNeu root vtable size".into());
-    }
-    let f7_off = fb_u16(fb, vt_pos + 4 + 2 * 7)? as usize;
-    if f7_off == 0 {
-        return Err("DotNeu root table missing core vector (field 7)".into());
-    }
-    let vec_ptr = root + f7_off;
-    let vec_pos = vec_ptr + fb_u32(fb, vec_ptr)? as usize;
-    let count = fb_u32(fb, vec_pos)? as usize;
-    let mut cores = Vec::with_capacity(count);
-
-    for ci in 0..count {
-        let ep = vec_pos + 4 + 4 * ci;
-        let tbl = ep + fb_u32(fb, ep)? as usize;
-        let tp0_ptr = tbl + 0x0c;
-        let tp0 = tp0_ptr + fb_u32(fb, tp0_ptr)? as usize;
-        let vec_u32 = fb_u32(fb, tp0 + 0x0c)? as usize;
-        let stream_len = vec_u32 * 8;
-        let st_off = tp0 + 0x10;
-        let raw = fb
-            .get(st_off..st_off + stream_len)
-            .ok_or("core microcode stream out of bounds")?;
-        let tail_wait = find_subslice(raw, &TAIL_WAIT_SIG)
-            .ok_or_else(|| format!("core {ci} missing uncompressed WAIT 1; BARRIER tail"))?;
-        let lz_len = tail_wait.saturating_sub(0x20);
+    let mut cores = Vec::new();
+    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?.iter().enumerate() {
+        let microcode = fb_follow(fb, *core, CORE_MICROCODE)?;
+        let words = fb_follow(fb, microcode, MICROCODE_WORDS)?;
+        let stream_len = fb_u32(fb, words)? as usize * 8;
+        let start = words + 4;
+        if start + stream_len > fb.len() {
+            return Err(format!("core {core_index} microcode is out of bounds"));
+        }
+        let mut first_program = None::<usize>;
+        for program in fb_tables(fb, fb_follow(fb, microcode, MICROCODE_PROGRAMS)?)? {
+            let offset = match fb_field(fb, program, PROGRAM_OFFSET)? {
+                Some(field) => fb_u32(fb, field)? as usize,
+                None => 0,
+            };
+            first_program = Some(first_program.map_or(offset, |f| f.min(offset)));
+        }
+        let programs_start = first_program
+            .filter(|&at| at <= stream_len)
+            .ok_or_else(|| format!("core {core_index} has no dispatcher program"))?;
         cores.push(CoreStreamSpan {
-            core_index: ci,
-            file_offset: span.offset + st_off,
+            core_index,
+            file_offset: span.offset + start,
             stream_len,
-            lz_len,
-            tail_wait,
+            programs_start,
         });
     }
     Ok(cores)
 }
 
-/// Replace `0x000700a1..0x000e00a1` `weight_lut0..7` register writes inside a decompressed
-/// microcode stream.
-///
-/// Handles both:
-/// - Full 64-byte `(reg, val)` sequences (`0x000700a1..0x000e00a1`).
-/// - `axnn-9.0` streams where `weight_lut4` (`0x000b00a1`) contains a 7-byte LZ back-reference
-///   placeholder immediately preceding the two high-halfword bytes of `weight_lut4`.
+/// Instruction DMA registers of the dispatcher (`eu == 0`).
+pub(crate) mod idma {
+    pub const START: u8 = 0x0;
+    pub const LZ_ENABLE: u8 = 0x1;
+    pub const SRC: u8 = 0x6;
+    pub const DST: u8 = 0x8;
+    pub const COMPRESSED_LEN_M1: u8 = 0x9;
+    pub const RAW_LEN_M1: u8 = 0xa;
+    pub const COMPRESSED_CRC: u8 = 0xb;
+    pub const RAW_CRC: u8 = 0xc;
+}
+
+/// One microcode chunk that a dispatcher program copies to OCM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    /// Index of the instruction that starts the copy.
+    pub start_inst: usize,
+    /// Offset of the compressed bytes relative to the core stream.
+    pub src: usize,
+    pub compressed_len: usize,
+    /// OCM byte address.
+    pub dst: usize,
+    pub raw: Vec<u8>,
+    /// Both stored CRCs agree with the data.
+    pub crc_ok: bool,
+    /// Instruction indexes of the length and CRC writes.
+    len_inst: usize,
+    compressed_crc_inst: usize,
+    raw_crc_inst: usize,
+}
+
+/// One dispatcher program. A core runs one program on each of its virtual NPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// Offset of the first instruction relative to the `.axmodel` file start.
+    pub file_offset: usize,
+    pub insts: Vec<Decoded>,
+    pub chunks: Vec<Chunk>,
+}
+
+/// CRC-32/MPEG-2, as the instruction DMA registers store it.
+pub fn crc32_mpeg2(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in data {
+        crc ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            let carry = crc >> 31;
+            crc = (crc << 1) ^ (carry * 0x04c1_1db7);
+        }
+    }
+    crc
+}
+
+/// CRC of a compressed chunk. It covers the zero bytes up to the next 8-byte boundary.
+pub(crate) fn compressed_crc(data: &[u8]) -> u32 {
+    let mut padded = data.to_vec();
+    padded.resize(data.len().next_multiple_of(8), 0);
+    crc32_mpeg2(&padded)
+}
+
+fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>, String> {
+    let mut regs = [None::<(usize, u32)>; 256];
+    let mut chunks = Vec::new();
+    let mut history = Vec::new();
+    for (at, inst) in insts.iter().enumerate() {
+        let Decoded::Ldi { eu: 0, addr, value } = *inst else {
+            continue;
+        };
+        regs[addr as usize] = Some((at, value));
+        if addr != idma::START {
+            continue;
+        }
+        let reg = |addr: u8| {
+            regs[addr as usize].ok_or_else(|| {
+                format!("instruction {at} starts a chunk copy but register {addr:#x} is not set")
+            })
+        };
+        if reg(idma::LZ_ENABLE)?.1 != 1 {
+            return Err(format!("instruction {at} copies a chunk that is not compressed"));
+        }
+        let src = reg(idma::SRC)?.1 as usize;
+        let (len_inst, len_m1) = reg(idma::COMPRESSED_LEN_M1)?;
+        let compressed_len = len_m1 as usize + 1;
+        let compressed = stream
+            .get(src..src + compressed_len)
+            .ok_or_else(|| format!("chunk at {src:#x} is out of the core stream"))?;
+        let raw = lz::decompress(compressed, &history)?;
+        let raw_len = reg(idma::RAW_LEN_M1)?.1 as usize + 1;
+        if raw.len() != raw_len {
+            return Err(format!(
+                "chunk at {src:#x} has {} bytes, but its register gives {raw_len}",
+                raw.len()
+            ));
+        }
+        let (compressed_crc_inst, stored_compressed) = reg(idma::COMPRESSED_CRC)?;
+        let (raw_crc_inst, stored_raw) = reg(idma::RAW_CRC)?;
+        extend_history(&mut history, &raw);
+        chunks.push(Chunk {
+            start_inst: at,
+            src,
+            compressed_len,
+            dst: reg(idma::DST)?.1 as usize,
+            crc_ok: compressed_crc(compressed) == stored_compressed
+                && crc32_mpeg2(&raw) == stored_raw,
+            raw,
+            len_inst,
+            compressed_crc_inst,
+            raw_crc_inst,
+        });
+    }
+    Ok(chunks)
+}
+
+fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
+    history.extend_from_slice(raw);
+    let excess = history.len().saturating_sub(lz::WINDOW);
+    history.drain(..excess);
+}
+
+/// Decode the dispatcher programs of one core and the chunks that they load.
+pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Program>, String> {
+    let stream = &axmodel[core.file_offset..core.file_offset + core.stream_len];
+    let mut programs = Vec::new();
+    let mut insts = Vec::new();
+    let mut first = core.programs_start;
+    for (i, word) in stream[core.programs_start..].chunks_exact(8).enumerate() {
+        let inst = Inst(u64::from_le_bytes(word.try_into().expect("8 bytes"))).decode()?;
+        insts.push(inst);
+        if inst == Decoded::Exit {
+            let insts = std::mem::take(&mut insts);
+            programs.push(Program {
+                file_offset: core.file_offset + first,
+                chunks: load_chunks(stream, &insts)?,
+                insts,
+            });
+            first = core.programs_start + 8 * (i + 1);
+        }
+    }
+    if insts.iter().any(|i| *i != Decoded::Nop) {
+        return Err(format!("core {} has a program without EXIT", core.core_index));
+    }
+    Ok(programs)
+}
+
+/// The eight consecutive `weight_lut0..7` register writes.
+fn lut_writes(words: &[u32; 8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (i, (slot, word)) in out.chunks_exact_mut(8).zip(words).enumerate() {
+        let reg = 0x0007_00a1u32 + ((i as u32) << 16);
+        slot[..4].copy_from_slice(&reg.to_le_bytes());
+        slot[4..].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Replace `weight_lut0..7` register writes inside decompressed microcode.
 pub fn patch_decompressed_weight_lut(
-    stream: &mut [u8],
+    raw: &mut [u8],
     needle: &[u32; 8],
     replacement: &[u32; 8],
 ) -> usize {
-    let mut full_pat = [0u8; 64];
-    let mut full_rep = [0u8; 64];
-    for i in 0..8 {
-        let reg = 0x0007_00a1u32 + ((i as u32) << 16);
-        full_pat[8 * i..8 * i + 4].copy_from_slice(&reg.to_le_bytes());
-        full_pat[8 * i + 4..8 * i + 8].copy_from_slice(&needle[i].to_le_bytes());
-        full_rep[8 * i..8 * i + 4].copy_from_slice(&reg.to_le_bytes());
-        full_rep[8 * i + 4..8 * i + 8].copy_from_slice(&replacement[i].to_le_bytes());
-    }
-
+    let from = lut_writes(needle);
+    let to = lut_writes(replacement);
     let mut count = 0usize;
     let mut pos = 0usize;
-    while pos + 64 <= stream.len() {
-        if &stream[pos..pos + 64] == &full_pat {
-            stream[pos..pos + 64].copy_from_slice(&full_rep);
+    while pos + 64 <= raw.len() {
+        if raw[pos..pos + 64] == from {
+            raw[pos..pos + 64].copy_from_slice(&to);
             count += 1;
             pos += 64;
         } else {
-            pos += 1;
-        }
-    }
-    if count > 0 {
-        return count;
-    }
-
-    // Fallback for axnn-9.0 streams where `lut0..lut3` and `lut5..lut7` are explicit `(reg, val)`
-    // pairs around the 7-byte LZ slot inside `lut3`/`lut4`.
-    let mut pos = 0usize;
-    while pos + 64 <= stream.len() {
-        let match_head = &stream[pos..pos + 28] == &full_pat[0..28]
-            && stream[pos + 28] == full_pat[28];
-        let match_tail = &stream[pos + 40..pos + 64] == &full_pat[40..64];
-        if match_head && match_tail {
-            stream[pos..pos + 28].copy_from_slice(&full_rep[0..28]);
-            stream[pos + 28] = full_rep[28];
-            stream[pos + 40..pos + 64].copy_from_slice(&full_rep[40..64]);
-            count += 1;
-            pos += 64;
-        } else {
-            pos += 1;
+            pos += 8;
         }
     }
     count
 }
 
-/// Decompress each core's LZ77 stream, patch `weight_lut0..7` register writes, recompress,
-/// and write the result back into `axmodel` in place (padding with zero bytes up to `tail_wait`).
+/// Patch `weight_lut0..7` in all chunks of an `.axmodel` in place.
+///
+/// A chunk can refer to the chunks before it, so this function compresses all chunks of a
+/// patched program again and writes their lengths and CRCs.
 pub fn patch_axmodel_weight_lut(
     axmodel: &mut [u8],
     needle: &[u32; 8],
     replacement: &[u32; 8],
 ) -> Result<PatchReport, String> {
-    let cores = find_core_streams(axmodel)?;
-    let mut cores_patched = 0usize;
-    let mut sites_patched = 0usize;
-
-    for core in cores {
-        let start = core.file_offset;
-        let lz_slice = &axmodel[start..start + core.tail_wait];
-        let mut decomp = lz::decompress_padded(lz_slice)?;
-        let n = patch_decompressed_weight_lut(&mut decomp, needle, replacement);
-        if n == 0 {
-            continue;
+    let mut report = PatchReport {
+        cores_patched: 0,
+        sites_patched: 0,
+    };
+    for core in find_core_streams(axmodel)? {
+        let mut programs = core_programs(axmodel, &core)?;
+        let mut starts: Vec<usize> = Vec::new();
+        for program in &programs {
+            starts.extend(program.chunks.iter().map(|c| c.src));
         }
-        let recomp = lz::compress(&decomp);
-        if recomp.len() > core.tail_wait {
-            return Err(format!(
-                "core {} recompressed stream ({} B) exceeds uncompressed tail offset ({} B)",
-                core.core_index,
-                recomp.len(),
-                core.tail_wait
-            ));
+        starts.push(core.programs_start);
+        starts.sort_unstable();
+        let mut sites = 0usize;
+        for program in &mut programs {
+            let mut in_program = 0usize;
+            for chunk in &mut program.chunks {
+                in_program += patch_decompressed_weight_lut(&mut chunk.raw, needle, replacement);
+            }
+            if in_program > 0 {
+                write_chunks(axmodel, &core, program, &starts)?;
+            }
+            sites += in_program;
         }
-        axmodel[start..start + recomp.len()].copy_from_slice(&recomp);
-        axmodel[start + recomp.len()..start + core.tail_wait].fill(0);
-        cores_patched += 1;
-        sites_patched += n;
+        report.cores_patched += usize::from(sites > 0);
+        report.sites_patched += sites;
     }
-
-    Ok(PatchReport {
-        cores_patched,
-        sites_patched,
-    })
+    Ok(report)
 }
 
-/// Extract all explicit `(0x000700a1..0x000a00a1, 0x000c00a1..0x000e00a1)` register-write values
-/// from the decompressed microcode stream of each core.
+fn write_chunks(
+    axmodel: &mut [u8],
+    core: &CoreStreamSpan,
+    program: &Program,
+    starts: &[usize],
+) -> Result<(), String> {
+    let mut history = Vec::new();
+    for chunk in &program.chunks {
+        let packed = lz::compress(&chunk.raw, &history);
+        let end = starts[starts.partition_point(|&s| s <= chunk.src)];
+        if chunk.src + packed.len() > end {
+            return Err(format!(
+                "core {} chunk at {:#x} needs {} bytes, but its slot has {}",
+                core.core_index,
+                chunk.src,
+                packed.len(),
+                end - chunk.src
+            ));
+        }
+        let slot = &mut axmodel[core.file_offset + chunk.src..core.file_offset + end];
+        slot.fill(0);
+        slot[..packed.len()].copy_from_slice(&packed);
+        for (inst, value) in [
+            (chunk.len_inst, packed.len() as u32 - 1),
+            (chunk.compressed_crc_inst, compressed_crc(&packed)),
+            (chunk.raw_crc_inst, crc32_mpeg2(&chunk.raw)),
+        ] {
+            let at = program.file_offset + 8 * inst + 4;
+            axmodel[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        extend_history(&mut history, &chunk.raw);
+    }
+    Ok(())
+}
+
+/// Extract all `weight_lut0..7` register-write values from the chunks of each core.
 pub fn extract_weight_lut_writes(axmodel: &[u8]) -> Result<Vec<(usize, Vec<[u32; 8]>)>, String> {
-    let cores = find_core_streams(axmodel)?;
-    let mut out = Vec::with_capacity(cores.len());
-    for core in cores {
-        let start = core.file_offset;
-        let decomp = lz::decompress_padded(&axmodel[start..start + core.tail_wait])?;
+    let mut out = Vec::new();
+    for core in find_core_streams(axmodel)? {
         let mut sites = Vec::new();
-        let mut pos = 0usize;
-        while pos + 64 <= decomp.len() {
-            let mut ok = true;
-            for i in [0usize, 1, 2, 3, 5, 6, 7] {
-                let reg = 0x0007_00a1u32 + ((i as u32) << 16);
-                if decomp[pos + 8 * i..pos + 8 * i + 4] != reg.to_le_bytes() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                let mut words = [0u32; 8];
-                for i in 0..8 {
-                    let off = pos + 8 * i + 4;
-                    words[i] = u32::from_le_bytes([
-                        decomp[off],
-                        decomp[off + 1],
-                        decomp[off + 2],
-                        decomp[off + 3],
-                    ]);
-                }
-                sites.push(words);
-                pos += 64;
-            } else {
-                pos += 1;
+        for program in core_programs(axmodel, &core)? {
+            for chunk in &program.chunks {
+                collect_luts(&chunk.raw, &mut sites);
             }
         }
         out.push((core.core_index, sites));
     }
     Ok(out)
+}
+
+fn collect_luts(raw: &[u8], sites: &mut Vec<[u32; 8]>) {
+    let mut pos = 0usize;
+    while pos + 64 <= raw.len() {
+        let mut words = [0u32; 8];
+        for (word, write) in words.iter_mut().zip(raw[pos..].chunks_exact(8)) {
+            *word = u32::from_le_bytes(write[4..].try_into().expect("4 bytes"));
+        }
+        if raw[pos..pos + 64] == lut_writes(&words) {
+            sites.push(words);
+            pos += 64;
+        } else {
+            pos += 8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_matches_the_published_check_value() {
+        assert_eq!(crc32_mpeg2(b"123456789"), 0x0376_e6e7);
+    }
 }

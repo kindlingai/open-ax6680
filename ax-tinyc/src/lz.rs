@@ -3,93 +3,71 @@
 //! Stream encoding:
 //! - `op < 0x80`: literal run of `(op + 1)` bytes (`1..=128`).
 //! - `op >= 0x80`: back-reference match:
-//!   - `dhi = (op >> 5) & 0x03`
 //!   - `lf = op & 0x1f`
-//!   - `dist = (dhi << 8) | b1` (`1..=1023`)
+//!   - `dist = (b1 << 2) | ((op >> 5) & 0x03)` (`1..=1023`)
 //!   - `len = if lf == 31 { 34 + b2 } else { 3 + lf }` (`3..=289`)
+//!
+//! The decoder window is `WINDOW` bytes. It is zero at reset and keeps its contents
+//! from one chunk to the next chunk of the same dispatcher program.
 
 pub const MAX_LIT_LEN: usize = 128;
 pub const MIN_MATCH_LEN: usize = 3;
 pub const MAX_SHORT_MATCH_LEN: usize = 33;
 pub const MAX_MATCH_LEN: usize = 289;
 pub const MAX_DIST: usize = 1023;
+pub const WINDOW: usize = 1024;
 
-/// Decompress an AX8860P LZ77 microcode byte stream.
-pub fn decompress(input: &[u8]) -> Result<Vec<u8>, String> {
-    decompress_inner(input, false)
-}
-
-/// Decompress an AX8860P LZ77 microcode stream that may be followed by zero-byte alignment padding.
-pub fn decompress_padded(input: &[u8]) -> Result<Vec<u8>, String> {
-    decompress_inner(input, true)
-}
-
-fn decompress_inner(input: &[u8], stop_at_zero_pad: bool) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len() * 4);
+/// Decompress one microcode chunk. `history` is the output of the chunks before it.
+pub fn decompress(input: &[u8], history: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = history.to_vec();
     let mut i = 0usize;
+    let byte = |at: usize, what: &str| {
+        input
+            .get(at)
+            .copied()
+            .ok_or_else(|| format!("truncated {what} at offset {at:#x}"))
+    };
     while i < input.len() {
-        if stop_at_zero_pad && input[i..].iter().all(|&b| b == 0) {
-            break;
-        }
         let op = input[i];
-        i += 1;
         if op < 0x80 {
-            let n = (op as usize) + 1;
-            if i + n > input.len() {
-                return Err(format!(
-                    "truncated literal run at offset {:#x}: need {n} bytes, have {}",
-                    i - 1,
-                    input.len() - i
-                ));
-            }
-            out.extend_from_slice(&input[i..i + n]);
-            i += n;
-        } else {
-            let lf = (op & 0x1f) as usize;
-            let dhi = ((op >> 5) & 0x03) as usize;
-            if i >= input.len() {
-                return Err(format!("truncated match distance at offset {:#x}", i - 1));
-            }
-            let b1 = input[i] as usize;
+            let end = i + 2 + op as usize;
+            let run = input
+                .get(i + 1..end)
+                .ok_or_else(|| format!("truncated literal run at offset {i:#x}"))?;
+            out.extend_from_slice(run);
+            i = end;
+            continue;
+        }
+        let lf = (op & 0x1f) as usize;
+        let dist = ((byte(i + 1, "match distance")? as usize) << 2) | ((op >> 5) & 0x03) as usize;
+        if dist == 0 {
+            return Err(format!("match distance is zero at offset {i:#x}"));
+        }
+        let len = if lf == 31 {
             i += 1;
-            let dist = (dhi << 8) | b1;
-            let len = if lf == 31 {
-                if i >= input.len() {
-                    return Err(format!("truncated extended match length at offset {:#x}", i - 2));
-                }
-                let b2 = input[i] as usize;
-                i += 1;
-                34 + b2
-            } else {
-                MIN_MATCH_LEN + lf
+            34 + byte(i + 1, "match length")? as usize
+        } else {
+            MIN_MATCH_LEN + lf
+        };
+        i += 2;
+        for _ in 0..len {
+            let b = match out.len().checked_sub(dist) {
+                Some(at) => out[at],
+                None => 0,
             };
-            if dist == 0 || dist > MAX_DIST {
-                return Err(format!(
-                    "invalid match distance {dist:#x} at offset {:#x} (out_len={:#x})",
-                    i,
-                    out.len()
-                ));
-            }
-            for _ in 0..len {
-                let b = if dist <= out.len() {
-                    out[out.len() - dist]
-                } else {
-                    // The AX8860P LZ77 ring buffer is zero-initialized before stream start;
-                    // back-references reaching before byte 0 read 0x00.
-                    0
-                };
-                out.push(b);
-            }
+            out.push(b);
         }
     }
+    out.drain(..history.len());
     Ok(out)
 }
 
-/// Compress raw bytes using the AX8860P LZ77 format (greedy longest-match).
-pub fn compress(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut pos = 0usize;
-    let mut lit_start = 0usize;
+/// Compress raw bytes with a greedy longest match. `history` is the decoder window contents.
+pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
+    let input: &[u8] = &[history, raw].concat();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = history.len();
+    let mut lit_start = pos;
 
     let flush_literals = |out: &mut Vec<u8>, start: usize, end: usize| {
         let mut p = start;
@@ -132,15 +110,15 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
 
         if best_len >= MIN_MATCH_LEN {
             flush_literals(&mut out, lit_start, pos);
-            let dhi = ((best_dist >> 8) & 0x03) as u8;
-            let dlo = (best_dist & 0xff) as u8;
+            let low = (best_dist & 0x03) as u8;
+            let high = (best_dist >> 2) as u8;
             if best_len <= MAX_SHORT_MATCH_LEN {
                 let lf = (best_len - MIN_MATCH_LEN) as u8;
-                out.push(0x80 | (dhi << 5) | lf);
-                out.push(dlo);
+                out.push(0x80 | (low << 5) | lf);
+                out.push(high);
             } else {
-                out.push(0x80 | (dhi << 5) | 0x1f);
-                out.push(dlo);
+                out.push(0x80 | (low << 5) | 0x1f);
+                out.push(high);
                 out.push((best_len - 34) as u8);
             }
             pos += best_len;
@@ -175,8 +153,25 @@ mod tests {
             x ^= x << 5;
             data.push(x as u8);
         }
-        let comp = compress(&data);
-        let decomp = decompress(&comp).expect("decompress");
-        assert_eq!(decomp, data);
+        for history in [&[][..], &data[..90]] {
+            let comp = compress(&data, history);
+            assert_eq!(decompress(&comp, history).expect("decompress"), data);
+        }
+    }
+
+    #[test]
+    fn distance_low_bits_are_in_the_opcode() {
+        // Literal `0..=9`, then a 3-byte match at distance 7 = (1 << 2) | 3.
+        let mut stream = vec![9u8];
+        stream.extend(0..10u8);
+        stream.extend([0x80 | (3 << 5), 1]);
+        let out = decompress(&stream, &[]).expect("decompress");
+        assert_eq!(out[10..], [3, 4, 5]);
+    }
+
+    #[test]
+    fn match_reads_the_previous_chunk() {
+        let out = decompress(&[0x80, 1], &[7, 8, 9, 10]).expect("decompress");
+        assert_eq!(out, [7, 8, 9]);
     }
 }
