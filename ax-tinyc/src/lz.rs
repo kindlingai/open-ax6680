@@ -9,6 +9,10 @@
 //!
 //! The decoder window is `WINDOW` bytes. It is zero at reset and keeps its contents
 //! from one chunk to the next chunk of the same dispatcher program.
+//!
+//! The hardware does not decode all streams that this format permits. It can read the window
+//! before it writes the last bytes there, so a match with a distance of 12 or less can give
+//! incorrect data. The hardware does not report this error.
 
 pub const MAX_LIT_LEN: usize = 128;
 pub const MIN_MATCH_LEN: usize = 3;
@@ -16,6 +20,14 @@ pub const MAX_SHORT_MATCH_LEN: usize = 33;
 pub const MAX_MATCH_LEN: usize = 289;
 pub const MAX_DIST: usize = 1023;
 pub const WINDOW: usize = 1024;
+
+/// Limits of `compress`, from the matches that occur in kernels of the vendor compiler. There, a
+/// match that overlaps its own output has a distance of 32 or more, no match starts in the last
+/// 13 bytes of a chunk, and none ends in the last 6.
+const MIN_DIST: usize = 32;
+const MIN_USED_MATCH_LEN: usize = 4;
+const LAST_MATCH_START: usize = 14;
+const LAST_LITERALS: usize = 7;
 
 /// Decompress one microcode chunk. `history` is the output of the chunks before it.
 pub fn decompress(input: &[u8], history: &[u8]) -> Result<Vec<u8>, String> {
@@ -81,12 +93,16 @@ pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
 
     while pos < input.len() {
         let max_d = pos.min(MAX_DIST);
-        let max_l = (input.len() - pos).min(MAX_MATCH_LEN);
+        let left = input.len() - pos;
+        let max_l = match left {
+            LAST_MATCH_START.. => (left - LAST_LITERALS).min(MAX_MATCH_LEN),
+            _ => 0,
+        };
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
 
-        if max_l >= MIN_MATCH_LEN {
-            for d in 1..=max_d {
+        if max_l >= MIN_USED_MATCH_LEN {
+            for d in MIN_DIST..=max_d {
                 let s = pos - d;
                 if input[s] != input[pos]
                     || input[s + 1] != input[pos + 1]
@@ -108,7 +124,7 @@ pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
             }
         }
 
-        if best_len >= MIN_MATCH_LEN {
+        if best_len >= MIN_USED_MATCH_LEN {
             flush_literals(&mut out, lit_start, pos);
             let low = (best_dist & 0x03) as u8;
             let high = (best_dist >> 2) as u8;
@@ -156,6 +172,43 @@ mod tests {
         for history in [&[][..], &data[..90]] {
             let comp = compress(&data, history);
             assert_eq!(decompress(&comp, history).expect("decompress"), data);
+        }
+    }
+
+    /// Distances and ends of the matches in a stream, and the size of its output.
+    fn matches(stream: &[u8]) -> (Vec<(usize, usize)>, usize) {
+        let (mut found, mut at, mut size) = (Vec::new(), 0, 0);
+        while let Some(&op) = stream.get(at) {
+            if op < 0x80 {
+                size += op as usize + 1;
+                at += op as usize + 2;
+                continue;
+            }
+            let long = op & 0x1f == 0x1f;
+            let len = match long {
+                true => 34 + stream[at + 2] as usize,
+                false => MIN_MATCH_LEN + (op & 0x1f) as usize,
+            };
+            size += len;
+            let dist = (stream[at + 1] as usize) << 2 | (op >> 5 & 3) as usize;
+            found.push((dist, size));
+            at += 2 + usize::from(long);
+        }
+        (found, size)
+    }
+
+    #[test]
+    fn the_hardware_can_decode_all_matches() {
+        // Instructions repeat at distances of 8 bytes, and zeros at a distance of 1 byte.
+        let mut code = Vec::new();
+        for value in 0..200u64 {
+            code.extend(((value % 7) << 32 | (value % 16) << 16 | 0xa1).to_le_bytes());
+        }
+        code.extend([0; 64]);
+        let (found, size) = matches(&compress(&code, &[]));
+        assert!(!found.is_empty());
+        for (dist, end) in found {
+            assert!(dist >= 32 && end + 7 <= size, "{dist} {end}");
         }
     }
 
