@@ -55,9 +55,9 @@ const share32 = teng.fp32(1.0 / channels)
 const epsilon32 = teng.fp32(epsilon)
 const scale32 = teng.fp32(1.4426950408889634 / sqrt(channels))
 
-# The flags select 1, 1, 2, 4, 4 ... parts of the cache. The parts of a flag are in one segment, so
-# their loads do not wait for each other.
-flag used[2 + context / (4 * part)]
+# Each 4 parts of the cache have 3 flags, which select the first part, the first 2, or all 4. Set one
+# of them or none. The parts of a flag are in one segment, so their loads do not wait for each other.
+flag used[3 * context / (4 * part)]
 
 let first = core * own
 let groups = max(own / shared, 1)
@@ -111,11 +111,11 @@ segment {
         }
     }
 }
-for q in 0..2 + context / (4 * part) {
+for q in 0..3 * context / (4 * part) {
     when used[q] {
         segment {
-            let start = min(q, 2) + (q > 2) * (4 * q - 10)
-            let count = 1 + (q == 2) + (q > 2) * 3
+            let start = q / 3 * 4
+            let count = 1 << q % 3
             one = load unity
             eye = load identity
             all = load ones
