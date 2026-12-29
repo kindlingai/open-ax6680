@@ -1,11 +1,12 @@
 //! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with 4-bit weights to
 //! the jobs of each core. The weights can be codes of a table.
 
-use super::fused::{Fused, Stage};
+use super::fused::{Activation, Fused, Stage};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
     TensorId, View, Write, BEAT_BYTES,
 };
+use super::vector::SiluGate;
 use crate::asm::{Argument, ArgumentPointers, ElementType, Module};
 use crate::axmodel::crc32_mpeg2;
 use crate::isa::EuId;
@@ -123,7 +124,7 @@ const LOOKUP_ROWS: u32 = 64;
 
 const DAU_UNITS: [EuId; 4] = [EuId::Dau0, EuId::Dau1, EuId::Dau2, EuId::Dau3];
 const CONV_UNITS: [EuId; 4] = [EuId::Conv3, EuId::Conv2, EuId::Conv1, EuId::Conv0];
-const TENG_UNITS: [EuId; 4] = [EuId::Teng0, EuId::Teng1, EuId::Teng2, EuId::Teng3];
+pub(super) const TENG_UNITS: [EuId; 4] = [EuId::Teng0, EuId::Teng1, EuId::Teng2, EuId::Teng3];
 pub(super) const SDMA_UNITS: [EuId; 2] = [EuId::Sdma1, EuId::Sdma0];
 
 /// Where a matmul finds its activations.
@@ -148,6 +149,7 @@ pub(super) struct Places {
     pub constants: Option<u32>,
     /// Start of the data of this matmul in the constants.
     pub constants_at: u32,
+    pub activation: Option<Activation>,
     /// Later segments use the results in OCM.
     pub keep_output: bool,
     pub output: Option<ArgumentPointers>,
@@ -162,13 +164,13 @@ pub(super) struct InOcm {
 
 /// A value in DRAM and the tensor that holds its loaded byte offset.
 #[derive(Clone, Copy)]
-struct Placed {
+pub(super) struct Placed {
     pointers: ArgumentPointers,
-    offset: Tensor,
+    pub offset: Tensor,
 }
 
 impl Placed {
-    fn address(&self) -> DramAddress {
+    pub fn address(&self) -> DramAddress {
         DramAddress {
             pointer: self.pointers.data,
             offset_at: Some(self.offset.address),
@@ -287,6 +289,7 @@ impl MatMul {
             input: "a".into(),
             weights: "w".into(),
             scales: self.format.scales().map(|_| "scales".into()),
+            activation: None,
             output: "out".into(),
         };
         let fused = Fused {
@@ -377,9 +380,10 @@ impl MatMul {
     }
 
     /// Divide the batch into parts that fit in `free` bytes of OCM together with the weights.
-    pub(super) fn row_tiles(&self, free: u32) -> Result<Vec<Rows>, String> {
+    /// `extra_row` is the OCM that later jobs of the segment need for each row.
+    pub(super) fn row_tiles(&self, free: u32, extra_row: u32) -> Result<Vec<Rows>, String> {
         let output_row = self.outputs / self.cores * self.output_bytes();
-        let row = self.input_row_bytes() + output_row;
+        let row = self.input_row_bytes() + output_row + extra_row;
         let data = |rows: u32| {
             let rows_bytes = (rows * row).next_multiple_of(BEAT_BYTES);
             rows_bytes + self.partials() * partial_bytes(rows)
@@ -464,8 +468,13 @@ impl MatMul {
         let tile_bytes = TILE_OUTPUTS * output_bytes;
         let job_bytes = JOB_OUTPUTS * output_bytes;
         let mut result_stride = tile_bytes;
-        if places.keep_output {
-            let all = kernel.kept_tensor(batch * self.outputs * output_bytes)?;
+        // An activation reads the results from one tensor.
+        if places.keep_output || places.activation.is_some() {
+            let bytes = batch * self.outputs * output_bytes;
+            let all = match places.activation {
+                Some(_) => kernel.tensor(bytes)?,
+                None => kernel.kept_tensor(bytes)?,
+            };
             for tile in 0..tiles {
                 let address = all.address + (first_tile + tile) * tile_bytes;
                 results.push(Tensor { address, ..all });
@@ -554,6 +563,19 @@ impl MatMul {
             }
         }
 
+        if let (Some(Activation::SiluGate), Some(data)) = (places.activation, kept) {
+            let gate = SiluGate {
+                input: data,
+                rows,
+                width: self.outputs / 2,
+                constants: places.constants.ok_or("the kernel has no constants")?,
+                table_at: places.constants_at + self.constants().len() as u32,
+                keep_output: places.keep_output,
+                output: places.output,
+            };
+            let output = gate.lower(kernel)?;
+            return Ok(InOcm { input, output });
+        }
         let in_ocm = InOcm {
             input,
             output: kept,
@@ -855,12 +877,16 @@ fn partial_bytes(rows: u32) -> u32 {
     JOB_OUTPUTS * rows.next_multiple_of(PARTIAL_ROWS) * size_of::<f32>() as u32
 }
 
-fn pick(units: &[EuId], index: u32) -> EuId {
+pub(super) fn pick(units: &[EuId], index: u32) -> EuId {
     units[index as usize % units.len()]
 }
 
 /// Load the byte offset that the runtime supplies for an argument.
-fn place(kernel: &mut Kernel, unit: EuId, pointers: ArgumentPointers) -> Result<Placed, String> {
+pub(super) fn place(
+    kernel: &mut Kernel,
+    unit: EuId,
+    pointers: ArgumentPointers,
+) -> Result<Placed, String> {
     const BYTES: u32 = 4;
     let offset = kernel.tensor(BYTES)?;
     let load = Job::Load {
@@ -882,7 +908,7 @@ fn place(kernel: &mut Kernel, unit: EuId, pointers: ArgumentPointers) -> Result<
 }
 
 /// Load `data`, which is at `start` in the constants.
-fn load_constant(
+pub(super) fn load_constant(
     kernel: &mut Kernel,
     pointer: Option<u32>,
     start: u32,

@@ -2,11 +2,12 @@
 
 use super::kernel::OCM_START;
 use super::kernel::{
-    Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Pass, Read, TensorId, View,
-    Write,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Kernel, LookupJob, Pass, Read,
+    TensorId, VectorJob, View, Write,
 };
 use super::matmul::{FloatType, Format};
 use super::stream::Stream;
+use super::vector::{function_core, vector_core};
 use crate::asm::{Code, Copy, Core, Program, Statement, StreamCode, Symbol, LINE_BYTES};
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{
@@ -209,7 +210,12 @@ impl Scheduler {
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
             }
             Job::Conv(conv) => self.conv(eu, conv),
-            Job::Lookup(lookup) => self.lookup(eu, lookup),
+            Job::Lookup(lookup) => {
+                let reads = [(TENG_INPUT, &lookup.table), (TENG_INPUT, &lookup.codes)];
+                self.teng(eu, &reads, &lookup.output, |core| lookup_core(core, lookup))
+            }
+            Job::Vector(vector) => self.vector(eu, vector),
+            Job::Function(function) => self.function(eu, function),
             Job::Arrange(arrange) => self.arrange(eu, arrange),
             Job::Exchange(exchange) => {
                 self.stream(eu, SDMA_TARGET).exchange(exchange)?;
@@ -251,19 +257,38 @@ impl Scheduler {
         Ok(())
     }
 
-    fn lookup(&mut self, eu: EuId, job: &LookupJob) -> Result<(), String> {
-        for read in [&job.table, &job.codes] {
-            self.read(eu, TENG_INPUT, read)?;
+    /// One TENG job. `reads` has the input port of each read.
+    fn teng(
+        &mut self,
+        eu: EuId,
+        reads: &[(usize, &Read)],
+        output: &Write,
+        core: impl FnOnce(&mut Stream) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (port, read) in reads {
+            self.read(eu, *port, read)?;
         }
-        lookup_core(self.stream(eu, TENG_CORE), job)?;
-        let Write { tensor, view } = &job.output;
-        self.await_readers(eu, TENG_OUTPUT, *tensor)?;
-        self.stream(eu, TENG_OUTPUT).ocm_transfer(view)?;
-        let done = self.post_write(eu, TENG_OUTPUT, *tensor)?;
-        for read in [&job.table, &job.codes] {
+        core(self.stream(eu, TENG_CORE))?;
+        self.await_readers(eu, TENG_OUTPUT, output.tensor)?;
+        self.stream(eu, TENG_OUTPUT).ocm_transfer(&output.view)?;
+        let done = self.post_write(eu, TENG_OUTPUT, output.tensor)?;
+        for (_, read) in reads {
             self.end_read(eu, read.tensor, done);
         }
         Ok(())
+    }
+
+    fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<(), String> {
+        let mut reads = Vec::new();
+        for (port, read) in job.inputs.iter().enumerate() {
+            reads.push((TENG_INPUT + port, read));
+        }
+        self.teng(eu, &reads, &job.output, |core| vector_core(core, job))
+    }
+
+    fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<(), String> {
+        let reads = [(TENG_INPUT, &job.table), (TENG_INPUT, &job.input)];
+        self.teng(eu, &reads, &job.output, |core| function_core(core, job))
     }
 }
 

@@ -57,6 +57,7 @@ fn fused(stages: &[(MatMul, &str, &str)]) -> Result<Module, String> {
             input: input.to_string(),
             weights: format!("w{index}"),
             scales: scales.then(|| format!("s{index}")),
+            activation: None,
             output: output.to_string(),
         });
     }

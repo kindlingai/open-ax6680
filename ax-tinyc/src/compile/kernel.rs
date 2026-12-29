@@ -1,5 +1,6 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
+use super::function::Function;
 use super::matmul::Format;
 use crate::isa::EuId;
 
@@ -124,6 +125,30 @@ pub struct LookupJob {
     pub output: Write,
 }
 
+/// Arithmetic of the FP part of a TENG unit. The unit has three input ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorOp {
+    /// Port 0 times port 1.
+    Multiply,
+}
+
+/// Calculates one BF16 output from the BF16 elements at the same position of the inputs.
+#[derive(Clone, Debug)]
+pub struct VectorJob {
+    pub op: VectorOp,
+    pub inputs: Vec<Read>,
+    pub output: Write,
+}
+
+/// Replaces each BF16 element with the value of a function.
+#[derive(Clone, Debug)]
+pub struct FunctionJob {
+    pub function: Function,
+    pub table: Read,
+    pub input: Read,
+    pub output: Write,
+}
+
 /// What a DAU job does with its input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arrange {
@@ -162,6 +187,8 @@ pub enum Job {
     },
     Conv(ConvJob),
     Lookup(LookupJob),
+    Vector(VectorJob),
+    Function(FunctionJob),
     Arrange(ArrangeJob),
     Exchange(Exchange),
 }
