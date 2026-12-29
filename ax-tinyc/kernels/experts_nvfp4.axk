@@ -7,6 +7,7 @@ param experts = 9 in 1..=1024
 param hidden = 2048 in 512..=1048576 step 512
 param inner = 512 in 512..=1048576 step 512
 
+let batch = 1
 include "nvfp4.axk"
 include "experts.axk"
 
