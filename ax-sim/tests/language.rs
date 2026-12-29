@@ -131,6 +131,11 @@ fn commands_and_addresses_come_from_dram() {
         ),
         ("when words[1]", "when table[0, :]", "one s32 element"),
         (
+            "when words[1] {",
+            "when words[2] {\n segment {\n again = load addresses\n }\n }\n when words[1] {",
+            "",
+        ),
+        (
             "segment until go[0] {",
             "segment until go {",
             "one s32 element",
@@ -143,6 +148,19 @@ fn commands_and_addresses_come_from_dram() {
             _ => assert!(result.expect_err(to).contains(error), "{to}"),
         }
     }
+}
+
+#[test]
+fn a_when_can_be_in_another_when() {
+    let source = COMMANDS
+        .replace("when words[1] {", "when words[2] {\nwhen words[1] {")
+        .replace(
+            "\nrepeat",
+            "\nsegment {\nagain = load addresses\n}\n}\nrepeat",
+        );
+    let module = Source::parse(&source).expect("a source");
+    let module = module.module(&[]).expect("a module");
+    write_axmodel(&module).expect("a kernel");
 }
 
 #[test]

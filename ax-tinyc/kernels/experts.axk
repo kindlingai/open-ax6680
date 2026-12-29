@@ -22,8 +22,8 @@ def expert(total, previous, is_first, x, scales, gate_up, gate_up_scales, down, 
 }
 
 # Buffers of a group for the loads of its weights, and for the activations of its experts.
-param gate_up_buffers = 10 in 1..=1024
-param down_buffers = 10 in 1..=1024
+param gate_up_buffers = 8 in 1..=1024
+param down_buffers = 8 in 1..=1024
 param expert_buffers = 3 in 1..=1024
 
 # Calculate `count` experts from slot `first`. The cores take the slots in turn. Rows of `a`: x,

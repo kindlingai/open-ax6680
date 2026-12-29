@@ -730,13 +730,10 @@ impl<'a> Machine<'a> {
         if self.module.is_none() {
             return Ok(());
         }
-        if self.in_when {
-            return Err("a when cannot be in another when".into());
-        }
         let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
-        self.in_when = true;
+        let outer = std::mem::replace(&mut self.in_when, true);
         let result = self.inner_block(body);
-        self.in_when = false;
+        self.in_when = outer;
         result?;
         if self.kernel.segments().len() == first {
             return Err("a when needs one segment or more".into());
