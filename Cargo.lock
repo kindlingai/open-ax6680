@@ -19,6 +19,9 @@ dependencies = [
 [[package]]
 name = "ax-sim"
 version = "0.1.0"
+dependencies = [
+ "ax-tinyc",
+]
 
 [[package]]
 name = "ax-tinyc"

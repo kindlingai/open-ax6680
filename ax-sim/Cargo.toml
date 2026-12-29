@@ -6,3 +6,6 @@ description = "Functional and latency simulator for verified AX8860P (Neutron v7
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+ax-tinyc = { path = "../ax-tinyc" }

@@ -7,6 +7,10 @@
 //! 2. `SDMA hfm_dec`: 32 parallel byte lanes with carried shift state
 //!    `shift_next = s_prev >> 1`, indexing `tbl[4 * (s_curr << shift) + lane]`.
 //! 3. Empirical end-to-end 4-core RunSync latency model (launch floor + DMA/compute).
+//!
+//! `timing` predicts the time of a compiled kernel from its instruction streams.
+
+pub mod timing;
 
 /// Decode an IEEE-style FP8 E4M3FN byte (bias 7, no inf) to f32.
 pub fn fp8_e4m3_to_f32(b: u8) -> f32 {

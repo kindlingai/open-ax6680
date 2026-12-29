@@ -1,0 +1,96 @@
+use ax_sim::timing::{simulate, Costs, Report};
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: ax-sim [--set <cost>=<value>]... [--host-ms <ms>] <kernel.axmodel>...
+
+Predicts the time of each kernel. With --host-ms, the kernels are one pass of a model and
+the last lines give the wall time of a pass with that much host work.
+  --set      replace a cost of the timing model, in cycles of 1 ns";
+
+struct Args {
+    costs: Costs,
+    host_ms: Option<f64>,
+    kernels: Vec<String>,
+}
+
+fn parse_number(text: &str) -> Result<f64, String> {
+    text.parse().map_err(|_| format!("not a number: {text}"))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut out = Args {
+        costs: Costs::AX8860P,
+        host_ms: None,
+        kernels: Vec::new(),
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--set" => {
+                let setting = value()?;
+                let (name, number) = setting
+                    .split_once('=')
+                    .ok_or("--set needs <cost>=<value>")?;
+                out.costs.set(name, parse_number(number)?)?;
+            }
+            "--host-ms" => out.host_ms = Some(parse_number(&value()?)?),
+            option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
+            _ => out.kernels.push(arg),
+        }
+    }
+    if out.kernels.is_empty() {
+        return Err("no kernel given".into());
+    }
+    Ok(out)
+}
+
+fn print_report(path: &str, report: &Report) {
+    let us = |cycles: f64| cycles / 1e3;
+    println!("{path}: {:.1} us", us(report.total));
+    println!("  launch      {:9.1} us", us(report.launch));
+    for (core, cycles) in report.core_cycles.iter().enumerate() {
+        println!("  core {core}      {:9.1} us", us(*cycles));
+    }
+    println!("  microcode   {:9.1} us", us(report.idma_busy));
+    for (unit, busy) in &report.unit_busy {
+        println!("  {:<4} busy   {:9.1} us", unit.name(), us(*busy));
+    }
+    let megabytes = report.dram_bytes / 1e6;
+    println!(
+        "  DRAM busy   {:9.1} us, {megabytes:.2} MB",
+        us(report.dram_busy)
+    );
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let mut npu_ms = 0.0;
+    for path in &args.kernels {
+        let axmodel = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let report = simulate(&axmodel, &args.costs).map_err(|e| format!("{path}: {e}"))?;
+        npu_ms += report.total / 1e6;
+        print_report(path, &report);
+    }
+    if let Some(host_ms) = args.host_ms {
+        let wall_ms = npu_ms + host_ms;
+        println!("pass: NPU {npu_ms:.3} ms + host {host_ms:.3} ms = {wall_ms:.3} ms");
+        println!("host share: {:.1}%", 100.0 * host_ms / wall_ms);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

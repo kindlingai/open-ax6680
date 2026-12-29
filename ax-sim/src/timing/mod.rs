@@ -1,0 +1,12 @@
+//! Timing model of the AX8860P. It runs the instruction streams of an `.axmodel` and
+//! predicts the time of the kernel. It does not compute tensor data.
+
+pub mod cost;
+mod dram;
+mod engine;
+mod stream;
+mod unit;
+
+pub use cost::Costs;
+pub use engine::{simulate, Report};
+pub use unit::UnitKind;
