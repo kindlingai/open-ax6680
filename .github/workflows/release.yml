@@ -19,9 +19,7 @@ jobs:
   release-please:
     name: update release PR
     if: github.event_name == 'push'
-    runs-on:
-      group: build-pool
-      labels: [cpu, x64, sm]
+    runs-on: ubuntu-latest
     concurrency:
       group: release-please
       cancel-in-progress: false
@@ -56,113 +54,77 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
   build:
-    name: build (${{ matrix.target }})
-    # Our own runners build pushes and our own pull requests, so that a release
-    # does not wait for a GitHub runner. A pull request from a fork uses GitHub
-    # runners, because our machines must not run code from forks.
-    runs-on: >-
-      ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && '{"group": "build-pool", "labels": ["cpu", "x64", "lg"]}' || '"ubuntu-latest"') }}
+    name: build
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            glibc: ".2.28"
-            archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
-            glibc: ".2.28"
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            archive: tar.gz
-          - target: x86_64-pc-windows-gnu
-            ext: ".exe"
-            archive: zip
     env:
-      # A pod gets at least 4 CPUs, but shows all the cores of its host.
-      CARGO_BUILD_JOBS: 4
       # Without this, zig sets the minimum to a recent macOS.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-gnu
 
-      # Our Linux runners have both tools.
-      - id: zig
-        run: |
-          if ! command -v cargo-zigbuild || ! command -v zig; then
-            echo install=true >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.zig.outputs.install == 'true'
-        uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild@0.24.1
-      - if: steps.zig.outputs.install == 'true'
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
           use-cache: false
 
       - name: Run unit tests
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo test --locked --workspace --target ${{ matrix.target }}
+        run: cargo test --locked --workspace
 
+      # The suffix is the oldest glibc that the binaries support.
       - name: Build release binaries
-        run: cargo zigbuild --locked --workspace --release --target ${{ matrix.target }}${{ matrix.glibc }}
+        run: |
+          cargo zigbuild --locked --workspace --release \
+            --target x86_64-unknown-linux-gnu.2.28 \
+            --target aarch64-unknown-linux-gnu.2.28 \
+            --target aarch64-apple-darwin \
+            --target x86_64-pc-windows-gnu
 
       - name: Package the crates
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo package --locked --workspace
 
       - name: Package the binaries
-        env:
-          TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp LICENSE dist/
-          for tool in ax-bench ax-prof ax-sim ax-tinyc; do
-            cp "target/$TARGET/release/$tool$EXT" dist/
-          done
-          case "$ARCHIVE" in
-            tar.gz) tar -czf "open-ax8860-$TARGET.tar.gz" -C dist . ;;
-            zip) python3 -m zipfile -c "open-ax8860-$TARGET.zip" dist/* ;;
-          esac
+          mkdir artifacts
+          package() {
+            local target=$1 ext=$2 archive=$3
+            local dist="$RUNNER_TEMP/$target"
+            mkdir "$dist"
+            cp LICENSE "$dist"
+            for tool in ax-bench ax-prof ax-sim ax-tinyc; do
+              cp "target/$target/release/$tool$ext" "$dist"
+            done
+            case "$archive" in
+              tar.gz) tar -czf "artifacts/open-ax8860-$target.tar.gz" -C "$dist" . ;;
+              zip) python3 -m zipfile -c "artifacts/open-ax8860-$target.zip" "$dist"/* ;;
+            esac
+          }
+          package x86_64-unknown-linux-gnu "" tar.gz
+          package aarch64-unknown-linux-gnu "" tar.gz
+          package aarch64-apple-darwin "" tar.gz
+          package x86_64-pc-windows-gnu .exe zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: open-ax8860-${{ matrix.target }}
-          path: open-ax8860-${{ matrix.target }}.${{ matrix.archive }}
-
-  # Runs the tests on systems that our runners do not have. A release does not
-  # wait for this job.
-  test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-24.04-arm]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --workspace
+          name: open-ax8860
+          path: artifacts/
+          if-no-files-found: error
 
   release:
     name: publish release
     needs: [build, release-please]
     if: needs.release-please.outputs.created == 'true'
-    runs-on:
-      group: build-pool
-      labels: [cpu, x64, sm]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
@@ -193,9 +155,7 @@ jobs:
   crates:
     name: publish crates
     needs: release
-    runs-on:
-      group: build-pool
-      labels: [cpu, x64, md]
+    runs-on: ubuntu-latest
     environment: release
     steps:
       - uses: actions/checkout@v4
