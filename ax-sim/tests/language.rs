@@ -1,10 +1,11 @@
 //! Kernels in the kernel language.
 use ax_sim::timing::{simulate, Costs};
-use ax_tinyc::asm::{write_axmodel, Module};
+use ax_tinyc::asm::{pointer_names, write_axmodel, Module, PARAMS};
 use ax_tinyc::axmodel::{core_programs, find_core_streams};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
 use ax_tinyc::isa::Decoded;
 use ax_tinyc::kernels::{ECHO, EXPERT_SLOTS_NVFP4, MATMUL_NVFP4, QWEN4_RESIDENT};
+use ax_tinyc::regs::system_dma;
 use std::collections::HashSet;
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
@@ -292,6 +293,32 @@ fn a_resident_block_gives_each_kernel_its_own_words() {
 }
 
 #[test]
+fn the_resident_kernel_clears_the_command_with_zeros() {
+    let module = Source::parse(RESIDENT).expect("a source");
+    let module = module.module(&[]).expect("a module");
+    let names = pointer_names(&module);
+    let pointer = names.iter().position(|n| n == PARAMS).expect("constants") as u32 * 8;
+
+    // Core 0 loads the zeros before the constants of all commands.
+    let streams = module.cores[0].code.iter().flat_map(|c| &c.streams);
+    let mut from_constants = false;
+    let start = streams.flat_map(|s| &s.insts).find_map(|inst| {
+        match inst.decode().expect("an instruction") {
+            Decoded::Ldm { offset_4b, .. } => {
+                from_constants = offset_4b * 4 == pointer;
+                None
+            }
+            Decoded::Ldi { addr, value, .. } if addr == system_dma::ADDRESS && from_constants => {
+                Some(value as usize)
+            }
+            _ => None,
+        }
+    });
+    let start = start.expect("a load of a constant");
+    assert_eq!(module.constants[start..start + 32], [0; 32]);
+}
+
+#[test]
 fn incorrect_resident_blocks_give_the_reason() {
     for (from, to, error) in [
         ("resident {", "if 1 {", "run must be in a resident block"),
@@ -328,7 +355,6 @@ fn incorrect_resident_blocks_give_the_reason() {
     assert!(found.contains("can have flags"), "{found}");
 }
 
-#[test]
 #[test]
 fn microcode_does_not_replace_the_pointers_of_many_inputs() {
     let source = "kernel k
