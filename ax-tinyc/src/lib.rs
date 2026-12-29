@@ -2,6 +2,7 @@
 //! Offsets verified directly against axnn-9.0 __cfg_t on aarch64.
 
 pub mod axmodel;
+pub mod compile;
 pub mod isa;
 pub mod lz;
 

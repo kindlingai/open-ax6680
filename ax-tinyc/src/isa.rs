@@ -76,6 +76,17 @@ pub enum EuId {
 }
 
 impl EuId {
+    pub fn from_index(index: u8) -> Result<Self, String> {
+        use EuId::*;
+        [
+            Dispatcher, Conv0, Conv1, Conv2, Conv3, Teng0, Teng1, Teng2, Teng3, Sdma0, Sdma1, Dau0,
+            Dau1, Dau2, Dau3, Cf0,
+        ]
+        .get(index as usize)
+        .copied()
+        .ok_or_else(|| format!("no execution unit {index}"))
+    }
+
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "disp" | "dispatcher" => Ok(Self::Dispatcher),

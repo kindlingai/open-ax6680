@@ -4,22 +4,15 @@
 //! 1. ONNX `ModelProto` protobuf:
 //!    - field 7 (`GraphProto`) -> field 5 (`TensorProto` named `"npu_0_dot_neu"`) -> field 9 (`raw_data`).
 //! 2. `raw_data` is a FlatBuffer whose root table field 7 is a vector of `NPUCoreInfo` tables.
-//! 3. Each core table's field 0 points to a microcode header:
-//!    - `+0x08`: `u32` total bytes (`f0_size`, includes trailing alignment padding)
-//!    - `+0x0c`: `u32` instruction count (`vec_u32`, stream length = `vec_u32 * 8`)
-//!    - `+0x10`: microcode bytes = LZ77 chunks `[0..tail_wait]` + uncompressed dispatcher
-//!      programs from `tail_wait`. Each program starts with `WAIT 1; BARRIER` and ends
-//!      with `EXIT`.
+//! 3. Field 0 of each core table refers to its microcode table:
+//!    - field 0: the dispatcher programs, with their byte offsets (field 2).
+//!    - field 1: `u64` words: LZ77 chunks, then the uncompressed dispatcher programs. Each
+//!      program ends with `EXIT`.
 //! 4. A dispatcher program loads its chunks through the instruction DMA. The DMA registers
 //!    give the source offset, the OCM address, both lengths and both CRCs of a chunk.
 
 use crate::isa::{Decoded, Inst};
 use crate::lz;
-
-const TAIL_WAIT_SIG: [u8; 16] = [
-    0xa3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xae, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
 
 /// Located `npu_0_dot_neu` FlatBuffer byte range inside an `.axmodel` file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +29,8 @@ pub struct CoreStreamSpan {
     pub file_offset: usize,
     /// Total stream byte length (`vec_u32 * 8`).
     pub stream_len: usize,
-    /// Start offset (within the stream) of the `WAIT 1; BARRIER` tail signature.
-    pub tail_wait: usize,
+    /// Offset of the first dispatcher program in the stream.
+    pub programs_start: usize,
 }
 
 /// Summary of an `.axmodel` `weight_lut0..7` patch operation.
@@ -176,55 +169,77 @@ fn fb_i32(fb: &[u8], off: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Position of a table field, or `None` if the table does not store it.
+fn fb_field(fb: &[u8], table: usize, index: usize) -> Result<Option<usize>, String> {
+    let vtable = table as i64 - i64::from(fb_i32(fb, table)?);
+    let vtable = usize::try_from(vtable).map_err(|_| "FlatBuffer vtable out of bounds")?;
+    let slot = 4 + 2 * index;
+    if slot >= fb_u16(fb, vtable)? as usize {
+        return Ok(None);
+    }
+    let offset = fb_u16(fb, vtable + slot)? as usize;
+    Ok((offset != 0).then_some(table + offset))
+}
+
+/// Position that a required offset field refers to.
+fn fb_follow(fb: &[u8], table: usize, index: usize) -> Result<usize, String> {
+    let field = fb_field(fb, table, index)?
+        .ok_or_else(|| format!("FlatBuffer table at {table:#x} has no field {index}"))?;
+    Ok(field + fb_u32(fb, field)? as usize)
+}
+
+/// Positions of the tables in a vector.
+fn fb_tables(fb: &[u8], vector: usize) -> Result<Vec<usize>, String> {
+    let mut tables = Vec::new();
+    for i in 0..fb_u32(fb, vector)? as usize {
+        let at = vector + 4 + 4 * i;
+        tables.push(at + fb_u32(fb, at)? as usize);
+    }
+    Ok(tables)
 }
 
 /// Locate all `NPUCoreInfo` microcode streams inside an `.axmodel`.
 pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> {
+    const ROOT_CORES: usize = 7;
+    const CORE_MICROCODE: usize = 0;
+    const MICROCODE_PROGRAMS: usize = 0;
+    const MICROCODE_WORDS: usize = 1;
+    const PROGRAM_OFFSET: usize = 2;
     let span = find_dot_neu_span(axmodel)?;
     let fb = &axmodel[span.offset..span.offset + span.len];
     let root = fb_u32(fb, 0)? as usize;
-    let vt_rel = fb_i32(fb, root)? as isize;
-    let vt_pos = (root as isize - vt_rel) as usize;
-    let vt_size = fb_u16(fb, vt_pos)? as usize;
-    if vt_size < 4 + 2 * 8 {
-        return Err("unexpected DotNeu root vtable size".into());
-    }
-    let f7_off = fb_u16(fb, vt_pos + 4 + 2 * 7)? as usize;
-    if f7_off == 0 {
-        return Err("DotNeu root table missing core vector (field 7)".into());
-    }
-    let vec_ptr = root + f7_off;
-    let vec_pos = vec_ptr + fb_u32(fb, vec_ptr)? as usize;
-    let count = fb_u32(fb, vec_pos)? as usize;
-    let mut cores = Vec::with_capacity(count);
-
-    for ci in 0..count {
-        let ep = vec_pos + 4 + 4 * ci;
-        let tbl = ep + fb_u32(fb, ep)? as usize;
-        let tp0_ptr = tbl + 0x0c;
-        let tp0 = tp0_ptr + fb_u32(fb, tp0_ptr)? as usize;
-        let vec_u32 = fb_u32(fb, tp0 + 0x0c)? as usize;
-        let stream_len = vec_u32 * 8;
-        let st_off = tp0 + 0x10;
-        let raw = fb
-            .get(st_off..st_off + stream_len)
-            .ok_or("core microcode stream out of bounds")?;
-        let tail_wait = find_subslice(raw, &TAIL_WAIT_SIG)
-            .ok_or_else(|| format!("core {ci} missing uncompressed WAIT 1; BARRIER tail"))?;
+    let mut cores = Vec::new();
+    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?.iter().enumerate() {
+        let microcode = fb_follow(fb, *core, CORE_MICROCODE)?;
+        let words = fb_follow(fb, microcode, MICROCODE_WORDS)?;
+        let stream_len = fb_u32(fb, words)? as usize * 8;
+        let start = words + 4;
+        if start + stream_len > fb.len() {
+            return Err(format!("core {core_index} microcode is out of bounds"));
+        }
+        let mut first_program = None::<usize>;
+        for program in fb_tables(fb, fb_follow(fb, microcode, MICROCODE_PROGRAMS)?)? {
+            let offset = match fb_field(fb, program, PROGRAM_OFFSET)? {
+                Some(field) => fb_u32(fb, field)? as usize,
+                None => 0,
+            };
+            first_program = Some(first_program.map_or(offset, |f| f.min(offset)));
+        }
+        let programs_start = first_program
+            .filter(|&at| at <= stream_len)
+            .ok_or_else(|| format!("core {core_index} has no dispatcher program"))?;
         cores.push(CoreStreamSpan {
-            core_index: ci,
-            file_offset: span.offset + st_off,
+            core_index,
+            file_offset: span.offset + start,
             stream_len,
-            tail_wait,
+            programs_start,
         });
     }
     Ok(cores)
 }
 
 /// Instruction DMA registers of the dispatcher (`eu == 0`).
-mod idma {
+pub(crate) mod idma {
     pub const START: u8 = 0x0;
     pub const LZ_ENABLE: u8 = 0x1;
     pub const SRC: u8 = 0x6;
@@ -277,7 +292,7 @@ pub fn crc32_mpeg2(data: &[u8]) -> u32 {
 }
 
 /// CRC of a compressed chunk. It covers the zero bytes up to the next 8-byte boundary.
-fn compressed_crc(data: &[u8]) -> u32 {
+pub(crate) fn compressed_crc(data: &[u8]) -> u32 {
     let mut padded = data.to_vec();
     padded.resize(data.len().next_multiple_of(8), 0);
     crc32_mpeg2(&padded)
@@ -347,8 +362,8 @@ pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Progra
     let stream = &axmodel[core.file_offset..core.file_offset + core.stream_len];
     let mut programs = Vec::new();
     let mut insts = Vec::new();
-    let mut first = core.tail_wait;
-    for (i, word) in stream[core.tail_wait..].chunks_exact(8).enumerate() {
+    let mut first = core.programs_start;
+    for (i, word) in stream[core.programs_start..].chunks_exact(8).enumerate() {
         let inst = Inst(u64::from_le_bytes(word.try_into().expect("8 bytes"))).decode()?;
         insts.push(inst);
         if inst == Decoded::Exit {
@@ -358,7 +373,7 @@ pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Progra
                 chunks: load_chunks(stream, &insts)?,
                 insts,
             });
-            first = core.tail_wait + 8 * (i + 1);
+            first = core.programs_start + 8 * (i + 1);
         }
     }
     if insts.iter().any(|i| *i != Decoded::Nop) {
@@ -419,7 +434,7 @@ pub fn patch_axmodel_weight_lut(
         for program in &programs {
             starts.extend(program.chunks.iter().map(|c| c.src));
         }
-        starts.push(core.tail_wait);
+        starts.push(core.programs_start);
         starts.sort_unstable();
         let mut sites = 0usize;
         for program in &mut programs {
