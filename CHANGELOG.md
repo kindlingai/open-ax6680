@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.1.0 (2026-12-29)
+
+
+### Features
+
+* add axmodel LZ77 patcher, ax-sim, ax-prof SVG profiler, and 36B AX_ENGINE_Init ([5e51a83](https://github.com/kindlingai/open-ax6680/commit/5e51a8387c9e6f4011e7b860e79d80c4d860d596))
+* **ax-tinyc:** add an assembly format and generate table-coded matmuls ([#2](https://github.com/kindlingai/open-ax6680/issues/2)) ([96aeb35](https://github.com/kindlingai/open-ax6680/commit/96aeb35375ffe99d501d38ffd0692733c4f4dfb1))
+* compile W4A8 matmuls and simulate kernel timing ([#1](https://github.com/kindlingai/open-ax6680/issues/1)) ([d1e9ae2](https://github.com/kindlingai/open-ax6680/commit/d1e9ae21587f7fb4a706cda7a94ec8d9e88d8da2))
+* initial ax-tinyc assembler/patcher and ax-bench runtime harness ([2b4bf3e](https://github.com/kindlingai/open-ax6680/commit/2b4bf3e55e7a1401b9a83b3098472029f1379bdf))
