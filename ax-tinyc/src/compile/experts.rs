@@ -36,6 +36,9 @@ pub struct Experts {
     pub inner: u32,
     pub format: Format,
     pub codes: Option<CodeTable>,
+    /// Weight bytes that one DRAM load can get for more than one product. Larger loads have a
+    /// lower total time, but the products must wait longer for their weights.
+    pub load_bytes: u32,
 }
 
 /// An expert, or the part of a shared expert that one core calculates.
@@ -198,6 +201,7 @@ impl Experts {
                     keep: Some(Keep::Segment),
                     output: None,
                     weight_bytes,
+                    load_bytes: self.load_bytes,
                 })
             };
             let from = places("gate_up", x, 2 * weights)?;

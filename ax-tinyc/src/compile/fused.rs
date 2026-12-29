@@ -268,6 +268,7 @@ impl Fused {
                         .then(|| pointers(module, &stage.output))
                         .transpose()?,
                     weight_bytes: u32::MAX,
+                    load_bytes: 0,
                 };
                 if !stored && places.keep.is_none() {
                     return Err(format!(

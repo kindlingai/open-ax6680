@@ -126,6 +126,7 @@ fn experts(cores: u32, experts: u32, shared: u32, format: Format) -> Result<Modu
         inner: 512,
         format,
         codes: None,
+        load_bytes: 1 << 17,
     };
     kernel.module()
 }

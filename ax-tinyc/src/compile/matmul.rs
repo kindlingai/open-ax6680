@@ -155,6 +155,8 @@ pub(super) struct Places {
     pub output: Option<ArgumentPointers>,
     /// Bytes of OCM for the weights that the units use and load.
     pub weight_bytes: u32,
+    /// One load gets the weights of as many products as fit in these bytes, but at least one.
+    pub load_bytes: u32,
 }
 
 /// How long the results of a matmul stay in OCM.
@@ -509,17 +511,24 @@ impl MatMul {
             partials.push(kernel.tensor(partial_bytes)?);
         }
         let weight_bytes = places.weight_bytes.min(kernel.free_bytes());
-        let banks = self.banks(kernel, products, weight_bytes)?;
+        let joined = self.joined_products(products, places.load_bytes);
+        let banks = self.banks(kernel, products, joined, weight_bytes)?;
 
         for product in 0..products {
             let bank = &banks[product as usize % banks.len()];
             let index = 2 * first_tile + product;
-            self.load_weights(kernel, weights, index, bank);
+            let starts_load = product % joined == 0;
+            if starts_load {
+                self.load_weights(kernel, weights, (index, joined), bank);
+            }
             if let (Some(table), Some(codes)) = (&table, bank.codes) {
                 self.look_up(kernel, table, codes, bank.weights, index);
             }
             if let (Some(scales), Some(tensors)) = (scales, &bank.scales) {
-                self.load_scales(kernel, scales, index, tensors);
+                if starts_load {
+                    self.load_scales(kernel, scales, (index, joined), tensors.loaded);
+                }
+                self.arrange_scales(kernel, index, tensors);
             }
             let result = results[product as usize / 2];
             let address = result.address + product % 2 * job_bytes;
@@ -651,11 +660,72 @@ impl MatMul {
         sizes
     }
 
+    /// Bytes that a load gets from the weight argument for one product.
+    fn product_bytes(&self) -> u32 {
+        JOB_OUTPUTS * self.argument_row_bytes()
+    }
+
+    /// Bytes of the scale argument for one product.
+    fn product_scale_bytes(&self) -> u32 {
+        let row = |scales| Self::scale_row_bytes(scales, self.scale_inputs());
+        JOB_OUTPUTS * self.format.scales().map_or(0, row)
+    }
+
+    /// Products that have their weights in one load.
+    fn joined_products(&self, products: u32, load_bytes: u32) -> u32 {
+        let mut joined = 1;
+        while products.is_multiple_of(2 * joined) && 2 * joined * self.product_bytes() <= load_bytes
+        {
+            joined *= 2;
+        }
+        joined
+    }
+
     /// Tensors for the weights of `products`, or of as many as fit. Later products use them
-    /// again.
-    fn banks(&self, kernel: &mut Kernel, products: u32, free: u32) -> Result<Vec<Bank>, String> {
+    /// again. Each group of `joined` banks has one tensor for each load.
+    fn banks(
+        &self,
+        kernel: &mut Kernel,
+        products: u32,
+        joined: u32,
+        free: u32,
+    ) -> Result<Vec<Bank>, String> {
+        let bank_sizes = self.bank_sizes();
+        // The tensors that loads write are next to each other in a group.
+        let scales_at = 1 + usize::from(self.codes.is_some());
+        let is_loaded = |index| match index {
+            0 => self.codes.is_none(),
+            1 if self.codes.is_some() => true,
+            _ => index == scales_at,
+        };
+        let mut sizes = Vec::new();
+        for (index, &size) in bank_sizes.iter().enumerate() {
+            match is_loaded(index) {
+                true => sizes.push(size * joined),
+                false => sizes.extend((0..joined).map(|_| size)),
+            }
+        }
+        let mut groups = Vec::new();
+        for group in kernel.groups_that_fit(&sizes, products / joined, free)? {
+            let mut tensors = group.into_iter();
+            let mut members = vec![Vec::new(); joined as usize];
+            for (index, &size) in bank_sizes.iter().enumerate() {
+                let mut shared = None;
+                for (member, position) in members.iter_mut().zip(0..) {
+                    let tensor: Tensor = match (is_loaded(index), shared) {
+                        (true, Some(tensor)) => tensor,
+                        _ => tensors.next().ok_or("a group has too few tensors")?,
+                    };
+                    shared = Some(tensor);
+                    let offset = if is_loaded(index) { position * size } else { 0 };
+                    let address = tensor.address + offset;
+                    member.push(Tensor { address, ..tensor });
+                }
+            }
+            groups.extend(members);
+        }
         let mut banks = Vec::new();
-        for group in kernel.groups_that_fit(&self.bank_sizes(), products, free)? {
+        for group in groups {
             let mut tensors = group.into_iter();
             let mut next = || tensors.next().ok_or("a bank has too few tensors");
             let weights = next()?;
@@ -683,9 +753,30 @@ impl MatMul {
         Ok(banks)
     }
 
-    /// Load the group scales of one product, and put those of each pass in the order of the
-    /// CONV units.
-    fn load_scales(&self, kernel: &mut Kernel, from: Placed, index: u32, tensors: &BankScales) {
+    /// Load the group scales of `count` products.
+    fn load_scales(
+        &self,
+        kernel: &mut Kernel,
+        from: Placed,
+        (index, count): (u32, u32),
+        loaded: Tensor,
+    ) {
+        let bytes = self.product_scale_bytes();
+        let load = Job::Load {
+            from: from.address(),
+            offset: Some(from.offset.id),
+            after: None,
+            source: View::line(index * bytes, count * bytes),
+            to: Write {
+                tensor: loaded.id,
+                view: View::line(loaded.address, count * bytes),
+            },
+        };
+        kernel.push(pick(&SDMA_UNITS, index / count), load);
+    }
+
+    /// Put the group scales of each pass of one product in the order of the CONV units.
+    fn arrange_scales(&self, kernel: &mut Kernel, index: u32, tensors: &BankScales) {
         /// Outputs that are next to each other in one beat after the transpose.
         const NEXT_OUTPUTS: u32 = 16;
         let Some(scales) = self.format.scales() else {
@@ -693,19 +784,6 @@ impl MatMul {
         };
         let loaded = tensors.loaded;
         let stride = Self::scale_row_bytes(scales, self.scale_inputs());
-        let bytes = JOB_OUTPUTS * stride;
-        let load = Job::Load {
-            from: from.address(),
-            offset: Some(from.offset.id),
-            after: None,
-            source: View::line(index * bytes, bytes),
-            to: Write {
-                tensor: loaded.id,
-                view: View::line(loaded.address, bytes),
-            },
-        };
-        kernel.push(pick(&SDMA_UNITS, index), load);
-
         let passes = self.passes();
         for (pass, (&(start, inputs), step)) in passes.iter().zip(&tensors.passes).enumerate() {
             let unit = pick(&DAU_UNITS, index * passes.len() as u32 + pass as u32);
@@ -805,13 +883,21 @@ impl MatMul {
         Ok(input)
     }
 
-    fn load_weights(&self, kernel: &mut Kernel, weights: Placed, index: u32, bank: &Bank) {
+    /// Load the weights of `count` products, or their codes.
+    fn load_weights(
+        &self,
+        kernel: &mut Kernel,
+        weights: Placed,
+        (index, count): (u32, u32),
+        bank: &Bank,
+    ) {
         let row = self.argument_row_bytes();
-        let bytes = JOB_OUTPUTS * row;
+        let start = index * self.product_bytes();
+        let rows = count * JOB_OUTPUTS;
         let (source, to) = match bank.codes {
             Some(codes) => {
-                let view = View::rows(codes.address, row, self.code_stride(), JOB_OUTPUTS);
-                let source = View::rows(index * bytes, row, row, JOB_OUTPUTS);
+                let view = View::rows(codes.address, row, self.code_stride(), rows);
+                let source = View::rows(start, row, row, rows);
                 (
                     source,
                     Write {
@@ -821,9 +907,9 @@ impl MatMul {
                 )
             }
             None => {
-                let view = View::line(bank.weights.address, bytes);
+                let view = View::line(bank.weights.address, rows * row);
                 let tensor = bank.weights.id;
-                (View::line(index * bytes, bytes), Write { tensor, view })
+                (View::line(start, rows * row), Write { tensor, view })
             }
         };
         let load = Job::Load {
@@ -833,7 +919,7 @@ impl MatMul {
             source,
             to,
         };
-        kernel.push(pick(&SDMA_UNITS, index), load);
+        kernel.push(pick(&SDMA_UNITS, index / count), load);
     }
 
     /// Replace the codes of one product with weights. Two TENG units share the rows.
