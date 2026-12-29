@@ -4,7 +4,9 @@
 //! needs. It converts to and from text, and to and from an `.axmodel`, without loss.
 
 mod container;
+mod flow;
 mod inst;
+mod link;
 mod read;
 mod text;
 mod write;
@@ -15,6 +17,7 @@ use std::ops::Range;
 
 pub use container::{pointer_names, CORE_SHARED_MEMORY, PARAMS};
 pub use inst::{parse_inst, print_inst};
+pub use link::{parse_link, print_link, AddressHalf, Channel, ChipAddress, Link, LinkStatement};
 pub use read::read_axmodel;
 pub use text::{parse, print};
 pub use write::write_axmodel;
@@ -82,6 +85,13 @@ pub struct SharedRegion {
     pub name: String,
     pub bytes: u64,
     pub kind: u8,
+}
+
+/// Constant data that has its own DRAM pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedData {
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 /// A value that the assembler calculates for the immediate field of an instruction.
@@ -187,7 +197,12 @@ pub struct Module {
     pub outputs: Vec<Argument>,
     pub shared: Vec<SharedRegion>,
     pub constants: Vec<u8>,
+    /// Constants other than `params`, by name.
+    pub fixed: Vec<FixedData>,
+    /// Order of the DRAM pointers, if it is not the usual one.
+    pub pointers: Option<Vec<String>>,
     pub cores: Vec<Core>,
+    pub link: Option<Link>,
 }
 
 /// DRAM pointers of an argument: its data, and the byte offset in it.

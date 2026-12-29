@@ -1,7 +1,7 @@
 //! Assembles a module to an `.axmodel`.
 
-use super::container::{self, CoreCode, ProgramSpan};
-use super::{Code, Copy, Core, Module, Statement, Symbol, LINE_BYTES};
+use super::container::{self, CoreCode, LinkCode, ProgramSpan, CORE_SHARED_MEMORY};
+use super::{link, Code, Copy, Core, Link, Module, Statement, Symbol, LINE_BYTES};
 use crate::axmodel::{compressed_crc, crc32_mpeg2, extend_history};
 use crate::isa::{Decoded, Inst};
 use crate::lz;
@@ -244,6 +244,27 @@ fn assemble_core(core: &Core) -> Result<CoreCode, String> {
     Ok(CoreCode { words, programs })
 }
 
+fn assemble_link(module: &Module, link: &Link) -> Result<LinkCode, String> {
+    if !module.shared.iter().any(|r| r.name == CORE_SHARED_MEMORY) {
+        return Err(format!(
+            "NeuLink needs the shared region {CORE_SHARED_MEMORY}"
+        ));
+    }
+    link::assemble(link)
+}
+
+/// An order of the pointers must have the same names as the usual order.
+fn check_pointers(module: &Module) -> Result<(), String> {
+    let mut names = container::pointer_names(module);
+    let mut usual = container::usual_pointer_names(module);
+    names.sort_unstable();
+    usual.sort_unstable();
+    if names != usual {
+        return Err(format!("the pointers are {names:?}, not {usual:?}"));
+    }
+    Ok(())
+}
+
 pub fn write_axmodel(module: &Module) -> Result<Vec<u8>, String> {
     let mut cores = Vec::new();
     for (index, core) in module.cores.iter().enumerate() {
@@ -252,5 +273,8 @@ pub fn write_axmodel(module: &Module) -> Result<Vec<u8>, String> {
     if cores.is_empty() {
         return Err("the kernel has no cores".into());
     }
-    Ok(container::axmodel(module, &cores))
+    check_pointers(module)?;
+    let link = module.link.as_ref().map(|link| assemble_link(module, link));
+    let link = link.transpose()?;
+    Ok(container::axmodel(module, &cores, link.as_ref()))
 }

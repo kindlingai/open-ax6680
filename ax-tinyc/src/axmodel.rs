@@ -238,6 +238,17 @@ pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> 
     Ok(cores)
 }
 
+/// Root field of the NeuLink programs. A kernel for one chip does not have it.
+pub(crate) const LINK_FIELD: usize = 8;
+
+/// A kernel has programs that send data to other chips.
+pub fn has_link_programs(axmodel: &[u8]) -> Result<bool, String> {
+    let span = find_dot_neu_span(axmodel)?;
+    let fb = &axmodel[span.offset..span.offset + span.len];
+    let root = fb_u32(fb, 0)? as usize;
+    Ok(fb_field(fb, root, LINK_FIELD)?.is_some())
+}
+
 /// Instruction DMA registers of the dispatcher (`eu == 0`).
 pub(crate) mod idma {
     pub const START: u8 = 0x0;

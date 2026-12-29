@@ -50,6 +50,7 @@ impl UnitKind {
                 ("in2", ReadOcm),
                 ("core", Core),
                 ("output", WriteOcm),
+                ("output1", WriteOcm),
             ],
             Self::Sdma => &[
                 ("source", ReadSystem),

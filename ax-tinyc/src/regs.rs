@@ -46,6 +46,8 @@ registers! {
         FIFO3_LINES_M1 = 0x4a,
         FIFO4_ADDRESS = 0x4c,
         FIFO4_LINES_M1 = 0x4d,
+        FIFO5_ADDRESS = 0x4f,
+        FIFO5_LINES_M1 = 0x50,
         DOORBELL = 0x52,
     }
     /// A stream that moves data between OCM and its unit.
@@ -150,6 +152,47 @@ registers! {
         IN_BEATS_M1 = 0x11,
         OUT_BEATS_M1 = 0x12,
     }
+    /// The engine of a NeuLink channel. It reads one or two tensors and writes one.
+    link {
+        START = 0x0,
+        OP = 0x1,
+        SOURCE_LINE_BYTES_M1 = 0x3,
+        SOURCE_BASE_LO = 0x4,
+        SOURCE_BASE_HI = 0x5,
+        SOURCE_ADDRESS = 0x6,
+        SOURCE_STRIDE0 = 0x7,
+        SOURCE_STRIDE1 = 0x8,
+        SOURCE_STRIDE2 = 0x9,
+        SOURCE_STRIDE3 = 0xa,
+        SOURCE_COUNT0_M1 = 0xb,
+        SOURCE_COUNT1_M1 = 0xc,
+        SOURCE_COUNT2_M1 = 0xd,
+        SOURCE_COUNT3_M1 = 0xe,
+        ADDEND_LINE_BYTES_M1 = 0x11,
+        ADDEND_BASE_LO = 0x12,
+        ADDEND_BASE_HI = 0x13,
+        ADDEND_ADDRESS = 0x14,
+        ADDEND_STRIDE0 = 0x15,
+        ADDEND_STRIDE1 = 0x16,
+        ADDEND_STRIDE2 = 0x17,
+        ADDEND_STRIDE3 = 0x18,
+        ADDEND_COUNT0_M1 = 0x19,
+        ADDEND_COUNT1_M1 = 0x1a,
+        ADDEND_COUNT2_M1 = 0x1b,
+        ADDEND_COUNT3_M1 = 0x1c,
+        TARGET_LINE_BYTES_M1 = 0x1f,
+        TARGET_BASE_LO = 0x20,
+        TARGET_BASE_HI = 0x21,
+        TARGET_ADDRESS = 0x22,
+        TARGET_STRIDE0 = 0x23,
+        TARGET_STRIDE1 = 0x24,
+        TARGET_STRIDE2 = 0x25,
+        TARGET_STRIDE3 = 0x26,
+        TARGET_COUNT0_M1 = 0x27,
+        TARGET_COUNT1_M1 = 0x28,
+        TARGET_COUNT2_M1 = 0x29,
+        TARGET_COUNT3_M1 = 0x2a,
+    }
 }
 
 /// The registers that an instruction can write. An instruction in a stream writes the
@@ -161,6 +204,7 @@ pub enum Space {
     OcmDma,
     SystemDma,
     Core(UnitKind),
+    Link,
 }
 
 impl Space {
@@ -182,6 +226,7 @@ impl Space {
             Self::Core(UnitKind::Teng) => teng_core::NAMES,
             Self::Core(UnitKind::Sdma) => sdma_core::NAMES,
             Self::Core(UnitKind::Dau) => dau_core::NAMES,
+            Self::Link => link::NAMES,
         }
     }
 

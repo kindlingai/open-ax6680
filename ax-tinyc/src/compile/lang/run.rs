@@ -3,7 +3,7 @@
 use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ElementType, Module};
-use crate::compile::fused::{exchange, shared_regions};
+use crate::compile::fused::{exchange, exchange_registers, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
 use crate::compile::schedule::schedule;
@@ -133,8 +133,11 @@ impl Source {
             ocm: OCM_START..OCM_END,
             inputs: header.inputs,
             outputs: header.outputs,
-            shared: shared_regions(cores),
+            shared: shared_regions(exchange_registers(cores)),
             constants: data.copied().collect(),
+            fixed: Vec::new(),
+            pointers: None,
+            link: None,
             cores: Vec::new(),
         };
         let definitions = parse_definitions(definitions)?;

@@ -7,7 +7,7 @@ use super::unit::{
     core_job, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD,
     SLOTS, UNITS,
 };
-use ax_tinyc::axmodel::{core_programs, find_core_streams};
+use ax_tinyc::axmodel::{core_programs, find_core_streams, has_link_programs};
 use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
 use ax_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
@@ -279,6 +279,9 @@ struct Engine<'a> {
 
 /// Predict the time of an `.axmodel` kernel.
 pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
+    if has_link_programs(axmodel)? {
+        return Err("a kernel with NeuLink programs has no timing model".to_string());
+    }
     let mut cores = Vec::new();
     for core in find_core_streams(axmodel)? {
         let mut sources = Vec::new();

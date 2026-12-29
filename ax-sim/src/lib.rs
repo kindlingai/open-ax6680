@@ -10,6 +10,7 @@
 //!
 //! `timing` predicts the time of a compiled kernel from its instruction streams.
 
+pub mod link;
 pub mod timing;
 
 /// Decode an IEEE-style FP8 E4M3FN byte (bias 7, no inf) to f32.

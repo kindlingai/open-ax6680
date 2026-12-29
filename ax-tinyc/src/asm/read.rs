@@ -1,15 +1,18 @@
 //! Disassembles an `.axmodel` to a module.
 
-use super::container::{pointer_names, NEU_TENSOR, PARAMS};
+use super::container::{usual_pointer_names, CORE_SHARED_MEMORY, NEU_TENSOR, PARAMS};
+use super::flow::{jump_target, resident_chunks, Flow};
+use super::link::{Channel, Link};
 use super::{
-    Argument, Code, Copy, Core, ElementType, Module, Program, SharedRegion, Statement, StreamCode,
-    Symbol, LINE_BYTES, LINE_INSTS,
+    Argument, Code, Copy, Core, ElementType, FixedData, Module, Program, SharedRegion, Statement,
+    StreamCode, Symbol, LINE_BYTES, LINE_INSTS,
 };
 use crate::axmodel::{
-    fb_field, fb_follow, fb_tables, fb_u32, find_dot_neu_span, load_chunks, read_varint,
-    skip_pb_field, Chunk,
+    fb_field, fb_follow, fb_tables, fb_u32, find_dot_neu_span, has_link_programs, read_varint,
+    skip_pb_field, Chunk, LINK_FIELD,
 };
 use crate::isa::{AddType, Decoded, EuId, Inst};
+use crate::link::LinkInst;
 use crate::regs::{dispatcher, unit};
 use crate::unit::UnitKind;
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,20 +213,24 @@ impl CoreReader {
         Ok((sections, of_chunk))
     }
 
-    fn program(&mut self, words: &[u8], vnpu: u8, insts: &[Inst]) -> Result<(), String> {
-        let decoded: Result<Vec<Decoded>, String> = insts.iter().map(|i| i.decode()).collect();
-        let decoded = decoded?;
-        let chunks = load_chunks(words, &decoded)?;
-        let next = successors(&decoded)?;
-        let resident = resident_chunks(&decoded, &next, &chunks);
-        let (mut sections, of_chunk) = self.sections(&chunks)?;
+    fn program(
+        &mut self,
+        vnpu: u8,
+        insts: &[Inst],
+        flow: &Flow,
+        resident: &[BTreeSet<usize>],
+    ) -> Result<(), String> {
+        let Flow {
+            decoded, chunks, ..
+        } = flow;
+        let (mut sections, of_chunk) = self.sections(chunks)?;
         let mut statements: Vec<Statement> = insts.iter().map(|&i| i.into()).collect();
-        name_targets(&mut statements, &decoded)?;
+        name_targets(&mut statements, decoded)?;
 
         let mut idma = BTreeMap::new();
         let mut gprs = BTreeMap::new();
         let mut fifos: BTreeMap<(u8, u8), Fifo> = BTreeMap::new();
-        let mut copies = of_chunk.iter().zip(&chunks);
+        let mut copies = of_chunk.iter().zip(chunks);
         for (at, inst) in decoded.iter().enumerate() {
             match *inst {
                 Decoded::Ldi { eu: 0, addr, .. } => {
@@ -332,184 +339,6 @@ impl CoreReader {
     }
 }
 
-/// Target of an instruction that jumps by a constant distance.
-fn jump_target(at: usize, inst: &Decoded) -> Result<Option<usize>, String> {
-    let (forward, imm) = match *inst {
-        Decoded::BranchZ { imm, .. } => (true, imm),
-        Decoded::Jump {
-            proc_addr_type: false,
-            inc_dec,
-            imm,
-            ..
-        } => (inc_dec, imm),
-        _ => return Ok(None),
-    };
-    let target = if forward {
-        at.checked_add(imm as usize)
-    } else {
-        at.checked_sub(imm as usize)
-    };
-    target
-        .map(Some)
-        .ok_or_else(|| format!("instruction {at} jumps out of the program"))
-}
-
-/// The instructions that can come after each instruction. Only padding can follow the exit.
-fn successors(decoded: &[Decoded]) -> Result<Vec<Vec<usize>>, String> {
-    let end = decoded.iter().rposition(|d| matches!(d, Decoded::Exit));
-    let end = end.ok_or("the program has no exit")?;
-    if decoded[end..]
-        .iter()
-        .skip(1)
-        .any(|d| !matches!(d, Decoded::Nop))
-    {
-        return Err("the program continues after its exit".into());
-    }
-    let mut all = Vec::new();
-    for (at, inst) in decoded[..=end].iter().enumerate() {
-        let mut next = Vec::new();
-        next.extend(jump_target(at, inst)?);
-        match inst {
-            Decoded::Exit
-            | Decoded::Jump {
-                proc_addr_type: false,
-                ..
-            } => {}
-            // A register selects one of the jumps that follow.
-            Decoded::Jump { .. } => {
-                let table = decoded[at + 1..].iter();
-                let entries = table.take_while(|d| matches!(d, Decoded::Jump { .. }));
-                next.extend((1..=entries.count()).map(|i| at + i));
-            }
-            _ => next.push(at + 1),
-        }
-        if next.iter().any(|&n| n > end) {
-            return Err(format!("instruction {at} jumps out of the program"));
-        }
-        all.push(next);
-    }
-    all.resize(decoded.len(), Vec::new());
-    Ok(all)
-}
-
-/// What a program knows about the value of a general register.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Known {
-    Value(u32),
-    NotZero,
-}
-
-type Registers = BTreeMap<u8, Known>;
-
-/// The values to follow: 0 and the constants of the program. The number of states is finite,
-/// because other values that are not 0 become `NotZero`.
-fn constants(decoded: &[Decoded]) -> BTreeSet<u32> {
-    let mut constants = BTreeSet::from([0]);
-    for inst in decoded {
-        if let Decoded::Add { imm, .. } = inst {
-            constants.insert(*imm);
-        }
-    }
-    constants
-}
-
-/// The registers when the program goes from `at` to `to`. `None` if it cannot go there.
-fn follow(
-    registers: &Registers,
-    constants: &BTreeSet<u32>,
-    at: usize,
-    inst: &Decoded,
-    to: usize,
-) -> Option<Registers> {
-    let mut after = registers.clone();
-    match *inst {
-        Decoded::BranchZ { gpr, .. } => {
-            let zero = to != at + 1;
-            let known = registers.get(&gpr);
-            if known.is_some_and(|k| (*k == Known::Value(0)) != zero) {
-                return None;
-            }
-            let new = if zero {
-                Known::Value(0)
-            } else {
-                Known::NotZero
-            };
-            after.entry(gpr).or_insert(new);
-        }
-        Decoded::Add {
-            kind, gpr_x, imm, ..
-        } => {
-            let value = match (kind, after.remove(&gpr_x)) {
-                (0, _) => Some(imm),
-                (1, Some(Known::Value(old))) => Some(old.wrapping_add(imm)),
-                _ => None,
-            };
-            if let Some(value) = value {
-                let known = if constants.contains(&value) {
-                    Known::Value(value)
-                } else {
-                    Known::NotZero
-                };
-                after.insert(gpr_x, known);
-            }
-        }
-        Decoded::Ldm {
-            gpr_start,
-            count_m1,
-            ..
-        } => after.retain(|gpr, _| !(gpr_start..=gpr_start + count_m1).contains(gpr)),
-        _ => {}
-    }
-    Some(after)
-}
-
-/// The copies whose code can be in OCM at each instruction. A copy replaces those that it
-/// overlaps. For an instruction that never executes, all copies are possible.
-fn resident_chunks(
-    decoded: &[Decoded],
-    next: &[Vec<usize>],
-    chunks: &[Chunk],
-) -> Vec<BTreeSet<usize>> {
-    let mut states: BTreeMap<(usize, Registers), BTreeSet<usize>> = BTreeMap::new();
-    let constants = constants(decoded);
-    let start = (0, Registers::new());
-    states.insert(start.clone(), BTreeSet::new());
-    let mut work = vec![start];
-    while let Some((at, registers)) = work.pop() {
-        let mut after = states[&(at, registers.clone())].clone();
-        if let Some(index) = chunks.iter().position(|c| c.start_inst == at) {
-            let new = &chunks[index];
-            after.retain(|&old| {
-                let old = &chunks[old];
-                old.dst + old.raw.len() <= new.dst || new.dst + new.raw.len() <= old.dst
-            });
-            after.insert(index);
-        }
-        for &to in &next[at] {
-            let Some(registers) = follow(&registers, &constants, at, &decoded[at], to) else {
-                continue;
-            };
-            let state = (to, registers);
-            let new = !states.contains_key(&state);
-            let resident = states.entry(state.clone()).or_default();
-            let before = resident.len();
-            resident.extend(&after);
-            if new || resident.len() != before {
-                work.push(state);
-            }
-        }
-    }
-    let mut resident = vec![None::<BTreeSet<usize>>; next.len()];
-    for ((at, _), chunks) in states {
-        resident[at].get_or_insert_default().extend(chunks);
-    }
-    let all = || (0..chunks.len()).collect();
-    resident
-        .into_iter()
-        .map(|r| r.unwrap_or_else(all))
-        .collect()
-}
-
 /// Give a label to each jump target, in the order of the program.
 fn name_targets(statements: &mut [Statement], decoded: &[Decoded]) -> Result<(), String> {
     let mut targets = BTreeMap::new();
@@ -530,7 +359,7 @@ fn name_targets(statements: &mut [Statement], decoded: &[Decoded]) -> Result<(),
 
 /// 0 for the address register of a FIFO, 1 for its length.
 fn is_fifo(addr: u8) -> Option<u8> {
-    (unit::FIFO0_ADDRESS..=unit::FIFO4_LINES_M1)
+    (unit::FIFO0_ADDRESS..=unit::FIFO5_LINES_M1)
         .contains(&addr)
         .then(|| (addr - unit::FIFO0_ADDRESS) % 3)
 }
@@ -608,14 +437,56 @@ fn read_core(fb: &[u8], table: usize) -> Result<Core, String> {
         spans.push((offset, bytes, vnpu));
     }
     spans.sort_unstable();
-    let mut reader = CoreReader::default();
+    let mut programs = Vec::new();
+    let mut flows = Vec::new();
     for (offset, bytes, vnpu) in spans {
         let program = words.get(offset..offset + bytes);
-        let program = program.ok_or("a dispatcher program is out of bounds")?;
-        let result = reader.program(words, vnpu, &decode(program));
+        let insts = decode(program.ok_or("a dispatcher program is out of bounds")?);
+        let flow = Flow::new(words, &insts);
+        flows.push(flow.map_err(|e| format!("program {vnpu}: {e}"))?);
+        programs.push((vnpu, insts));
+    }
+    let resident = resident_chunks(&flows);
+    let mut reader = CoreReader::default();
+    for (index, (vnpu, insts)) in programs.iter().enumerate() {
+        let result = reader.program(*vnpu, insts, &flows[index], &resident[index]);
         result.map_err(|e| format!("program {vnpu}: {e}"))?;
     }
     Ok(reader.core)
+}
+
+fn read_link(fb: &[u8], table: usize) -> Result<Link, String> {
+    let code = fb_tables(fb, fb_follow(fb, table, 1)?)?;
+    let code = only(code, "NeuLink")?;
+    let pointer = only(fb_tables(fb, fb_follow(fb, code, 1)?)?, "NeuLink pointer")?;
+    let name = fb_string(fb, pointer, 0)?;
+    if name != CORE_SHARED_MEMORY {
+        return Err(format!("unexpected NeuLink pointer {name}"));
+    }
+    let base = fb_number32(fb, pointer, 1)? * 2;
+    let microcode = fb_follow(fb, code, 0)?;
+    let at = fb_follow(fb, microcode, 1)?;
+    let len = fb_u32(fb, at)? as usize * 8;
+    let words = fb
+        .get(at + 4..at + 4 + len)
+        .ok_or("NeuLink microcode is out of bounds")?;
+    let mut channels = Vec::new();
+    for program in fb_tables(fb, fb_follow(fb, microcode, 0)?)? {
+        let id = fb_number(fb, program, 0, 1)? as u8;
+        let bytes = fb_number32(fb, program, 1)? as usize;
+        let offset = fb_number32(fb, program, 2)? as usize;
+        let program = words.get(offset..offset + bytes);
+        let program = program.ok_or("a NeuLink program is out of bounds")?;
+        let mut insts = Vec::new();
+        for inst in decode(program) {
+            insts.push(LinkInst::decode(inst.0)?.into());
+        }
+        channels.push(Channel { id, insts });
+    }
+    Ok(Link {
+        sync_base: u8::try_from(base).map_err(|_| "incorrect NeuLink pointer")?,
+        channels,
+    })
 }
 
 /// Check that a list of the container agrees with the one that the writer makes.
@@ -680,12 +551,15 @@ pub fn read_axmodel(axmodel: &[u8]) -> Result<Module, String> {
         });
     }
     let mut constants = Vec::new();
+    let mut fixed = Vec::new();
     for constant in fb_tables(fb, fb_follow(fb, root, 6)?)? {
         let name = fb_string(fb, constant, 1)?;
-        if name != PARAMS || !constants.is_empty() {
-            return Err(format!("unexpected constant {name}"));
+        let bytes = fb_bytes(fb, constant, 0)?.to_vec();
+        if name == PARAMS {
+            constants.extend(bytes);
+        } else {
+            fixed.push(FixedData { name, bytes });
         }
-        constants.extend(fb_bytes(fb, constant, 0)?);
     }
 
     let mut module = Module {
@@ -695,9 +569,12 @@ pub fn read_axmodel(axmodel: &[u8]) -> Result<Module, String> {
         outputs,
         shared,
         constants,
+        fixed,
+        pointers: None,
         cores: Vec::new(),
+        link: None,
     };
-    let expected = pointer_names(&module);
+    let usual = usual_pointer_names(&module);
     for (index, core) in fb_tables(fb, fb_follow(fb, root, 7)?)?
         .into_iter()
         .enumerate()
@@ -706,7 +583,11 @@ pub fn read_axmodel(axmodel: &[u8]) -> Result<Module, String> {
         for pointer in fb_tables(fb, fb_follow(fb, core, 2)?)? {
             names.push(fb_string(fb, pointer, 0)?);
         }
-        check_names("the DRAM pointers", &names, &expected)?;
+        let order = (names != usual).then_some(names);
+        if index > 0 && order != module.pointers {
+            return Err("the cores have different DRAM pointers".into());
+        }
+        module.pointers = order;
         let ocm = fb_follow(fb, core, 1)?;
         let start = fb_number32(fb, ocm, 1)?;
         let range = start..start + fb_number32(fb, ocm, 0)?;
@@ -716,6 +597,9 @@ pub fn read_axmodel(axmodel: &[u8]) -> Result<Module, String> {
         module.ocm = range;
         let core = read_core(fb, core).map_err(|e| format!("core {index}: {e}"))?;
         module.cores.push(core);
+    }
+    if has_link_programs(axmodel)? {
+        module.link = Some(read_link(fb, fb_follow(fb, root, LINK_FIELD)?)?);
     }
     Ok(module)
 }

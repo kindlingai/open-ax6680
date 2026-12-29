@@ -83,19 +83,30 @@ pub struct Fused {
 /// has one register for each TENG and SDMA unit, and `SDMA1` is the last of them.
 const SHARED_REGISTERS: u32 = 6;
 const EXCHANGE_REGISTER: u32 = 5;
-/// The vendor compiler reserves the registers of four cores in all kernels with these bytes.
-const SHARED_REGISTER_BYTES: u64 = 2 * 4 * SHARED_REGISTERS as u64;
+/// The vendor compiler reserves the registers of four cores in all kernels that use them.
+const RESERVED_REGISTERS: u32 = 4 * SHARED_REGISTERS;
+const SHARED_REGISTER_BYTES: u64 = 2;
+
+/// Sync registers that a kernel for `cores` cores declares.
+pub(super) fn exchange_registers(cores: u32) -> u32 {
+    if cores > 1 {
+        RESERVED_REGISTERS
+    } else {
+        0
+    }
+}
 
 /// Memory that each kernel of the vendor compiler declares.
-pub(super) fn shared_regions(cores: u32) -> Vec<SharedRegion> {
+pub(super) fn shared_regions(sync_registers: u32) -> Vec<SharedRegion> {
     let region = |name: &str, bytes, kind| SharedRegion {
         name: name.into(),
         bytes,
         kind,
     };
     let mut regions = vec![region("shmem", 6 << 20, 2)];
-    if cores > 1 {
-        regions.push(region(CORE_SHARED_MEMORY, SHARED_REGISTER_BYTES, 3));
+    if sync_registers > 0 {
+        let bytes = SHARED_REGISTER_BYTES * u64::from(sync_registers);
+        regions.push(region(CORE_SHARED_MEMORY, bytes, 3));
     }
     regions
 }
@@ -133,9 +144,12 @@ impl Fused {
             ocm: OCM_START..OCM_END,
             inputs: Vec::new(),
             outputs: Vec::new(),
-            shared: shared_regions(cores),
+            shared: shared_regions(exchange_registers(cores)),
             constants: Vec::new(),
+            fixed: Vec::new(),
+            pointers: None,
             cores: Vec::new(),
+            link: None,
         };
         let mut produced: HashMap<&str, Argument> = HashMap::new();
         let mut constants: HashMap<Vec<u8>, u32> = HashMap::new();

@@ -29,8 +29,11 @@ impl Echo {
             ocm: OCM_START..OCM_END,
             inputs: vec![argument("bell")],
             outputs: vec![argument("answer")],
-            shared: shared_regions(1),
+            shared: shared_regions(0),
             constants: Vec::new(),
+            fixed: Vec::new(),
+            pointers: None,
+            link: None,
             cores: Vec::new(),
         };
         let mut kernel = Kernel::default();
