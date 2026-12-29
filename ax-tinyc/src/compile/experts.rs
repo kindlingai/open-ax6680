@@ -20,17 +20,33 @@ const SCALES: u32 = 2;
 
 /// Experts that run in one launch. The arguments of expert `i` are `gate_up{i}`, `down{i}`,
 /// `gate_up_scales{i}` and `down_scales{i}`. The first half of the `gate_up` outputs is the gate.
-/// `scales` is `[experts, 2, 16]`, and only the first of the 16 elements is used.
+/// `scales` is `[experts + shared, 2, 16]`, and only the first of the 16 elements is used.
+///
+/// All cores work on a shared expert. Each core has `inner / cores` of its inner channels, and
+/// `i` in the names of the arguments is `{expert}_{core}`. Shared experts are after the others.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Experts {
     pub cores: u32,
+    /// Experts that run on one core each.
     pub experts: u32,
+    pub shared: u32,
     /// Channels of the input and of the output.
     pub hidden: u32,
     /// Channels between the gate and the output.
     pub inner: u32,
     pub format: Format,
     pub codes: Option<CodeTable>,
+}
+
+/// An expert, or the part of a shared expert that one core calculates.
+struct Part {
+    /// Identifies the arguments.
+    name: String,
+    core: u32,
+    /// Index in the scales.
+    slot: u32,
+    gate_up: MatMul,
+    down: MatMul,
 }
 
 impl Experts {
@@ -45,18 +61,34 @@ impl Experts {
         }
     }
 
-    fn gate_up(&self) -> MatMul {
-        self.matmul(self.hidden, 2 * self.inner)
+    fn part(&self, name: String, core: u32, slot: u32, inner: u32) -> Part {
+        Part {
+            name,
+            core,
+            slot,
+            gate_up: self.matmul(self.hidden, 2 * inner),
+            down: self.matmul(inner, self.hidden),
+        }
     }
 
-    fn down(&self) -> MatMul {
-        self.matmul(self.inner, self.hidden)
+    fn parts(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for expert in 0..self.experts {
+            let core = expert % self.cores;
+            parts.push(self.part(expert.to_string(), core, expert, self.inner));
+        }
+        for expert in self.experts..self.experts + self.shared {
+            for core in 0..self.cores {
+                let name = format!("{expert}_{core}");
+                parts.push(self.part(name, core, expert, self.inner / self.cores));
+            }
+        }
+        parts
     }
 
     fn check(&self) -> Result<(), String> {
-        self.gate_up().check()?;
-        self.down().check()?;
-        if !self.gate_up().has_scales() || self.format.output() != ElementType::BF16 {
+        let all = self.matmul(self.hidden, self.hidden);
+        if !all.has_scales() || self.format.output() != ElementType::BF16 {
             return Err("experts need a format with group scales and BF16 results".into());
         }
         if self.cores != 1 && self.cores != 4 {
@@ -65,8 +97,15 @@ impl Experts {
                 self.cores
             ));
         }
-        if self.experts < self.cores {
+        if self.experts < self.cores && self.shared == 0 {
             return Err("each core needs an expert".into());
+        }
+        if self.shared > 0 && !self.inner.is_multiple_of(self.cores) {
+            return Err("the cores cannot divide the inner channels of a shared expert".into());
+        }
+        for part in self.parts() {
+            part.gate_up.check()?;
+            part.down.check()?;
         }
         if !self
             .hidden
@@ -78,27 +117,26 @@ impl Experts {
     }
 
     fn header(&self) -> Result<Module, String> {
-        let (gate_up, down) = (self.gate_up(), self.down());
         let bf16 = |name: &str, shape| Argument {
             name: name.into(),
             element: ElementType::BF16,
             shape,
         };
-        let scales = vec![self.experts, SCALES, BEAT_BYTES / BF16_BYTES];
-        let mut inputs = vec![gate_up.input_argument("x"), bf16("scales", scales)];
-        for expert in 0..self.experts {
-            for (matmul, name) in [(gate_up, "gate_up"), (down, "down")] {
-                inputs.push(matmul.weights_argument(&format!("{name}{expert}")));
-                let scales = matmul.scales_argument(&format!("{name}_scales{expert}"));
+        let slots = self.experts + self.shared;
+        let scales = vec![slots, SCALES, BEAT_BYTES / BF16_BYTES];
+        let mut inputs = vec![bf16("x", vec![1, self.hidden]), bf16("scales", scales)];
+        for part in self.parts() {
+            for (matmul, name) in [(part.gate_up, "gate_up"), (part.down, "down")] {
+                inputs.push(matmul.weights_argument(&format!("{name}{}", part.name)));
+                let scales = matmul.scales_argument(&format!("{name}_scales{}", part.name));
                 inputs.push(scales.ok_or("the format has no scales")?);
             }
         }
-        let mut outputs = vec![down.output_argument("y")];
+        let mut outputs = vec![bf16("y", vec![1, self.hidden])];
         if self.cores > 1 {
             outputs.push(bf16("sums", vec![self.cores, self.hidden]));
         }
-        // Both matmuls have the same constants. The table for SiLU is after them.
-        let mut constants = gate_up.constants();
+        let mut constants = self.constants();
         constants.extend(silu_table());
         Ok(Module {
             name: "experts".into(),
@@ -109,6 +147,11 @@ impl Experts {
             constants,
             cores: Vec::new(),
         })
+    }
+
+    /// The constants of all matmuls. The table for SiLU is after them.
+    fn constants(&self) -> Vec<u8> {
+        self.matmul(self.hidden, self.hidden).constants()
     }
 
     pub fn module(&self) -> Result<Module, String> {
@@ -124,31 +167,31 @@ impl Experts {
 
     fn lower(&self, kernel: &mut Kernel, module: &Module, core: u32) -> Result<(), String> {
         kernel.next_segment();
-        let gate_up = self.gate_up();
         let constants = module.pointer(PARAMS)?;
         let x = place(kernel, SDMA_UNITS[1], pointers(module, "x")?)?;
-        let x = gate_up.load_input(kernel, x, ONE_ROW, None, false)?;
-        let table_at = gate_up.constants().len() as u32;
+        let all = self.matmul(self.hidden, self.hidden);
+        let x = all.load_input(kernel, x, ONE_ROW, None, false)?;
+        let table_at = self.constants().len() as u32;
         let table = load_silu_table(kernel, constants, table_at)?;
         let scales = self.load_scales(kernel, module)?;
 
-        let experts: Vec<u32> = (core..self.experts).step_by(self.cores as usize).collect();
-        // The experts have equal parts of OCM. A part has space for both matmuls and the other
-        // data.
-        let part = kernel.free_bytes() / experts.len() as u32;
+        let mut parts = self.parts();
+        parts.retain(|part| part.core == core);
+        // The weights and the other data of the parts have equal shares of OCM.
+        let share = kernel.free_bytes() / parts.len() as u32;
         let results = (2 * 2 * self.inner + 2 * self.inner + 2 * self.hidden) * BF16_BYTES;
-        let weights = part.saturating_sub(results) / 3;
+        let weights = share.saturating_sub(results) / 3;
         let mut sum: Option<Tensor> = None;
-        for (index, &expert) in experts.iter().enumerate() {
+        for (index, part) in parts.iter().enumerate() {
             let scale = |which| {
-                let address = scales.address + (expert * SCALES + which) * BEAT_BYTES;
+                let address = scales.address + (part.slot * SCALES + which) * BEAT_BYTES;
                 read(scales, View::line(address, BF16_BYTES))
             };
             let places = |name: &str, input, weight_bytes| -> Result<Places, String> {
                 Ok(Places {
                     input: Input::Ocm(input),
-                    weights: pointers(module, &format!("{name}{expert}"))?,
-                    scales: Some(pointers(module, &format!("{name}_scales{expert}"))?),
+                    weights: pointers(module, &format!("{name}{}", part.name))?,
+                    scales: Some(pointers(module, &format!("{name}_scales{}", part.name))?),
                     constants: Some(constants),
                     constants_at: 0,
                     activation: None,
@@ -158,12 +201,12 @@ impl Experts {
                 })
             };
             let from = places("gate_up", x, 2 * weights)?;
-            let factors = gate_up.lower(kernel, &from, ONE_ROW, 0)?;
+            let factors = part.gate_up.lower(kernel, &from, ONE_ROW, 0)?;
             let gate = SiluGate {
                 input: factors.output.ok_or("the factors are not in OCM")?,
                 scale: Some(scale(0)),
                 rows: ONE_ROW,
-                width: self.inner,
+                width: part.down.inputs,
                 table: table.clone(),
                 unit: index as u32,
                 keep: Some(Keep::Segment),
@@ -171,7 +214,7 @@ impl Experts {
             };
             let gated = gate.lower(kernel)?.ok_or("the products are not in OCM")?;
             let from = places("down", gated, weights)?;
-            let result = self.down().lower(kernel, &from, ONE_ROW, 0)?;
+            let result = part.down.lower(kernel, &from, ONE_ROW, 0)?;
             let result = result.output.ok_or("the results are not in OCM")?;
             let whole = |tensor: Tensor| self.part_of(tensor, 0, self.hidden);
             let next = kernel.tensor(self.hidden * BF16_BYTES)?;
@@ -209,7 +252,7 @@ impl Experts {
     }
 
     fn load_scales(&self, kernel: &mut Kernel, module: &Module) -> Result<Tensor, String> {
-        let bytes = self.experts * SCALES * BEAT_BYTES;
+        let bytes = (self.experts + self.shared) * SCALES * BEAT_BYTES;
         let from = place(kernel, SDMA_UNITS[0], pointers(module, "scales")?)?;
         let scales = kernel.tensor(bytes)?;
         let load = Job::Load {
