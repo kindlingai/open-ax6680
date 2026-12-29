@@ -39,45 +39,47 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
-  pick-mac:
-    # Picks one of our own Macs when one is idle. A pull request from a fork
-    # always uses a GitHub Mac, because our Macs must not run code from forks.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
-    with:
-      runner-prefix: gha-orchard-macos-arm64-
-      preferred: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
-      fallback: macos-latest
-    secrets:
-      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
-      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
-
   build:
     name: build (${{ matrix.target }})
-    needs: pick-mac
-    # Pull requests from forks skip pick-mac.
-    if: ${{ !cancelled() }}
-    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-mac.outputs.runs-on || '"macos-latest"') || matrix.os }}
+    # Our own runners build pushes and our own pull requests, so that a release
+    # does not wait for a GitHub runner. A pull request from a fork uses GitHub
+    # runners, because our machines must not run code from forks.
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.ours || matrix.fork) }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            ext: ""
+          - target: x86_64-unknown-linux-gnu
+            ours: '{"group": "build-pool", "labels": ["cpu", "x64", "lg"]}'
+            fork: '"ubuntu-latest"'
+            build: zigbuild
+            glibc: ".2.28"
+            native: true
             archive: tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            ours: '{"group": "build-pool", "labels": ["cpu", "x64", "lg"]}'
+            fork: '"ubuntu-latest"'
+            build: zigbuild
+            glibc: ".2.28"
+            native: false
             archive: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ""
+          - target: aarch64-apple-darwin
+            ours: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
+            fork: '"macos-latest"'
+            build: build
+            native: true
             archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - target: x86_64-pc-windows-gnu
+            ours: '{"group": "build-pool", "labels": ["cpu", "x64", "lg"]}'
+            fork: '"ubuntu-latest"'
+            build: zigbuild
             ext: ".exe"
+            native: false
             archive: zip
+    env:
+      # A pod gets at least 4 CPUs, but shows all the cores of its host.
+      CARGO_BUILD_JOBS: 4
 
     steps:
       - uses: actions/checkout@v4
@@ -86,45 +88,71 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Our Linux runners have both tools.
+      - id: zig
+        if: matrix.build == 'zigbuild'
+        run: |
+          if ! command -v cargo-zigbuild || ! command -v zig; then
+            echo install=true >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.zig.outputs.install == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - if: steps.zig.outputs.install == 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
       - name: Run unit tests
+        if: matrix.native
         run: cargo test --locked --workspace --target ${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --locked --workspace --release --target ${{ matrix.target }}
+        run: cargo ${{ matrix.build }} --locked --workspace --release --target ${{ matrix.target }}${{ matrix.glibc }}
 
       - name: Package the crates
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo package --locked --workspace
 
-      - name: Package (unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
+      - name: Package the binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp LICENSE dist/
-          cp "target/${{ matrix.target }}/release/ax-bench${{ matrix.ext }}" dist/
-          cp "target/${{ matrix.target }}/release/ax-prof${{ matrix.ext }}" dist/
-          cp "target/${{ matrix.target }}/release/ax-sim${{ matrix.ext }}" dist/
-          cp "target/${{ matrix.target }}/release/ax-tinyc${{ matrix.ext }}" dist/
-          tar -czf "open-ax8860-${{ matrix.target }}.tar.gz" -C dist .
-
-      - name: Package (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item LICENSE dist/
-          Copy-Item "target/${{ matrix.target }}/release/ax-bench${{ matrix.ext }}" dist/
-          Copy-Item "target/${{ matrix.target }}/release/ax-prof${{ matrix.ext }}" dist/
-          Copy-Item "target/${{ matrix.target }}/release/ax-sim${{ matrix.ext }}" dist/
-          Copy-Item "target/${{ matrix.target }}/release/ax-tinyc${{ matrix.ext }}" dist/
-          Compress-Archive -Path dist/* -DestinationPath "open-ax8860-${{ matrix.target }}.zip"
+          for tool in ax-bench ax-prof ax-sim ax-tinyc; do
+            cp "target/$TARGET/release/$tool$EXT" dist/
+          done
+          case "$ARCHIVE" in
+            tar.gz) tar -czf "open-ax8860-$TARGET.tar.gz" -C dist . ;;
+            zip) python3 -m zipfile -c "open-ax8860-$TARGET.zip" dist/* ;;
+          esac
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: open-ax8860-${{ matrix.target }}
           path: open-ax8860-${{ matrix.target }}.${{ matrix.archive }}
+
+  # Runs the tests on the systems that we have no runners for. A release does not
+  # wait for this job.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --workspace
 
   release:
     name: publish release
