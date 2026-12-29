@@ -4,7 +4,7 @@ use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind,
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ElementType, Module};
 use crate::compile::fused::{exchange, shared_regions};
-use crate::compile::kernel::{Kernel, TensorId, OCM_END, OCM_START};
+use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
 use crate::compile::schedule::schedule;
 use crate::isa::EuId;
@@ -140,6 +140,8 @@ pub(super) struct Machine<'a> {
     exchanges: u16,
     /// The last exchange of this segment. Loads of outputs wait for it.
     pub exchanged: Option<TensorId>,
+    /// Tensors with data from an output that a core loaded after an exchange.
+    pub agreed: HashSet<TensorId>,
     /// Outputs that this segment has stored.
     pub stored: HashSet<usize>,
 }
@@ -239,6 +241,7 @@ impl<'a> Machine<'a> {
             groups: HashMap::new(),
             exchanges: 0,
             exchanged: None,
+            agreed: HashSet::new(),
             stored: HashSet::new(),
         }
     }
@@ -351,6 +354,7 @@ impl<'a> Machine<'a> {
                 self.header.cores = Some(count);
                 Ok(())
             }
+            StmtKind::Repeat { times, flag } => self.repeat(times, flag),
             StmtKind::Const {
                 name,
                 function,
@@ -580,6 +584,9 @@ impl<'a> Machine<'a> {
     }
 
     fn segment(&mut self, body: &[Stmt]) -> Result<()> {
+        if self.kernel.repeat().is_some() {
+            return Err("all segments must be before the repeat".into());
+        }
         if self.module.is_none() {
             return Ok(());
         }
@@ -592,6 +599,34 @@ impl<'a> Machine<'a> {
         let result = self.inner_block(body);
         self.in_segment = false;
         result
+    }
+
+    fn repeat(&mut self, times: &Expr, flag: &Expr) -> Result<()> {
+        if self.module.is_none() {
+            return Ok(());
+        }
+        let times = self.eval(times)?.size()?;
+        if times == 0 || i32::try_from(times).is_err() {
+            return Err(format!("{times} is not a valid number of iterations"));
+        }
+        let flag = self.eval(flag)?.tensor()?;
+        let is_word = flag.element == Element::Whole(ElementType::S32);
+        if !is_word || flag.shape().iter().any(|&n| n != 1) || !flag.start_bits.is_multiple_of(32) {
+            return Err("the flag must be one s32 element, such as state[0]".into());
+        }
+        let tensor = flag.ocm()?;
+        // If a core stops alone, the other cores wait for it without end.
+        if self.exchanges > 0 && !self.agreed.contains(&tensor) {
+            let text = "all cores must have the same flag: one core stores it in an output, and \
+                        each core loads it after an exchange";
+            return Err(text.into());
+        }
+        if self.kernel.repeat().is_some() {
+            return Err("a kernel has only one repeat".into());
+        }
+        let run = (flag.start_bits / 8) as u32;
+        self.kernel.set_repeat(Repeat { times, run });
+        Ok(())
     }
 
     fn exchange(&mut self) -> Result<()> {

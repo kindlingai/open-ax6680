@@ -14,7 +14,7 @@ use crate::regs::{
     conv_core as conv_regs, dau_core, dispatcher, sdma_core as sdma_regs, teng_core, unit,
 };
 use crate::unit::UnitKind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Streams of a unit, in the order of `UnitKind::streams`.
@@ -218,6 +218,11 @@ impl Scheduler {
             Job::Function(function) => self.function(eu, function),
             Job::Arrange(arrange) => self.arrange(eu, arrange),
             Job::Exchange(exchange) => {
+                if exchange.after_all {
+                    let units = self.units.iter().filter(|(_, unit)| unit.writes_done > 0);
+                    let jobs = units.map(|(&eu, unit)| (eu, unit.writes_done)).collect();
+                    self.wait_for_all(eu, SDMA_TARGET, jobs)?;
+                }
                 self.stream(eu, SDMA_TARGET).exchange(exchange);
                 self.post_write(eu, SDMA_TARGET, exchange.done)?;
                 Ok(())
@@ -674,7 +679,7 @@ struct ProgramCode<'a> {
     vnpu: u8,
     segments: Vec<&'a [Code]>,
     /// Runs before all other work of the core.
-    first: Option<Inst>,
+    first: Vec<Inst>,
     /// Runs before the first streams start.
     before_streams: Option<Inst>,
     repeat: Option<Repeat>,
@@ -719,7 +724,7 @@ fn program(code: &ProgramCode) -> Program {
     const WAIT_UNITS: u8 = 2;
     // Both programs of a core must have the same number of barriers.
     let mut statements: Vec<Statement> = vec![Inst::wait_idle(WAIT_IDMA).into()];
-    statements.extend(code.first.map(Statement::from));
+    statements.extend(code.first.iter().map(|&inst| Statement::from(inst)));
     if let (COMPUTE, Some(repeat)) = (code.vnpu, code.repeat) {
         let set = Inst::add(AddType::SetImm, LEFT_GPR, 0, repeat.times as i32);
         statements.push(set.into());
@@ -831,11 +836,11 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
     const SHARED_SYNC_GPR: u8 = 3;
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
-    let mut shared_register = None;
+    let mut shared_registers = BTreeSet::new();
     for (index, jobs) in kernel.segments().iter().enumerate() {
         for (eu, job) in jobs {
             if let Job::Exchange(exchange) = job {
-                shared_register = Some(exchange.register);
+                shared_registers.insert(exchange.register);
             }
             scheduler.job(*eu, job)?;
         }
@@ -854,9 +859,6 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             0,
         )
     };
-    if kernel.repeat.is_some() && shared_register.is_some() {
-        return Err("a kernel with exchanges between cores cannot repeat".into());
-    }
     let mut counters = Vec::new();
     for &eu in scheduler.units.keys() {
         counters.push(sync_reg(eu)?);
@@ -867,17 +869,17 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
         program(&ProgramCode {
             vnpu: COMPUTE,
             segments: segments.iter().map(|s| s.compute.as_slice()).collect(),
-            first: shared_register.map(clear),
+            first: shared_registers.into_iter().map(clear).collect(),
             before_streams: None,
-            repeat: kernel.repeat,
+            repeat: kernel.repeat(),
             counters: &counters,
         }),
         program(&ProgramCode {
             vnpu: IO,
             segments: segments.iter().map(|s| s.io.as_slice()).collect(),
-            first: None,
+            first: Vec::new(),
             before_streams: Some(traffic),
-            repeat: kernel.repeat,
+            repeat: kernel.repeat(),
             counters: &counters,
         }),
     ];

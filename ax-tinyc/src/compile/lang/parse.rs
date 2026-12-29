@@ -114,6 +114,11 @@ pub enum StmtKind {
     Let(String, Expr),
     Assert(Expr, String),
     Cores(Expr),
+    /// Run all segments again, up to `times` times, while the first element of `flag` is not 0.
+    Repeat {
+        times: Expr,
+        flag: Expr,
+    },
     /// A constant in DRAM that a function of the language makes.
     Const {
         name: String,
@@ -510,6 +515,14 @@ impl Parser {
                 }
             }
             "cores" => StmtKind::Cores(self.binary(0)?),
+            "repeat" => {
+                let times = self.binary(0)?;
+                if !self.take_word("while") {
+                    return self.unexpected("while");
+                }
+                let flag = self.unary()?;
+                StmtKind::Repeat { times, flag }
+            }
             "const" => {
                 let name = self.name()?;
                 self.expect("=")?;

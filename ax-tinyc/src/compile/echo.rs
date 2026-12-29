@@ -55,7 +55,7 @@ impl Echo {
             target: View::line(0, BEAT_BYTES),
         };
         kernel.push(store_unit, store);
-        kernel.repeat = Some(Repeat {
+        kernel.set_repeat(Repeat {
             times: self.times,
             run: data.address,
         });

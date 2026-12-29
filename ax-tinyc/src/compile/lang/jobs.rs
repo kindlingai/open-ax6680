@@ -183,6 +183,9 @@ impl Machine<'_> {
             to: write(&to, view)?,
         };
         self.kernel.push(unit, job);
+        if is_output && self.exchanged.is_some() {
+            self.agreed.insert(to.ocm()?);
+        }
         Ok(to)
     }
 

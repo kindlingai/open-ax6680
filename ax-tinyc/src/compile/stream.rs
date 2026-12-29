@@ -97,6 +97,10 @@ impl Stream {
     pub fn exchange(&mut self, exchange: &Exchange) {
         let key = Cached::SharedSync(exchange.base);
         let base = self.load_cached(key, exchange.base * 8, 1);
+        if let Some(register) = exchange.clear {
+            let clear = Inst::sync(0, SyncOp::SHARED_GROUP, register, base, 0, 0, false, 0);
+            self.insts.push(clear);
+        }
         let registers = std::iter::once(&exchange.register).chain(&exchange.other_registers);
         for (index, &register) in registers.enumerate() {
             let wait = u8::from(index > 0);

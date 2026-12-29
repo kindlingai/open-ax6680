@@ -323,6 +323,8 @@ pub(super) fn exchange(
         other_registers: others.map(register).collect(),
         count,
         done,
+        clear: None,
+        after_all: false,
     };
     kernel.push(SDMA_UNITS[0], Job::Exchange(exchange));
     Ok(done)

@@ -1,0 +1,35 @@
+# Stays on the device. Each core copies its part of `bell` to `answer` again and again. The
+# kernel stops when the first element of `bell` is 0, or after `times` iterations.
+kernel echo
+
+param n_cores = 4 in [1, 4]
+param times = 1000 in 1..=2147483647
+
+cores n_cores
+input bell s32[n_cores, 8]
+output answer s32[n_cores, 8]
+if cores > 1 {
+    output flag s32[8]
+}
+
+if cores == 1 {
+    segment {
+        keep data = load bell[0, :]
+        answer[0, :] = store data
+    }
+    repeat times while data[0]
+} else {
+    # All cores must stop after the same iteration, so core 0 reads the flag for all of them.
+    segment {
+        keep data = load bell[core, :]
+        if core == 0 {
+            flag[:] = store data
+        }
+    }
+    segment {
+        exchange
+        keep run = load flag
+        answer[core, :] = store data
+    }
+    repeat times while run[0]
+}
