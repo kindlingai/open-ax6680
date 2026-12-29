@@ -6,3 +6,7 @@ members = ["ax-tinyc", "ax-bench", "ax-sim", "ax-prof"]
 version = "0.1.0"
 license = "MIT"
 repository = "https://github.com/kindlingai/open-ax6680"
+readme = "README.md"
+
+[workspace.dependencies]
+open-ax6680-tinyc = { path = "ax-tinyc", version = "0.1.0" }

@@ -3,8 +3,9 @@ name = "open-ax6680-prof"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 edition = "2021"
-publish = false
+description = "NPU use reports, timelines and .axmodel instruction counts for AX8860P"
 
 [lib]
 name = "ax_prof"
@@ -14,4 +15,4 @@ name = "ax-prof"
 path = "src/main.rs"
 
 [dependencies]
-open-ax6680-tinyc = { path = "../ax-tinyc" }
+open-ax6680-tinyc.workspace = true
