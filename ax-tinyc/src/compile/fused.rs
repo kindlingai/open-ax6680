@@ -230,7 +230,8 @@ impl Fused {
         let (mut module, constants) = self.header()?;
         for core in 0..self.cores()? {
             let kernel = self.lower(&module, &constants, core)?;
-            module.cores.push(schedule(&kernel)?);
+            let core = schedule(&module, &kernel)?;
+            module.cores.push(core);
         }
         Ok(module)
     }

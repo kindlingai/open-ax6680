@@ -62,7 +62,8 @@ impl Echo {
             times: self.times,
             run: data.address,
         });
-        module.cores.push(schedule(&kernel)?);
+        let core = schedule(&module, &kernel)?;
+        module.cores.push(core);
         Ok(module)
     }
 }

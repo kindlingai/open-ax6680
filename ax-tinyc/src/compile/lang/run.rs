@@ -151,7 +151,7 @@ impl Source {
             if machine.kernel.segments().is_empty() {
                 return Err("the kernel has no segment".into());
             }
-            let core = schedule(&machine.kernel)?;
+            let core = schedule(&module, &machine.kernel)?;
             module.cores.push(core);
         }
         Ok(module)

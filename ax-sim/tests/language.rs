@@ -235,3 +235,23 @@ fn a_vector_operand_can_have_one_element_for_each_row() {
         assert!(error.contains("an operand is"), "{factor}: {error}");
     }
 }
+
+#[test]
+fn microcode_does_not_replace_the_pointers_of_many_inputs() {
+    let source = "kernel k
+for i in 0..200 {
+    input x[i] u8[1024]
+}
+output y u8[1024]
+segment {
+    last = load x[199]
+    y[:] = store last
+}
+";
+    let module = Source::parse(source).expect("a source");
+    let mut module = module.module(&[]).expect("a module");
+    write_axmodel(&module).expect("a kernel");
+    module.cores[0].code[0].ocm[0] = 0x800;
+    let error = write_axmodel(&module).expect_err("an overlap");
+    assert!(error.contains("DRAM pointers"), "{error}");
+}
