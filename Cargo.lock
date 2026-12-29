@@ -36,28 +36,28 @@ dependencies = [
 
 [[package]]
 name = "open-ax8860-bench"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "open-ax8860-prof"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "open-ax8860-tinyc",
 ]
 
 [[package]]
 name = "open-ax8860-sim"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "open-ax8860-tinyc",
 ]
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flatbuffers",
 ]
