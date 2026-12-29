@@ -139,6 +139,9 @@ for g in 0..context / part {
                 for h in 0..in_group {
                     let own_rows = h * batch..+batch
                     powers[own_rows, :] = teng.exp2(exp2, scores[own_rows, :], exp_scale) on teng[h % 4]
+                }
+                for h in 0..in_group {
+                    let own_rows = h * batch..+batch
                     shares[own_rows, :] = teng.mul(powers[own_rows, :], seen) on teng[h % 4]
                 }
                 for c in 0..channels / 128 {
