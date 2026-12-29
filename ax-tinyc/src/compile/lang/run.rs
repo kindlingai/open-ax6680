@@ -8,7 +8,9 @@ use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
 use crate::compile::schedule::schedule;
 use crate::isa::EuId;
+use crate::kernels::LIBRARY;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -37,6 +39,31 @@ pub struct Param {
 pub struct Source {
     name: String,
     statements: Vec<Stmt>,
+    /// Statements of the included files.
+    files: Files,
+}
+
+type Files = HashMap<String, Vec<Stmt>>;
+
+/// Add the files that the statements include. `read` gives the text of a file.
+fn include(
+    files: &mut Files,
+    statements: &[Stmt],
+    read: &dyn Fn(&str) -> Result<String>,
+) -> Result<()> {
+    for statement in statements {
+        let StmtKind::Include(name) = &statement.kind else {
+            continue;
+        };
+        if files.contains_key(name) {
+            continue;
+        }
+        let text = read(name).map_err(|e| format!("line {}: {e}", statement.line))?;
+        let (_, statements) = parse(&text, false).map_err(|e| format!("{name}: {e}"))?;
+        files.insert(name.clone(), statements.clone());
+        include(files, &statements, read)?;
+    }
+    Ok(())
 }
 
 /// Declarations that do not depend on the core.
@@ -50,14 +77,38 @@ struct Header {
 }
 
 impl Source {
+    /// Parse a kernel. It can include only the files in `kernels::LIBRARY`.
     pub fn parse(source: &str) -> Result<Self> {
-        let (name, statements) = parse(source)?;
-        Ok(Self { name, statements })
+        Self::with_files(source, &|name| {
+            let file = LIBRARY.iter().find(|(file, _)| *file == name);
+            let (_, text) = file.ok_or_else(|| format!("no file has the name {name}"))?;
+            Ok(text.to_string())
+        })
+    }
+
+    /// Read a kernel. The files that it includes are in the same directory.
+    pub fn read(path: &Path) -> Result<Self> {
+        let read = |path: &Path| {
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let directory = path.parent().ok_or("the path has no file name")?;
+        Self::with_files(&read(path)?, &|name| read(&directory.join(name)))
+    }
+
+    fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
+        let (name, statements) = parse(source, true)?;
+        let mut files = Files::new();
+        include(&mut files, &statements, read)?;
+        Ok(Self {
+            name,
+            statements,
+            files,
+        })
     }
 
     fn header(&self, definitions: &[&str]) -> Result<Header> {
         let definitions = parse_definitions(definitions)?;
-        let mut machine = Machine::new(&definitions, None, 0, Header::default());
+        let mut machine = Machine::new(&definitions, &self.files, None, 0, Header::default());
         machine.block(&self.statements)?;
         for name in definitions.keys() {
             if machine.header.params.iter().all(|p| p.name != *name) {
@@ -92,7 +143,7 @@ impl Source {
                 cores: Some(cores),
                 ..Header::default()
             };
-            let mut machine = Machine::new(&definitions, Some(&module), core, header);
+            let mut machine = Machine::new(&definitions, &self.files, Some(&module), core, header);
             machine.block(&self.statements)?;
             if machine.kernel.segments().is_empty() {
                 return Err("the kernel has no segment".into());
@@ -124,6 +175,7 @@ fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
 /// The statements of one core, while they run.
 pub(super) struct Machine<'a> {
     definitions: &'a HashMap<String, Value>,
+    files: &'a Files,
     /// None while the machine collects the header. Then segments do not run.
     pub module: Option<&'a Module>,
     core: u32,
@@ -132,6 +184,8 @@ pub(super) struct Machine<'a> {
     /// Names, from the outermost block to the innermost block.
     scopes: Vec<HashMap<String, Value>>,
     in_segment: bool,
+    /// The scope of the block that has the segment. None in a group that a segment runs.
+    segment_scope: Option<usize>,
     in_when: bool,
     /// Byte offsets of DRAM tensors that this segment has loaded.
     pub placed: HashMap<usize, Placed>,
@@ -225,18 +279,21 @@ fn call(name: &str, arguments: &[i64]) -> Result<i64> {
 impl<'a> Machine<'a> {
     fn new(
         definitions: &'a HashMap<String, Value>,
+        files: &'a Files,
         module: Option<&'a Module>,
         core: u32,
         header: Header,
     ) -> Self {
         Self {
             definitions,
+            files,
             module,
             core,
             header,
             kernel: Kernel::default(),
             scopes: vec![HashMap::new()],
             in_segment: false,
+            segment_scope: None,
             in_when: false,
             placed: HashMap::new(),
             turns: HashMap::new(),
@@ -265,14 +322,10 @@ impl<'a> Machine<'a> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
-    /// Define a name in the innermost block, or in the outermost block.
-    fn define(&mut self, name: &str, value: Value, everywhere: bool) -> Result<()> {
+    /// Define a name in one of the open blocks. The first is the outermost block.
+    fn define(&mut self, name: &str, value: Value, scope: usize) -> Result<()> {
         let builtin = ["core", "cores", "free"];
-        let scope = match everywhere {
-            true => self.scopes.first_mut(),
-            false => self.scopes.last_mut(),
-        };
-        let scope = scope.ok_or("no block is open")?;
+        let scope = self.scopes.get_mut(scope).ok_or("no block is open")?;
         let is_tensor = matches!(value, Value::Tensor(_));
         let replaces = scope.insert(name.into(), value);
         // Only a tensor can have a new value.
@@ -281,6 +334,20 @@ impl<'a> Machine<'a> {
             return Err(format!("the name {name} is in use"));
         }
         Ok(())
+    }
+
+    fn innermost(&self) -> usize {
+        self.scopes.len() - 1
+    }
+
+    /// The scope for the result of a job. A kept tensor is available in the block that has the
+    /// segment.
+    fn result_scope(&self, keep: bool) -> Result<usize> {
+        match (keep, self.segment_scope) {
+            (false, _) => Ok(self.innermost()),
+            (true, Some(scope)) => Ok(scope),
+            (true, None) => Err("a group in a segment cannot keep a tensor".into()),
+        }
     }
 
     fn block(&mut self, statements: &[Stmt]) -> Result<()> {
@@ -298,7 +365,11 @@ impl<'a> Machine<'a> {
 
     fn inner_block(&mut self, statements: &[Stmt]) -> Result<()> {
         self.scopes.push(HashMap::new());
+        let kept = self.kernel.kept_bytes();
         let result = self.block(statements);
+        if !self.in_segment {
+            self.kernel.release_kept(kept);
+        }
         self.scopes.pop();
         result
     }
@@ -341,7 +412,7 @@ impl<'a> Machine<'a> {
                 if let Value::Array(_) = value {
                     return Err("an array of tensors can have only one name".into());
                 }
-                self.define(name, value, false)
+                self.define(name, value, self.innermost())
             }
             StmtKind::Assert(test, text) => match self.eval(test)?.int()? {
                 0 => Err(text.clone()),
@@ -368,15 +439,9 @@ impl<'a> Machine<'a> {
                 index,
                 shape,
             } => self.argument(*input, name, index.as_ref(), shape),
-            StmtKind::Layout(name, shape) => {
-                let sizes = self.shape(shape)?;
-                let slice = Slice {
-                    place: Place::Layout,
-                    element: shape.element,
-                    start_bits: 0,
-                    dims: dense(shape.element, &sizes),
-                };
-                self.define(name, Value::Tensor(slice), true)
+            StmtKind::Include(name) => {
+                let files = self.files;
+                self.block(&files[name]).map_err(|e| format!("{name}: {e}"))
             }
             StmtKind::Segment { until, body } => self.segment(until.as_ref(), body),
             StmtKind::When { word, body } => self.when(word, body),
@@ -387,7 +452,7 @@ impl<'a> Machine<'a> {
                 for value in start..end {
                     self.scopes.push(HashMap::new());
                     let result = self
-                        .define(name, Value::Int(value), false)
+                        .define(name, Value::Int(value), self.innermost())
                         .and_then(|()| self.block(body));
                     self.scopes.pop();
                     result?;
@@ -415,11 +480,13 @@ impl<'a> Machine<'a> {
                         Value::Array(tensors.collect::<Result<_>>()?)
                     }
                 };
-                self.define(name, value, *keep)
+                let scope = self.result_scope(*keep)?;
+                self.define(name, value, scope)
             }
             StmtKind::Define { keep, name, value } => {
                 let result = self.job_result(value, *keep)?;
-                self.define(name, Value::Tensor(result), *keep)
+                let scope = self.result_scope(*keep)?;
+                self.define(name, Value::Tensor(result), scope)
             }
             StmtKind::Write { target, value } => {
                 let target = self.eval(target)?.tensor()?;
@@ -457,8 +524,14 @@ impl<'a> Machine<'a> {
             arguments.insert(name, self.eval(operand)?);
         }
         let outer = self.scopes.split_off(1);
+        let segment_scope = self.segment_scope.take();
         self.scopes.push(arguments);
+        let kept = self.kernel.kept_bytes();
         let result = self.block(&body);
+        if !self.in_segment {
+            self.kernel.release_kept(kept);
+        }
+        self.segment_scope = segment_scope;
         self.scopes.truncate(1);
         self.scopes.extend(outer);
         result.map_err(|e| format!("{e}, in {name}"))
@@ -508,7 +581,7 @@ impl<'a> Machine<'a> {
             value: number_text(&value)?,
             domain: text,
         });
-        self.define(name, value, true)
+        self.define(name, value, 0)
     }
 
     fn define_constant(&mut self, name: &str, function: &str, operands: &[Expr]) -> Result<()> {
@@ -531,7 +604,7 @@ impl<'a> Machine<'a> {
             start_bits: 0,
             dims: dense(element, &shape),
         };
-        self.define(name, Value::Tensor(slice), true)
+        self.define(name, Value::Tensor(slice), 0)
     }
 
     fn argument(
@@ -574,10 +647,10 @@ impl<'a> Machine<'a> {
             dims: dense(shape.element, &sizes),
         };
         let Some(index) = index else {
-            return self.define(name, Value::Tensor(slice), true);
+            return self.define(name, Value::Tensor(slice), 0);
         };
         if self.find(name).is_none() {
-            self.define(name, Value::Array(Vec::new()), true)?;
+            self.define(name, Value::Array(Vec::new()), 0)?;
         }
         let array = self
             .scopes
@@ -610,7 +683,9 @@ impl<'a> Machine<'a> {
         self.exchanged = None;
         self.stored.clear();
         let exchanges = self.exchanges;
+        self.segment_scope = Some(self.innermost());
         let result = self.inner_block(body);
+        self.segment_scope = None;
         self.in_segment = false;
         result?;
         if let Some(word) = until {
@@ -783,6 +858,15 @@ impl<'a> Machine<'a> {
             ExprKind::Index(value, items) => {
                 let value = self.eval(value)?;
                 self.index(value, items)
+            }
+            ExprKind::At(shape, address) => {
+                let sizes = self.shape(shape)?;
+                Ok(Value::Tensor(Slice {
+                    place: self.eval(address)?.tensor()?.pointer()?,
+                    element: shape.element,
+                    start_bits: 0,
+                    dims: dense(shape.element, &sizes),
+                }))
             }
             ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op)),
         }

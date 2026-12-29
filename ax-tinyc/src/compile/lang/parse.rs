@@ -70,6 +70,8 @@ pub enum ExprKind {
     /// The start and the length.
     Span(Box<Expr>, Box<Expr>),
     Index(Box<Expr>, Vec<Item>),
+    /// Data in DRAM, and the tensor in OCM with its address.
+    At(Type, Box<Expr>),
     /// A function of integers.
     Call(String, Vec<Expr>),
     /// The bytes of a tensor with this type.
@@ -82,8 +84,6 @@ pub enum ExprKind {
 pub struct Job {
     pub op: String,
     pub operands: Vec<Expr>,
-    /// The tensor in OCM with the address of the data in DRAM.
-    pub at: Option<Box<Expr>>,
     pub unit: Option<(String, Box<Expr>)>,
 }
 
@@ -133,8 +133,8 @@ pub enum StmtKind {
         index: Option<Expr>,
         shape: Type,
     },
-    /// The type of data at an address that the kernel loads.
-    Layout(String, Type),
+    /// Use the statements of another file.
+    Include(String),
     /// With `until`, the segment runs again until the first element of a tensor is not 0.
     Segment {
         until: Option<Expr>,
@@ -410,6 +410,14 @@ impl Parser {
             self.expect(")")?;
             return Ok(ExprKind::Bytes(shape));
         }
+        if self.is("[") && Element::NAMES.iter().any(|(n, _)| *n == name) {
+            self.at -= 1;
+            let shape = self.shape()?;
+            if !self.take_word("at") {
+                return self.unexpected("at");
+            }
+            return Ok(ExprKind::At(shape, Box::new(self.unary()?)));
+        }
         if self.is(".") {
             let op = self.path(name)?;
             self.expect("(")?;
@@ -431,10 +439,6 @@ impl Parser {
     }
 
     fn job(&mut self, op: String, operands: Vec<Expr>) -> Result<ExprKind> {
-        let at = match self.take_word("at") {
-            true => Some(Box::new(self.unary()?)),
-            false => None,
-        };
         let mut unit = None;
         if self.take_word("on") {
             let kind = self.name()?;
@@ -443,12 +447,7 @@ impl Parser {
             self.expect("]")?;
             unit = Some((kind, Box::new(index)));
         }
-        Ok(ExprKind::Job(Job {
-            op,
-            operands,
-            at,
-            unit,
-        }))
+        Ok(ExprKind::Job(Job { op, operands, unit }))
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>> {
@@ -570,10 +569,10 @@ impl Parser {
                     shape,
                 }
             }
-            "layout" => {
-                let name = self.name()?;
-                StmtKind::Layout(name, self.shape()?)
-            }
+            "include" => match self.next() {
+                Token::Text(name) => StmtKind::Include(name),
+                _ => return Err("expected the name of a file in quotes".into()),
+            },
             "segment" => {
                 let until = match self.take_word("until") {
                     true => Some(self.unary()?),
@@ -667,22 +666,25 @@ impl Parser {
     }
 }
 
-/// The name of the kernel and its statements.
-pub fn parse(source: &str) -> Result<(String, Vec<Stmt>)> {
+/// The statements of a file. A kernel starts with its name, and an included file does not.
+pub fn parse(source: &str, is_kernel: bool) -> Result<(String, Vec<Stmt>)> {
     let mut parser = Parser {
         tokens: tokens(source)?,
         at: 0,
     };
     let mut statements = Vec::new();
     let mut run = |parser: &mut Parser| {
-        while *parser.peek() == Token::Newline {
-            parser.at += 1;
+        let mut name = String::new();
+        if is_kernel {
+            while *parser.peek() == Token::Newline {
+                parser.at += 1;
+            }
+            if !parser.take_word("kernel") {
+                return parser.unexpected("kernel");
+            }
+            name = parser.name()?;
+            parser.end_line()?;
         }
-        if !parser.take_word("kernel") {
-            return parser.unexpected("kernel");
-        }
-        let name = parser.name()?;
-        parser.end_line()?;
         while *parser.peek() != Token::End {
             parser.stmt(&mut statements)?;
         }

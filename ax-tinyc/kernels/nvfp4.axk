@@ -1,0 +1,93 @@
+# Products with FP4 weights and an FP8 scale for each 16 weights.
+
+# out[0, outputs] = in[0, inputs] * w[outputs, inputs]. One load has the weights of `joined`
+# products of 128 outputs. The loads use `buffers` buffers in turn.
+def product(out, in, w, s, inputs, outputs, joined, buffers) {
+    let passes = inputs / 512
+    let products = outputs / 128
+    buffer weights[buffers] fp4[128 * joined, inputs]
+    buffer weight_scales[buffers] fp8[128 * joined, inputs / 16]
+    buffer turned[buffers * joined * passes] fp8[32, 128]
+    buffer params[buffers * joined * passes] u8[512 + 32 * 128]
+    buffer sums[buffers * joined] fp32[8, 128]
+    for load_at in 0..div_ceil(products, joined) {
+        let wb = weights[load_at % buffers]
+        let sb = weight_scales[load_at % buffers]
+        let here = min(joined, products - load_at * joined)
+        let rows = load_at * joined * 128..+here * 128
+        wb[..128 * here] = load w[rows] on sdma[1 - load_at % 2]
+        sb[..128 * here] = load s[rows] on sdma[1 - load_at % 2]
+        for j in 0..here {
+            let p = load_at * joined + j
+            let set = p % (buffers * joined)
+            for pass in 0..passes {
+                let at = set * passes + pass
+                turned[at][:] = dau.transpose(sb[128 * j..+128, 32 * pass..+32])
+                params[at][:] = dau.add_zeros(turned[at])
+                let xs = in[:, 512 * pass..+512]
+                let ws = wb[128 * j..+128, 512 * pass..+512]
+                if passes == 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == 0 {
+                    sums[set][:] = conv.nvfp4.first(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < passes - 1 {
+                    sums[set][:] = conv.nvfp4.middle(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == passes - 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4.last(xs, ws, params[at], sums[set]) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+}
+
+# out[0, size] = the sum of the rows, with one row from each core.
+def sum_cores(out, rows, size) {
+    buffer row[cores] bf16[1, size]
+    for c in 0..cores {
+        row[c][:] = load rows[c] on sdma[1 - c % 2]
+    }
+    buffer sum[cores] bf16[1, size]
+    for c in 1..cores {
+        if c == 1 {
+            sum[c][:] = teng.add(row[0], row[1]) on teng[0]
+        }
+        if c > 1 && c < cores - 1 {
+            sum[c][:] = teng.add(sum[c - 1], row[c]) on teng[0]
+        }
+        if c > 1 && c == cores - 1 {
+            out[:] = teng.add(sum[c - 1], row[c]) on teng[0]
+        }
+    }
+}
+
+# One row of outputs from a part of the input channels, in passes of 512 channels.
+def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
+    for p in 0..outputs / 128 {
+        let rows = 128 * p..+128
+        wb = load weights[rows, first..+inputs] on sdma[1 - p % 2]
+        sb = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
+        buffer sum fp32[8, 128]
+        for pass in 0..inputs / 512 {
+            turned = dau.transpose(sb[:, 32 * pass..+32])
+            params = dau.add_zeros(turned)
+            let xp = x_part[:, 512 * pass..+512]
+            let wp = wb[:, 512 * pass..+512]
+            if inputs == 512 {
+                into[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
+            } else {
+                if pass == 0 {
+                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < inputs / 512 - 1 {
+                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
+                }
+                if pass == inputs / 512 - 1 {
+                    into[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+}

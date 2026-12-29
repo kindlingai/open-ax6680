@@ -381,6 +381,15 @@ impl Kernel {
         Ok(())
     }
 
+    pub fn kept_bytes(&self) -> u32 {
+        self.kept
+    }
+
+    /// Let the next segments use the OCM of the tensors kept after `kept_bytes` gave `kept`.
+    pub fn release_kept(&mut self, kept: u32) {
+        self.kept = kept;
+    }
+
     /// A tensor that later segments can also use.
     pub fn kept_tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
         self.kept += bytes.next_multiple_of(BEAT_BYTES);

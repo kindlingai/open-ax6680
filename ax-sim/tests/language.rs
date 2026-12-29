@@ -91,7 +91,6 @@ cores 4
 input unused s32[8]
 output command s32[8]
 output addresses s32[1, 2]
-layout block bf16[4, 64]
 if core == 0 {
     segment until go[0] {
         keep go = load unused
@@ -105,9 +104,10 @@ segment {
 }
 when words[1] {
     segment {
-        a = load block[core, :] at table[0, :]
+        let block = bf16[4, 64] at table[0, :]
+        a = load block[core, :]
         b = teng.add(a, a)
-        block[core, :] = store b at table[0, :]
+        block[core, :] = store b
     }
 }
 repeat 100 while words[0]
@@ -121,20 +121,12 @@ fn commands_and_addresses_come_from_dram() {
     };
     build(COMMANDS).expect("a kernel");
     for (from, to, error) in [
+        ("] at table[0, :]", "]", "expected at"),
+        ("at table[0, :]", "at words", "two s32 elements"),
+        ("at table[0, :]", "at table", ""),
         (
-            "load block[core, :] at table[0, :]",
-            "load block[core, :]",
-            "the data has no address",
-        ),
-        (
-            "load command",
-            "load command at table[0, :]",
-            "only a layout can have an address",
-        ),
-        ("at table[0, :]\n        b", "at table\n        b", ""),
-        (
-            "    segment {\n        a =",
-            "    segment {\n        exchange\n        a =",
+            "    segment {\n        let",
+            "    segment {\n        exchange\n        let",
             "",
         ),
         ("when words[1]", "when table[0, :]", "one s32 element"),

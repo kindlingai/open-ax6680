@@ -19,6 +19,7 @@ param early = 1 in [0, 1]
 param routes = 0 in 0..=4096 step 128
 
 cores n_cores
+include "nvfp4.axk"
 input x bf16[1, streams * hidden]
 # Only the first of the 16 elements is used.
 input scales bf16[2, 16]
@@ -55,35 +56,6 @@ def load_up() {
             let rows = s * hidden + core * width + 128 * up_joined * p..+128 * up_joined
             up_w[s][into, :] = load up[rows, :] on sdma[1 - s % 2]
             up_s[s][into, :] = load up_scales[rows, :] on sdma[s % 2]
-        }
-    }
-}
-
-# One row of outputs from a part of the input channels, in passes of 512 channels.
-def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
-    for p in 0..outputs / 128 {
-        let rows = 128 * p..+128
-        wb = load weights[rows, first..+inputs] on sdma[1 - p % 2]
-        sb = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
-        buffer sum fp32[8, 128]
-        for pass in 0..inputs / 512 {
-            turned = dau.transpose(sb[:, 32 * pass..+32])
-            params = dau.add_zeros(turned)
-            let xp = x_part[:, 512 * pass..+512]
-            let wp = wb[:, 512 * pass..+512]
-            if inputs == 512 {
-                into[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
-            } else {
-                if pass == 0 {
-                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
-                }
-                if pass > 0 && pass < inputs / 512 - 1 {
-                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
-                }
-                if pass == inputs / 512 - 1 {
-                    into[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
-                }
-            }
         }
     }
 }
