@@ -7,6 +7,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("experts.axk", include_str!("../kernels/experts.axk")),
     ("matmul_nvfp4.axk", MATMUL_NVFP4),
     ("product_nvfp4.axk", PRODUCT_NVFP4),
+    ("recurrent_state_bf16.axk", RECURRENT_STATE_BF16),
     ("experts_nvfp4.axk", EXPERTS_NVFP4),
     ("expert_slots_nvfp4.axk", EXPERT_SLOTS_NVFP4),
     ("hyper_mix_nvfp4.axk", HYPER_MIX_NVFP4),
@@ -18,6 +19,8 @@ pub const LIBRARY: &[(&str, &str)] = &[
 pub const MATMUL_NVFP4: &str = include_str!("../kernels/matmul_nvfp4.axk");
 /// The same product for 8 rows or fewer, with a factor for each output.
 pub const PRODUCT_NVFP4: &str = include_str!("../kernels/product_nvfp4.axk");
+/// Products with the recurrent state of linear attention, and the update of the state.
+pub const RECURRENT_STATE_BF16: &str = include_str!("../kernels/recurrent_state_bf16.axk");
 /// The sums of gated experts, with different experts for each row. It must be in a resident block.
 pub const EXPERT_SLOTS_NVFP4: &str = include_str!("../kernels/expert_slots_nvfp4.axk");
 /// A gated block with its three products.

@@ -66,6 +66,10 @@ registers! {
         COUNT2_M1 = 0xb,
         COUNT3_M1 = 0xc,
         WRITE_MODE = 0xd,
+        ORDER0 = 0xe,
+        ORDER1 = 0xf,
+        ORDER2 = 0x10,
+        ORDER3 = 0x11,
     }
     /// A stream that moves data between DRAM or OCM and an SDMA unit.
     system_dma {

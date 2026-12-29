@@ -27,6 +27,9 @@ resident {
     run step_router = "hyper_step_nvfp4.axk" (n_cores, batch, hidden, routes)
     run gdn_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 12800)
     run qsa_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 10240)
+    # Rows of keys, and then rows of queries. The state of a head has a row for each value channel.
+    run gdn_state = "recurrent_state_bf16.axk" (n_cores, rows = 2 * batch)
+    run gdn_state_update = "recurrent_state_bf16.axk" (n_cores, rows = 2 * batch, update = 1)
     run block_out = "product_nvfp4.axk" (n_cores, batch, inputs = 4096, outputs = hidden)
     run head = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = vocabulary)
     run experts = "expert_slots_nvfp4.axk" (n_cores, batch, hidden, experts)

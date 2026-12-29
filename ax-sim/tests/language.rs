@@ -336,6 +336,11 @@ fn incorrect_resident_blocks_give_the_reason() {
         ),
         (
             "    run sums",
+            "    run state = \"recurrent_state_bf16.axk\" (inputs = 272)\n    run sums",
+            "inputs",
+        ),
+        (
+            "    run sums",
             "    resident {\n    }\n    run sums",
             "cannot be in another one",
         ),
