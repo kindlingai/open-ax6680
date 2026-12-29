@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/kindlingai/open-ax8860/compare/v0.1.1...v0.1.2) (2026-12-29)
+
+
+### Features
+
+* rename the crates to open-ax8860 ([#8](https://github.com/kindlingai/open-ax8860/issues/8)) ([33394c2](https://github.com/kindlingai/open-ax8860/commit/33394c29209648ce1678bdde25c352bd0a4eecc0))
+
 ## [0.1.1](https://github.com/kindlingai/open-ax6680/compare/v0.1.0...v0.1.1) (2026-12-29)
 
 
