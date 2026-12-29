@@ -33,7 +33,8 @@ const SDMA_TARGET: usize = 3;
 const DAU_INPUT: usize = 0;
 const DAU_CORE: usize = 1;
 const DAU_OUTPUT: usize = 2;
-const SLOTS: usize = 5;
+/// Streams of a unit.
+pub(super) const SLOTS: usize = 5;
 
 /// Virtual NPUs of a core. Each one runs a dispatcher program.
 const IO: u8 = 0;
@@ -85,10 +86,14 @@ fn sync_reg(eu: u8) -> Result<u16, String> {
     }
 }
 
+fn new_streams() -> [Stream; SLOTS] {
+    std::array::from_fn(Stream::new)
+}
+
 impl Scheduler {
     fn unit(&mut self, eu: EuId) -> &mut Unit {
         self.units.entry(eu as u8).or_insert_with(|| Unit {
-            streams: Default::default(),
+            streams: new_streams(),
             writes_done: 0,
             conv_jobs: 0,
         })
@@ -892,7 +897,7 @@ impl Scheduler {
             } else {
                 &mut compute
             };
-            let streams = std::mem::take(&mut unit.streams);
+            let streams = std::mem::replace(&mut unit.streams, new_streams());
             for ((slot, stream), (name, _)) in streams.iter().enumerate().zip(kind.streams()) {
                 if !stream.is_empty() {
                     out.push(StreamCode {
