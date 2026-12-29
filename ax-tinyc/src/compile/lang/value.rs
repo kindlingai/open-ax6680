@@ -16,6 +16,8 @@ pub enum Place {
     Dram(usize),
     /// A constant, with its index.
     Constant(usize),
+    /// Data in DRAM at an address that the kernel loads.
+    Layout,
     Ocm(TensorId),
 }
 
@@ -67,7 +69,7 @@ impl Slice {
     pub fn ocm(&self) -> Result<TensorId, String> {
         match self.place {
             Place::Ocm(id) => Ok(id),
-            Place::Dram(_) | Place::Constant(_) => {
+            Place::Dram(_) | Place::Constant(_) | Place::Layout => {
                 Err("a unit can use only data in OCM: use load or store".into())
             }
         }

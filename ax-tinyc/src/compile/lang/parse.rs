@@ -82,6 +82,8 @@ pub enum ExprKind {
 pub struct Job {
     pub op: String,
     pub operands: Vec<Expr>,
+    /// The tensor in OCM with the address of the data in DRAM.
+    pub at: Option<Box<Expr>>,
     pub unit: Option<(String, Box<Expr>)>,
 }
 
@@ -131,7 +133,18 @@ pub enum StmtKind {
         index: Option<Expr>,
         shape: Type,
     },
-    Segment(Vec<Stmt>),
+    /// The type of data at an address that the kernel loads.
+    Layout(String, Type),
+    /// With `until`, the segment runs again until the first element of a tensor is not 0.
+    Segment {
+        until: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    /// Segments that run only if the first element of a tensor is not 0.
+    When {
+        word: Expr,
+        body: Vec<Stmt>,
+    },
     For {
         name: String,
         range: Expr,
@@ -418,6 +431,10 @@ impl Parser {
     }
 
     fn job(&mut self, op: String, operands: Vec<Expr>) -> Result<ExprKind> {
+        let at = match self.take_word("at") {
+            true => Some(Box::new(self.unary()?)),
+            false => None,
+        };
         let mut unit = None;
         if self.take_word("on") {
             let kind = self.name()?;
@@ -426,7 +443,12 @@ impl Parser {
             self.expect("]")?;
             unit = Some((kind, Box::new(index)));
         }
-        Ok(ExprKind::Job(Job { op, operands, unit }))
+        Ok(ExprKind::Job(Job {
+            op,
+            operands,
+            at,
+            unit,
+        }))
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>> {
@@ -548,7 +570,23 @@ impl Parser {
                     shape,
                 }
             }
-            "segment" => StmtKind::Segment(self.block()?),
+            "layout" => {
+                let name = self.name()?;
+                StmtKind::Layout(name, self.shape()?)
+            }
+            "segment" => {
+                let until = match self.take_word("until") {
+                    true => Some(self.unary()?),
+                    false => None,
+                };
+                let body = self.block()?;
+                StmtKind::Segment { until, body }
+            }
+            "when" => {
+                let word = self.unary()?;
+                let body = self.block()?;
+                StmtKind::When { word, body }
+            }
             "for" => {
                 let name = self.name()?;
                 if !self.take_word("in") {

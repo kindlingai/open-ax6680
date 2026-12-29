@@ -3,7 +3,7 @@
 use super::kernel::OCM_START;
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Kernel, LookupJob, Pass, Read,
-    Repeat, TensorId, VectorJob, View, Write,
+    Repeat, TensorId, VectorJob, View, When, Write,
 };
 use super::matmul::{FloatType, Format};
 use super::stream::Stream;
@@ -683,13 +683,58 @@ struct ProgramCode<'a> {
     /// Runs before the first streams start.
     before_streams: Option<Inst>,
     repeat: Option<Repeat>,
-    /// Sync registers to clear before the segments run again.
-    counters: &'a [u16],
+    until: &'a BTreeMap<usize, u32>,
+    when: &'a [When],
+    /// Values of the sync registers before each segment, and after the last one.
+    counts: &'a [Counts],
+}
+
+/// Values of sync registers. A register that is not here has the value 0.
+type Counts = BTreeMap<u16, u16>;
+
+impl ProgramCode<'_> {
+    /// Go to `target` if the 32-bit value at an OCM address is 0. All units are idle here.
+    fn go_if_zero(&self, word: u32, target: String) -> Vec<Statement> {
+        let mut statements = Vec::new();
+        if self.vnpu == COMPUTE {
+            statements.push(Inst::ldm_dispatcher(WORD_GPR, 0, 0, word / 4).into());
+        }
+        statements.push(Inst::barrier().into());
+        statements.push(branch(WORD_GPR, target));
+        statements
+    }
+
+    /// Change sync registers from the values `from` to the values `to`.
+    fn set_counts(&self, from: usize, to: usize) -> Vec<Statement> {
+        if self.vnpu != COMPUTE {
+            return Vec::new();
+        }
+        let (low, high) = (from.min(to), from.max(to));
+        let value = |at: usize, register| self.counts[at].get(register).copied().unwrap_or(0);
+        let changed = self.counts[high]
+            .keys()
+            .filter(|&r| value(low, r) != value(high, r));
+        changed
+            .map(|r| Inst::sync(0, 0, *r, 0, 0, 0, false, value(to, r)).into())
+            .collect()
+    }
+}
+
+/// Go to a label if the value of a dispatcher register is 0.
+fn branch(gpr: u8, target: String) -> Statement {
+    Statement::with_symbol(Inst::branchz(gpr, 0), Symbol::Offset(target))
+}
+
+fn with_label(inst: Inst, label: String) -> Statement {
+    let mut statement = Statement::from(inst);
+    statement.label = Some(label);
+    statement
 }
 
 /// Dispatcher registers of a loop. Both programs of a core use the same registers.
 const LEFT_GPR: u8 = 4;
 const RUN_GPR: u8 = 5;
+const WORD_GPR: u8 = 6;
 /// The value of this register is always 0, so a jump goes only to its offset.
 const ZERO_GPR: u8 = 63;
 const LOOP_START: &str = "repeat";
@@ -698,30 +743,54 @@ const LOOP_END: &str = "end";
 /// Go to the start of the loop, or continue after `LOOP_END`. All units are idle here, and the
 /// programs have equal numbers of barriers.
 fn repeat(code: &ProgramCode, repeat: Repeat) -> Vec<Statement> {
-    let exit_if_zero = |gpr| {
-        let label = Symbol::Offset(LOOP_END.into());
-        Statement::with_symbol(Inst::branchz(gpr, 0), label)
-    };
-    let mut statements: Vec<Statement> = Vec::new();
+    let mut statements = code.set_counts(code.segments.len(), 0);
     if code.vnpu == COMPUTE {
-        for &counter in code.counters {
-            statements.push(Inst::sync(0, 0, counter, 0, 0, 0, false, 0).into());
-        }
         statements.push(Inst::add(AddType::AddImm, LEFT_GPR, 0, -1).into());
         statements.push(Inst::ldm_dispatcher(RUN_GPR, 0, 0, repeat.run / 4).into());
     }
     statements.push(Inst::barrier().into());
-    statements.push(exit_if_zero(RUN_GPR));
-    statements.push(exit_if_zero(LEFT_GPR));
-    let start = Symbol::Offset(LOOP_START.into());
-    let jump = Inst::jump(ZERO_GPR, false, false, 0);
-    statements.push(Statement::with_symbol(jump, start));
+    statements.push(branch(RUN_GPR, LOOP_END.into()));
+    statements.push(branch(LEFT_GPR, LOOP_END.into()));
+    statements.push(jump_back(LOOP_START.into()));
     statements
 }
 
+fn jump_back(target: String) -> Statement {
+    let jump = Inst::jump(ZERO_GPR, false, false, 0);
+    Statement::with_symbol(jump, Symbol::Offset(target))
+}
+
+/// Run the streams of a segment again while the value at `word` is 0.
+fn until(code: &ProgramCode, segment: usize, word: u32, streams: String) -> Vec<Statement> {
+    let (again, next) = (format!("again{segment}"), format!("next{segment}"));
+    let mut statements = code.go_if_zero(word, again.clone());
+    statements.push(branch(ZERO_GPR, next.clone()));
+    statements.push(with_label(Inst::wait_idle(WAIT_UNITS), again));
+    statements.extend(code.set_counts(segment + 1, segment));
+    statements.extend([Inst::barrier().into(), jump_back(streams)]);
+    statements.push(with_label(Inst::barrier(), next));
+    statements
+}
+
+/// The end of segments that do not always run. Later jobs can wait for the counts of these
+/// segments, so the sync registers get the same values in both cases.
+fn end_when(code: &ProgramCode, when: &When) -> Vec<Statement> {
+    let Range { start, end } = when.segments;
+    let done = format!("done{start}");
+    let mut statements = vec![branch(ZERO_GPR, done.clone())];
+    statements.push(with_label(
+        Inst::wait_idle(WAIT_UNITS),
+        format!("skip{start}"),
+    ));
+    statements.extend(code.set_counts(start, end));
+    statements.push(with_label(Inst::barrier(), done));
+    statements
+}
+
+const WAIT_IDMA: u8 = 1;
+const WAIT_UNITS: u8 = 2;
+
 fn program(code: &ProgramCode) -> Program {
-    const WAIT_IDMA: u8 = 1;
-    const WAIT_UNITS: u8 = 2;
     // Both programs of a core must have the same number of barriers.
     let mut statements: Vec<Statement> = vec![Inst::wait_idle(WAIT_IDMA).into()];
     statements.extend(code.first.iter().map(|&inst| Statement::from(inst)));
@@ -734,7 +803,10 @@ fn program(code: &ProgramCode) -> Program {
     let copy_again = code.segments.len() > 1;
     let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
     let mut before_streams = code.before_streams;
-    for sections in &code.segments {
+    for (number, sections) in code.segments.iter().enumerate() {
+        if let Some(when) = code.when.iter().find(|w| w.segments.start == number) {
+            statements.extend(code.go_if_zero(when.word, format!("skip{number}")));
+        }
         let segment_start = statements.len();
         for (index, section) in sections.iter().enumerate() {
             if index > 0 {
@@ -774,6 +846,15 @@ fn program(code: &ProgramCode) -> Program {
                 streams_start
             };
             statements[start].label = loop_start.take();
+        }
+        if let Some(&word) = code.until.get(&number) {
+            let label = &mut statements[streams_start].label;
+            let streams = label.get_or_insert_with(|| format!("streams{number}"));
+            let streams = streams.clone();
+            statements.extend(until(code, number, word, streams));
+        }
+        if let Some(when) = code.when.iter().find(|w| w.segments.end == number + 1) {
+            statements.extend(end_when(code, when));
         }
     }
     if let Some(looped) = code.repeat {
@@ -836,6 +917,7 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
     const SHARED_SYNC_GPR: u8 = 3;
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
+    let mut counts = vec![Counts::new()];
     let mut shared_registers = BTreeSet::new();
     for (index, jobs) in kernel.segments().iter().enumerate() {
         for (eu, job) in jobs {
@@ -845,6 +927,9 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             scheduler.job(*eu, job)?;
         }
         segments.push(scheduler.end_segment(index)?);
+        let done = scheduler.units.iter();
+        let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
+        counts.push(done.collect::<Result<_, String>>()?);
     }
     // A shared register keeps its value from the last kernel.
     let clear = |register| {
@@ -859,10 +944,6 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             0,
         )
     };
-    let mut counters = Vec::new();
-    for &eu in scheduler.units.keys() {
-        counters.push(sync_reg(eu)?);
-    }
     let dram_bytes = scheduler.dram_bytes;
     let traffic = Inst::ldi(EuId::Dispatcher, dispatcher::DRAM_BYTES, dram_bytes);
     let programs = vec![
@@ -872,7 +953,9 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             first: shared_registers.into_iter().map(clear).collect(),
             before_streams: None,
             repeat: kernel.repeat(),
-            counters: &counters,
+            until: kernel.until(),
+            when: kernel.when(),
+            counts: &counts,
         }),
         program(&ProgramCode {
             vnpu: IO,
@@ -880,7 +963,9 @@ pub fn schedule(kernel: &Kernel) -> Result<Core, String> {
             first: Vec::new(),
             before_streams: Some(traffic),
             repeat: kernel.repeat(),
-            counters: &counters,
+            until: kernel.until(),
+            when: kernel.when(),
+            counts: &counts,
         }),
     ];
     let mut code = Vec::new();
