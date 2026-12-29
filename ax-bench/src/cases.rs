@@ -1,8 +1,9 @@
 //! Kernels from the compiler, with the checksums of their correct output.
 use ax_tinyc::asm::{ElementType, Module};
 use ax_tinyc::compile::{
-    Activation, CodeTable, Echo, Experts, FloatType, Format, Fused, MatMul, Stage,
+    Activation, CodeTable, Echo, Experts, FloatType, Format, Fused, MatMul, Source, Stage,
 };
+use ax_tinyc::kernels::{EXPERTS_NVFP4, MATMUL_NVFP4};
 use ax_tinyc::DEFAULT_S4_LUT_FP8_E4M3;
 
 /// A kernel, and CRC-32/MPEG-2 of each output in the order of the container.
@@ -114,7 +115,21 @@ cases! {
     experts_nvfp4_4c_9 = experts(4, 9, 0, NVFP4), [0xc890_101d, 0x644b_1e9f];
     experts_nvfp4_4c_8_1 = experts(4, 8, 1, NVFP4), [0x0bfc_5e5a, 0xa776_5aab];
     experts_g128_4c_8_1 = experts(4, 8, 1, G128), [0x3b02_a5c4, 0xef06_547e];
+    axk_nvfp4_4c_b64_2048x4096 = axk(
+        MATMUL_NVFP4,
+        &["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"],
+    ), [0xd56d_551f];
+    axk_nvfp4_4c_b64_2048x4096_joined = axk(
+        MATMUL_NVFP4,
+        &["n_cores=4", "batch=64", "inputs=2048", "outputs=4096", "joined=4", "sum_buffers=4"],
+    ), [0xd56d_551f];
+    axk_experts_nvfp4_1c_3 = axk(EXPERTS_NVFP4, &["n_cores=1", "experts=3"]), [0x64ff_6113];
+    axk_experts_nvfp4_4c_9 = axk(EXPERTS_NVFP4, &[]), [0xc890_101d, 0x644b_1e9f];
     echo_100 = Echo { times: 100 }.module(), [0x4736_4e55];
+}
+
+fn axk(source: &str, definitions: &[&str]) -> Result<Module, String> {
+    Source::parse(source)?.module(definitions)
 }
 
 fn experts(cores: u32, experts: u32, shared: u32, format: Format) -> Result<Module, String> {

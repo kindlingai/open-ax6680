@@ -3,7 +3,7 @@
 use ax_tinyc::{
     asm,
     axmodel::patch_axmodel_weight_lut,
-    compile::{CodeTable, FloatType, Format, MatMul},
+    compile::{CodeTable, FloatType, Format, MatMul, Source},
     patch_conv_weight_lut, DEFAULT_S4_LUT_BF16, DEFAULT_S4_LUT_FP8_E4M3, LM16_LUT_FP8_E4M3,
     NF4_LUT_BF16, NF4_LUT_FP8_E4M3,
 };
@@ -11,6 +11,8 @@ use std::env;
 use std::fs;
 
 const USAGE: &str = "usage:
+  ax-tinyc build <in.axk> <out.axmodel> [-D <name>=<value>]...
+  ax-tinyc params <in.axk> [-D <name>=<value>]...
   ax-tinyc asm <in.asm> <out.axmodel>
   ax-tinyc disasm <in.axmodel> <out.asm>
   ax-tinyc <in.axmodel> <out.axmodel> <nf4-fp8|lm16-fp8|nf4-bf16>
@@ -81,6 +83,44 @@ fn matmul(args: &[String]) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("{path}: {e}"))
 }
 
+/// The values after each `-D`.
+fn definitions(args: &[String]) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, definition] if flag == "-D" => out.push(definition.as_str()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(out)
+}
+
+fn read_source(path: &str) -> Result<Source, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    Source::parse(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let [input, output, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let module = read_source(input)?.module(&definitions(rest)?);
+    let module = module.map_err(|e| format!("{input}: {e}"))?;
+    let axmodel = asm::write_axmodel(&module)?;
+    fs::write(output, axmodel).map_err(|e| format!("{output}: {e}"))
+}
+
+fn params(args: &[String]) -> Result<(), String> {
+    let [input, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let params = read_source(input)?.params(&definitions(rest)?);
+    for param in params.map_err(|e| format!("{input}: {e}"))? {
+        println!("{} = {}    # {}", param.name, param.value, param.domain);
+    }
+    Ok(())
+}
+
 fn assemble(args: &[String]) -> Result<(), String> {
     let [input, output] = args else {
         return Err(USAGE.into());
@@ -105,6 +145,8 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let command = match args.get(1).map(String::as_str) {
         Some("matmul") => Some(matmul(&args[2..])),
+        Some("build") => Some(build(&args[2..])),
+        Some("params") => Some(params(&args[2..])),
         Some("asm") => Some(assemble(&args[2..])),
         Some("disasm") => Some(disassemble(&args[2..])),
         _ => None,

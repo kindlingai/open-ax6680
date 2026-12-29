@@ -5,6 +5,7 @@ pub mod asm;
 pub mod axmodel;
 pub mod compile;
 pub mod isa;
+pub mod kernels;
 pub mod lz;
 pub mod regs;
 pub mod unit;

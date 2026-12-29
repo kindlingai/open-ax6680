@@ -1,0 +1,113 @@
+# y = sum over experts of out_scale * down(silu(s * gate(x)) * s * up(x)), for one token.
+# Each core calculates complete experts. Then each core adds its part of the sums of all cores.
+kernel experts_nvfp4
+
+param n_cores = 4 in [1, 4]
+param experts = 9 in 1..=1024
+param hidden = 2048 in 512..=1048576 step 512
+param inner = 512 in 512..=1048576 step 512
+
+# Products of 128 outputs that have their weights in one load.
+param gate_up_joined = 2 in [1, 2, 4, 8]
+param down_joined = 8 in [1, 2, 4, 8, 16]
+
+cores n_cores
+input x bf16[1, hidden]
+# For each expert: s, then out_scale. Only the first of the 16 elements is used.
+input scales bf16[experts, 2, 16]
+for e in 0..experts {
+    input gate_up[e] fp4[2 * inner, hidden]
+    input gate_up_scales[e] fp8[2 * inner, hidden / 16]
+    input down[e] fp4[hidden, inner]
+    input down_scales[e] fp8[hidden, inner / 16]
+}
+output y bf16[1, hidden]
+if cores > 1 {
+    output sums bf16[cores, hidden]
+}
+const silu = teng.silu_table()
+
+assert experts >= cores, "each core needs an expert"
+assert hidden % (cores * 16) == 0, "the cores cannot divide the output into full beats"
+
+let mine = div_ceil(experts - core, cores)
+
+# out[0, outputs] = in[0, inputs] * w[outputs, inputs]
+def product(out, in, w, s, inputs, outputs, joined) {
+    let passes = inputs / 512
+    assert outputs % (128 * joined) == 0, "joined must divide the products"
+    for first in 0..outputs / 128 / joined {
+        let rows = first * joined * 128..+joined * 128
+        wb = load w[rows] on sdma[1 - first % 2]
+        sb = load s[rows] on sdma[1 - first % 2]
+        for j in 0..joined {
+            let p = first * joined + j
+            buffer sum fp32[8, 128]
+            for pass in 0..passes {
+                turned = dau.transpose(sb[128 * j..+128, 32 * pass..+32])
+                params = dau.add_zeros(turned)
+                let xs = in[:, 512 * pass..+512]
+                let ws = wb[128 * j..+128, 512 * pass..+512]
+                if passes == 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4(xs, ws, params) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == 0 {
+                    sum[:] = conv.nvfp4.first(xs, ws, params) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < passes - 1 {
+                    sum[:] = conv.nvfp4.middle(xs, ws, params) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == passes - 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4.last(xs, ws, params, sum) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+}
+
+segment {
+    a = load x
+    t = load silu
+    k = load scales
+    buffer total[mine] bf16[1, hidden]
+    for m in 0..mine {
+        let e = core + m * cores
+        buffer factors bf16[1, 2 * inner]
+        buffer result bf16[1, hidden]
+        product(factors, a, gate_up[e], gate_up_scales[e], hidden, 2 * inner, gate_up_joined)
+        scaled = teng.mul(factors, k[e, 0, 0]) on teng[m % 4]
+        g = teng.silu(t, scaled[:, ..inner]) on teng[m % 4]
+        h = teng.mul(g, scaled[:, inner..]) on teng[m % 4]
+        product(result, h, down[e], down_scales[e], inner, hidden, down_joined)
+        if m == 0 {
+            total[m][:] = teng.mul(result, k[e, 1, 0]) on teng[m % 4]
+        } else {
+            total[m][:] = teng.mul_add(result, k[e, 1, 0], total[m - 1]) on teng[m % 4]
+        }
+    }
+    if cores == 1 {
+        y[:] = store total[mine - 1]
+    } else {
+        sums[core, :] = store total[mine - 1][0]
+    }
+}
+
+if cores > 1 {
+    segment {
+        exchange
+        let part = core * (hidden / cores)..+hidden / cores
+        buffer all[cores] bf16[1, hidden / cores]
+        for c in 0..cores {
+            all[c][:] = load sums[c, part]
+        }
+        buffer added[cores] bf16[1, hidden / cores]
+        for c in 1..cores {
+            if c == 1 {
+                added[c][:] = teng.add(all[0], all[1]) on teng[0]
+            } else {
+                added[c][:] = teng.add(added[c - 1], all[c]) on teng[0]
+            }
+        }
+        y[:, part] = store added[cores - 1]
+    }
+}
