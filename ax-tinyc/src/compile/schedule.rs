@@ -788,13 +788,13 @@ fn until(code: &ProgramCode, segment: usize, word: u32, streams: String) -> Vec<
 
 /// The end of segments that do not always run. Later jobs can wait for the counts of these
 /// segments, so the sync registers get the same values in both cases.
-fn end_when(code: &ProgramCode, when: &When) -> Vec<Statement> {
+fn end_when(code: &ProgramCode, index: usize, when: &When) -> Vec<Statement> {
     let Range { start, end } = when.segments;
-    let done = format!("done{start}");
+    let done = format!("done{index}");
     let mut statements = vec![branch(ZERO_GPR, done.clone())];
     statements.push(with_label(
         Inst::wait_idle(WAIT_UNITS),
-        format!("skip{start}"),
+        format!("skip{index}"),
     ));
     statements.extend(code.set_counts(start, end));
     statements.push(with_label(Inst::barrier(), done));
@@ -818,8 +818,11 @@ fn program(code: &ProgramCode) -> Program {
     let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
-        if let Some(when) = code.when.iter().find(|w| w.segments.start == number) {
-            statements.extend(code.go_if_zero(when.word, format!("skip{number}")));
+        let whens = code.when.iter().enumerate();
+        for (index, when) in whens.clone().rev() {
+            if when.segments.start == number {
+                statements.extend(code.go_if_zero(when.word, format!("skip{index}")));
+            }
         }
         let segment_start = statements.len();
         for (index, section) in sections.iter().enumerate() {
@@ -867,8 +870,10 @@ fn program(code: &ProgramCode) -> Program {
             let streams = streams.clone();
             statements.extend(until(code, number, word, streams));
         }
-        if let Some(when) = code.when.iter().find(|w| w.segments.end == number + 1) {
-            statements.extend(end_when(code, when));
+        for (index, when) in whens {
+            if when.segments.end == number + 1 {
+                statements.extend(end_when(code, index, when));
+            }
         }
     }
     if let Some(looped) = code.repeat {

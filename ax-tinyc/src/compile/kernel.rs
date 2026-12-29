@@ -282,6 +282,7 @@ pub struct Kernel {
     repeat: Option<Repeat>,
     /// Segments that run again until the 32-bit value at an OCM address is not 0.
     until: BTreeMap<usize, u32>,
+    /// A range can be in another range, which is after it here.
     when: Vec<When>,
     stored: bool,
     tensors: usize,

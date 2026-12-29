@@ -15,6 +15,7 @@
 #   9  the sum of gated experts
 #   10 to 16  the experts in the groups of 1, 2, 4, 8, 16 and 32 slots, and in the last group
 #   17 to 21  the products of the drafter, in the order below
+#   22 one or more products of the drafter
 #   32 to 53  addresses of the tables for elements 3 and 4, 5, 6, 7, 8, 9 and 17 to 21
 # The operations run in this order, so a product can use the result of the mix.
 # An address is the physical address divided by 32, in two elements, with the low half first.
@@ -160,37 +161,33 @@ when words[9] {
         nothing = load zero
         expert_total[:, :] = teng.mul(nothing, nothing)
     }
-}
-for g in 0..7 {
-    let first = (1 << g) - 1
-    let count = min(1 << g, experts - first)
-    if count > 0 {
-        when words[10 + g] {
-            segment {
-                expert_group(expert_table, first, count)
+    for g in 0..7 {
+        let first = (1 << g) - 1
+        let count = min(1 << g, experts - first)
+        if count > 0 {
+            when words[10 + g] {
+                segment {
+                    expert_group(expert_table, first, count)
+                }
             }
         }
     }
-}
-if cores > 1 {
-    when words[9] {
+    if cores > 1 {
         segment {
             exchange
         }
     }
-}
-for g in 0..7 {
-    let first = (1 << g) - 1
-    let count = min(1 << g, experts - first)
-    if count > 0 {
-        when words[10 + g] {
-            segment {
-                expert_sums(expert_total, expert_table, first, count)
+    for g in 0..7 {
+        let first = (1 << g) - 1
+        let count = min(1 << g, experts - first)
+        if count > 0 {
+            when words[10 + g] {
+                segment {
+                    expert_sums(expert_total, expert_table, first, count)
+                }
             }
         }
     }
-}
-when words[9] {
     segment {
         let y = bf16[batch, hidden] at expert_table[2, :]
         y[:, core * (hidden / cores)..+hidden / cores] = store expert_total
@@ -199,20 +196,22 @@ when words[9] {
 
 # The products of the drafter.
 if drafter {
-    when words[17] {
-        command_product(words[44..46], 10240, 2048)
-    }
-    when words[18] {
-        command_product(words[46..48], 2048, 2560)
-    }
-    when words[19] {
-        command_product(words[48..50], 2048, 2048)
-    }
-    when words[20] {
-        command_product(words[50..52], 2048, 512)
-    }
-    when words[21] {
-        command_product(words[52..54], 6144, 2048)
+    when words[22] {
+        when words[17] {
+            command_product(words[44..46], 10240, 2048)
+        }
+        when words[18] {
+            command_product(words[46..48], 2048, 2560)
+        }
+        when words[19] {
+            command_product(words[48..50], 2048, 2048)
+        }
+        when words[20] {
+            command_product(words[50..52], 2048, 512)
+        }
+        when words[21] {
+            command_product(words[52..54], 6144, 2048)
+        }
     }
 }
 
