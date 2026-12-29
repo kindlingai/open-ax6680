@@ -64,17 +64,19 @@ def expert_group(total, first, count) {
         let down_ring = min(mine * down_loads, down_buffers)
         let gate_up_sets = gate_ring * gate_up_joined
         let down_sets = down_ring * down_joined
-        let passes = hidden / 512
-        let inner_passes = inner / 512
+        let wide = 1024 * (hidden % 1024 == 0) + 512 * (hidden % 1024 != 0)
+        let inner_wide = 1024 * (inner % 1024 == 0) + 512 * (inner % 1024 != 0)
+        let passes = hidden / wide
+        let inner_passes = inner / inner_wide
         buffer gw[gate_ring] fp4[128 * gate_up_joined, hidden]
         buffer gs[gate_ring] fp8[128 * gate_up_joined, hidden / 16]
-        buffer gt[gate_up_sets * passes] fp8[32, 128]
-        buffer gp[gate_up_sets * passes] u8[512 + 32 * 128]
+        buffer gt[gate_up_sets * passes] fp8[wide / 16, 128]
+        buffer gp[gate_up_sets * passes] u8[512 + wide / 16 * 128]
         buffer gsum[gate_up_sets] fp32[sum_rows, 128]
         buffer dw[down_ring] fp4[128 * down_joined, inner]
         buffer ds[down_ring] fp8[128 * down_joined, inner / 16]
-        buffer dt[down_sets * inner_passes] fp8[32, 128]
-        buffer dp[down_sets * inner_passes] u8[512 + 32 * 128]
+        buffer dt[down_sets * inner_passes] fp8[inner_wide / 16, 128]
+        buffer dp[down_sets * inner_passes] u8[512 + inner_wide / 16 * 128]
         buffer dsum[down_sets] fp32[sum_rows, 128]
         buffer factors[ring] bf16[batch, 2 * inner]
         buffer scaled[ring] bf16[batch, 2 * inner]
