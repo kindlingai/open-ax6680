@@ -6,6 +6,9 @@
 # The host puts the experts in the slots of the groups that it selects with `used`, in the same
 # order for all commands. The groups have 1, 2, 4, 8 slots and so on, and the last group has the
 # other slots. The factor 0 removes a slot from the sum of a row.
+#
+# Each core adds the results of its slots in fp32. The slot of an expert can depend on the other
+# rows, so the order of the additions must have almost no effect on the bf16 result.
 kernel expert_slots_nvfp4
 
 param n_cores = 4 in [1, 4]
@@ -28,11 +31,11 @@ for e in 0..experts {
     input down_scales[e] fp8[hidden, inner / 16]
 }
 output y bf16[batch, hidden]
-output results bf16[experts, batch, hidden]
+output parts fp32[cores, batch, hidden]
 
 const silu = teng.silu_table()
-const zero = teng.value(0.0)
-const unity = teng.value(1.0)
+const zero32 = teng.fp32(0.0)
+const unity32 = teng.fp32(1.0)
 
 # A group for each bit of the number of slots.
 flag used[7]
@@ -43,8 +46,8 @@ param down_buffers = 8 in 1..=1024
 param expert_buffers = 3 in 1..=1024
 
 # Calculate `count` experts from slot `first`. The cores take the slots in turn.
-# results[slot, :, :] = down(silu(s * gate(x)) * s * up(x)), for all rows of x.
-def expert_group(first, count) {
+# total = total + scales * down(silu(s * gate(x)) * s * up(x)), for all rows of x.
+def expert_group(total, first, count) {
     let skipped = (core + cores - first % cores) % cores
     let mine = div_ceil(max(count - skipped, 0), cores)
     if mine > 0 {
@@ -71,59 +74,49 @@ def expert_group(first, count) {
         buffer scaled[ring] bf16[batch, 2 * inner]
         buffer g[ring] bf16[batch, inner]
         buffer h[ring] bf16[batch, inner]
+        buffer results[ring] bf16[batch, hidden]
+        buffer sums[2] fp32[batch, hidden]
+        let lane = hidden / 4
         x_rows = load x
         silu_table = load silu
+        if mine == 1 {
+            one = load unity32
+            for l in 0..4 {
+                sums[1][:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
+            }
+        }
         for m in 0..mine {
             let slot = first + skipped + m * cores
             let unit = m % 4
             s = load scales[slot, 0, :]
+            of_rows = load scales[slot, 1.., :]
             let i = m % ring
             product_in(factors[i], x_rows, gate_up[slot], gate_up_scales[slot], hidden, 2 * inner, gate_up_joined, gate_ring, m * gate_up_loads, gw, gs, gt, gp, gsum)
             scaled[i][:] = teng.mul(factors[i], s[0]) on teng[unit]
             g[i][:] = teng.silu(silu_table, scaled[i][:, ..inner]) on teng[unit]
             h[i][:] = teng.mul(g[i], scaled[i][:, inner..]) on teng[unit]
-            buffer result bf16[batch, hidden]
-            product_in(result, h[i], down[slot], down_scales[slot], inner, hidden, down_joined, down_ring, m * down_loads, dw, ds, dt, dp, dsum)
-            results[slot, :, :] = store result
-        }
-    }
-}
-
-# total = total + the results of `count` slots * scales, in the order of the slots. A slot with
-# the scale 0 does not change a row, so a row does not depend on the experts of the other rows.
-def expert_sums(total, first, count) {
-    let part = hidden / cores
-    let lane = part / 4
-    one = load unity
-    buffer before bf16[batch, part]
-    for l in 0..4 {
-        before[:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
-    }
-    buffer sum[count] bf16[batch, part]
-    for m in 0..count {
-        r = load results[first + m, :, core * part..+part]
-        s = load scales[first + m, 1.., :]
-        for l in 0..4 {
-            let own = l * lane..+lane
-            if m == 0 && m == count - 1 {
-                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
-            }
-            if m == 0 && m < count - 1 {
-                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], before[:, own]) on teng[l]
-            }
-            if m > 0 && m < count - 1 {
-                sum[m][:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
-            }
-            if m > 0 && m == count - 1 {
-                total[:, own] = teng.mul_add(r[:, own], s[:, ..1], sum[m - 1][:, own]) on teng[l]
+            product_in(results[i], h[i], down[slot], down_scales[slot], inner, hidden, down_joined, down_ring, m * down_loads, dw, ds, dt, dp, dsum)
+            for l in 0..4 {
+                let own = l * lane..+lane
+                let result = results[i][:, own]
+                let factor = of_rows[:, ..1]
+                if m == 0 && mine > 1 {
+                    sums[0][:, own] = teng.mul_add(result, factor, total[:, own]) on teng[l]
+                }
+                if m > 0 && m < mine - 1 {
+                    sums[m % 2][:, own] = teng.mul_add(result, factor, sums[(m + 1) % 2][:, own]) on teng[l]
+                }
+                if m == mine - 1 {
+                    total[:, own] = teng.mul_add(result, factor, sums[(m + 1) % 2][:, own]) on teng[l]
+                }
             }
         }
     }
 }
 
 segment {
-    keep buffer total bf16[batch, hidden / cores]
-    nothing = load zero
+    keep buffer total fp32[batch, hidden]
+    nothing = load zero32
     total[:, :] = teng.mul(nothing, nothing)
 }
 for g in 0..7 {
@@ -132,27 +125,32 @@ for g in 0..7 {
     if count > 0 {
         when used[g] {
             segment {
-                expert_group(first, count)
-            }
-        }
-    }
-}
-if cores > 1 {
-    segment {
-        exchange
-    }
-}
-for g in 0..7 {
-    let first = (1 << g) - 1
-    let count = min(1 << g, experts - first)
-    if count > 0 {
-        when used[g] {
-            segment {
-                expert_sums(total, first, count)
+                expert_group(total, first, count)
             }
         }
     }
 }
 segment {
-    y[:, core * (hidden / cores)..+hidden / cores] = store total
+    parts[core, :, :] = store total
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    let part = hidden / cores
+    let own = core * part..+part
+    one = load unity32
+    buffer from[cores] fp32[batch, part]
+    buffer sum[cores] fp32[batch, part]
+    for c in 0..cores {
+        from[c][:] = load parts[c, :, own] on sdma[1 - c % 2]
+        if c == 0 {
+            sum[0][:] = teng.mul(from[0], one) on teng[0]
+        } else {
+            sum[c][:] = teng.add(sum[c - 1], from[c]) on teng[0]
+        }
+    }
+    buffer rounded bf16[batch, part]
+    rounded[:] = teng.mul(sum[cores - 1], one) on teng[0]
+    y[:, own] = store rounded
 }
