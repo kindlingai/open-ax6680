@@ -1,13 +1,14 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::write_axmodel;
-use ax_tinyc::compile::{CodeTable, MatMul};
+use ax_tinyc::compile::{CodeTable, FloatType, Format, MatMul};
+use ax_tinyc::DEFAULT_S4_LUT_FP8_E4M3;
 
 const ONE_CORE: MatMul = MatMul {
     cores: 1,
     batch: 1,
     inputs: 1024,
     outputs: 1024,
-    scale: 0.025,
+    format: Format::S8 { scale: 0.025 },
     codes: None,
 };
 /// Two passes over full weight banks, one short pass, and four cores.
@@ -32,9 +33,24 @@ const CODED: MatMul = MatMul {
     ..REUSED_BANKS
 };
 
+const GROUP128: MatMul = MatMul {
+    format: Format::Group128 {
+        values: DEFAULT_S4_LUT_FP8_E4M3,
+        results: FloatType::Fp32,
+    },
+    ..WIDE
+};
+const NVFP4: MatMul = MatMul {
+    outputs: 16384,
+    format: Format::Nvfp4 {
+        results: FloatType::Fp32,
+    },
+    ..WIDE
+};
+
 /// Time of the vendor compiler's kernel for the same product in this simulator, without the
 /// launch.
-const VENDOR_CYCLES: [(MatMul, f64); 5] = [
+const VENDOR_CYCLES: [(MatMul, f64); 9] = [
     (ONE_CORE, 12_700.0),
     (
         MatMul {
@@ -46,6 +62,16 @@ const VENDOR_CYCLES: [(MatMul, f64); 5] = [
     (WIDE, 50_300.0),
     (REUSED_BANKS, 178_400.0),
     (CODED, 130_600.0),
+    (GROUP128, 63_800.0),
+    (
+        MatMul {
+            batch: 64,
+            ..GROUP128
+        },
+        78_100.0,
+    ),
+    (NVFP4, 194_000.0),
+    (MatMul { batch: 64, ..NVFP4 }, 219_100.0),
 ];
 
 #[test]
@@ -72,8 +98,12 @@ fn unsupported_shapes_are_errors() {
             ..ONE_CORE
         },
         MatMul {
-            batch: 2,
+            batch: 0,
             ..ONE_CORE
+        },
+        MatMul {
+            inputs: 4160,
+            ..NVFP4
         },
         MatMul {
             inputs: 448,
@@ -88,10 +118,30 @@ fn unsupported_shapes_are_errors() {
             ..WIDE
         },
         MatMul {
-            scale: 0.0,
+            format: Format::S8 { scale: 0.0 },
             ..ONE_CORE
         },
     ] {
         assert!(matmul.module().is_err(), "{matmul:?}");
     }
+}
+
+#[test]
+fn a_batch_that_does_not_fit_is_divided() {
+    let time = |batch| {
+        let matmul = MatMul {
+            batch,
+            cores: 1,
+            inputs: 1024,
+            outputs: 256,
+            ..GROUP128
+        };
+        let module = matmul.module().expect("generate");
+        let axmodel = write_axmodel(&module).expect("assemble");
+        let time = simulate(&axmodel, &Costs::AX8860P).expect("simulate");
+        time.total - Costs::AX8860P.launch(1)
+    };
+    // OCM holds 750 rows of this product, but not 1500.
+    let ratio = time(1500) / time(750);
+    assert!((1.8..2.2).contains(&ratio), "{ratio}");
 }

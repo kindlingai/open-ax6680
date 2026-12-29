@@ -4,7 +4,9 @@
 use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
 use super::matmul::{Input, MatMul, Places, SDMA_UNITS};
 use super::schedule::schedule;
-use crate::asm::{pointer_names, Argument, Module, SharedRegion, CORE_SHARED_MEMORY, PARAMS};
+use crate::asm::{
+    pointer_names, Argument, ArgumentPointers, Module, SharedRegion, CORE_SHARED_MEMORY, PARAMS,
+};
 use std::collections::{HashMap, HashSet};
 
 /// A matmul and the names of its data. Stages with the same input name share the input.
@@ -14,6 +16,8 @@ pub struct Stage {
     /// An argument of the kernel, or the output of an earlier stage.
     pub input: String,
     pub weights: String,
+    /// The group scales, if the format of the matmul has them.
+    pub scales: Option<String>,
     pub output: String,
 }
 
@@ -106,6 +110,18 @@ impl Fused {
                 None => add_argument(&mut module.inputs, input)?,
             }
             add_argument(&mut module.inputs, matmul.weights_argument(&stage.weights))?;
+            let scales = stage.scales.as_deref();
+            let scales = scales.and_then(|name| matmul.scales_argument(name));
+            if scales.is_some() != stage.scales.is_some() || scales.is_some() != matmul.has_scales()
+            {
+                return Err(format!(
+                    "the scales of {} do not agree with its format",
+                    stage.output
+                ));
+            }
+            if let Some(scales) = scales {
+                add_argument(&mut module.inputs, scales)?;
+            }
             let output = matmul.output_argument(&stage.output);
             let stored = self.outputs.contains(&stage.output);
             let used = self.is_used_after(&stage.output, index);
@@ -166,56 +182,76 @@ impl Fused {
         let mut exchanges = 0;
         for (index, stage) in self.stages.iter().enumerate() {
             kernel.next_segment();
+            let tiles = stage.matmul.row_tiles(kernel.free_bytes())?;
             let mut after = None;
             if unsynced.contains(stage.input.as_str()) {
                 exchanges += 1;
                 after = Some(exchange(&mut kernel, module, core, cores, exchanges)?);
                 unsynced.clear();
             }
-            let find = |arguments: &[Argument], name: &str| {
-                let argument = arguments.iter().find(|a| a.name == name);
-                argument.map(|a| module.argument_pointers(a)).transpose()
-            };
-            let used_after = |name| self.is_used_after(name, index);
-            let input = match in_ocm.get(stage.input.as_str()) {
-                Some(&tensor) => Input::Ocm(tensor),
-                None => {
-                    let pointers = match find(&module.inputs, &stage.input)? {
-                        Some(pointers) => pointers,
-                        None => find(&module.outputs, &stage.input)?
-                            .ok_or_else(|| format!("{} is not in DRAM", stage.input))?,
-                    };
-                    Input::Dram {
-                        pointers,
-                        after,
+            // OCM holds one part of the batch at a time.
+            let used_after = |name| tiles.len() == 1 && self.is_used_after(name, index);
+            for (part, &rows) in tiles.iter().enumerate() {
+                if part > 0 {
+                    kernel.next_segment();
+                }
+                let input = match in_ocm.get(stage.input.as_str()) {
+                    Some(&tensor) => Input::Ocm(tensor),
+                    None => Input::Dram {
+                        pointers: pointers(module, &stage.input)?,
+                        // The first part waits for the other cores.
+                        after: after.take(),
                         keep: used_after(&stage.input),
+                    },
+                };
+                let stored = self.outputs.contains(&stage.output);
+                let scales = stage.scales.as_ref();
+                let places = Places {
+                    input,
+                    weights: pointers(module, &stage.weights)?,
+                    scales: scales.map(|name| pointers(module, name)).transpose()?,
+                    constants: (!module.constants.is_empty())
+                        .then(|| module.pointer(PARAMS))
+                        .transpose()?,
+                    constants_at: constants[index],
+                    keep_output: cores == 1 && used_after(&stage.output),
+                    output: stored
+                        .then(|| pointers(module, &stage.output))
+                        .transpose()?,
+                };
+                if !stored && !places.keep_output {
+                    return Err(format!(
+                        "{} must be an output of the kernel, because its batch does not fit in OCM",
+                        stage.output
+                    ));
+                }
+                let result = stage.matmul.lower(&mut kernel, &places, rows, core)?;
+                if used_after(&stage.input) {
+                    in_ocm.insert(&stage.input, result.input);
+                }
+                match result.output {
+                    Some(tensor) => {
+                        in_ocm.insert(&stage.output, tensor);
                     }
-                }
-            };
-            let places = Places {
-                input,
-                weights: find(&module.inputs, &stage.weights)?
-                    .ok_or_else(|| format!("{} is not an argument", stage.weights))?,
-                constants: module.pointer(PARAMS)?,
-                constants_at: constants[index],
-                keep_output: cores == 1 && used_after(&stage.output),
-                output: find(&module.outputs, &stage.output)?,
-            };
-            let result = stage.matmul.lower(&mut kernel, &places, core)?;
-            if used_after(&stage.input) {
-                in_ocm.insert(&stage.input, result.input);
-            }
-            match result.output {
-                Some(tensor) => {
-                    in_ocm.insert(&stage.output, tensor);
-                }
-                None => {
-                    unsynced.insert(&stage.output);
+                    // A core completes its own writes before the next segment starts.
+                    None if cores == 1 => {}
+                    None => {
+                        unsynced.insert(&stage.output);
+                    }
                 }
             }
         }
         Ok(kernel)
     }
+}
+
+/// DRAM pointers of an argument or an output of the kernel.
+fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers, String> {
+    let mut arguments = module.inputs.iter().chain(&module.outputs);
+    let argument = arguments
+        .find(|a| a.name == name)
+        .ok_or_else(|| format!("{name} is not in DRAM"))?;
+    module.argument_pointers(argument)
 }
 
 /// Wait for the outputs of all cores. Returns the tensor that shows that the wait is complete.

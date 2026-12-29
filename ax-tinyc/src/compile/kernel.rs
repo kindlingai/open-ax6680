@@ -1,5 +1,6 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
+use super::matmul::Format;
 use crate::isa::EuId;
 
 pub const BEAT_BYTES: u32 = 32;
@@ -104,6 +105,7 @@ pub enum Pass {
 /// One weight bank of a CONV unit, then a product with it.
 #[derive(Clone, Debug)]
 pub struct ConvJob {
+    pub format: Format,
     pub pass: Pass,
     pub weights: Read,
     pub params: Read,
@@ -119,6 +121,25 @@ pub struct ConvJob {
 pub struct LookupJob {
     pub table: Read,
     pub codes: Read,
+    pub output: Write,
+}
+
+/// What a DAU job does with its input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Arrange {
+    /// Joins short lines into full beats.
+    Pack,
+    /// Changes `[outputs][groups]` scales to `[groups][outputs]`.
+    Transpose(Format),
+    /// Writes 512 zero bytes before the data.
+    AddZeros,
+}
+
+/// Changes the order of data in OCM.
+#[derive(Clone, Debug)]
+pub struct ArrangeJob {
+    pub arrange: Arrange,
+    pub input: Read,
     pub output: Write,
 }
 
@@ -141,6 +162,7 @@ pub enum Job {
     },
     Conv(ConvJob),
     Lookup(LookupJob),
+    Arrange(ArrangeJob),
     Exchange(Exchange),
 }
 
@@ -198,6 +220,11 @@ impl Kernel {
         SMALL_START - self.kept
     }
 
+    /// Bytes of the main part of OCM that no tensor uses.
+    pub fn free_bytes(&self) -> u32 {
+        self.main_end() - OCM_START - self.main_used
+    }
+
     fn check_main(&self) -> Result<(), String> {
         let needed = self.main_used + self.kept;
         let available = SMALL_START - OCM_START;
@@ -241,7 +268,7 @@ impl Kernel {
         bytes: &[u32],
         count: u32,
     ) -> Result<Vec<Vec<Tensor>>, String> {
-        let free = self.main_end() - OCM_START - self.main_used;
+        let free = self.free_bytes();
         let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
         let mut groups = Vec::new();
         for _ in 0..count.min((free / group).max(1)) {
