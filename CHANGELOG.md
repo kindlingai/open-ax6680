@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.2](https://github.com/kindlingai/open-ax8860/compare/v0.2.1...v0.2.2) (2026-12-29)
+
+
+### Features
+
+* a kernel for the low-rank mix of streams ([#24](https://github.com/kindlingai/open-ax8860/issues/24)) ([a55d214](https://github.com/kindlingai/open-ax8860/commit/a55d21447560a43a85a13c243a3f421e9a1de297))
+* a language for kernels, with parameters ([#23](https://github.com/kindlingai/open-ax8860/issues/23)) ([42247c5](https://github.com/kindlingai/open-ax8860/commit/42247c52eb84e3834187b08b9fb687fbfbed2d67))
+* assemble NeuLink programs and generate ring collectives ([#21](https://github.com/kindlingai/open-ax8860/issues/21)) ([fbcb14e](https://github.com/kindlingai/open-ax8860/commit/fbcb14ef3f1bd0f5d0bf2b236424b508e386d3d8))
+* **ax-bench:** test compiler kernels on the device ([#19](https://github.com/kindlingai/open-ax8860/issues/19)) ([d0710f8](https://github.com/kindlingai/open-ax8860/commit/d0710f8a1ff6e1dbba369889865e5b39d1b0753f))
+* calculate router scores in the mix of streams ([#26](https://github.com/kindlingai/open-ax8860/issues/26)) ([9b51140](https://github.com/kindlingai/open-ax8860/commit/9b511400dea738f0d057d2180b6b3e4f0762dd0d))
+* kernels with microcode that is not compressed ([#28](https://github.com/kindlingai/open-ax8860/issues/28)) ([86005d6](https://github.com/kindlingai/open-ax8860/commit/86005d6577187c64324810f7221df54a514f2a59))
+* repeat kernels that exchange data between cores ([#25](https://github.com/kindlingai/open-ax8860/issues/25)) ([e177e78](https://github.com/kindlingai/open-ax8860/commit/e177e784a2d0eb83b17067fb6dd46fafd704b642))
+* resident kernels that run commands from the host ([#27](https://github.com/kindlingai/open-ax8860/issues/27)) ([e9b5d45](https://github.com/kindlingai/open-ax8860/commit/e9b5d45e1d60671d371b9f36690e75b673e9238e))
+* SiLU, gated experts in one launch, and kernels that repeat ([#22](https://github.com/kindlingai/open-ax8860/issues/22)) ([bab499f](https://github.com/kindlingai/open-ax8860/commit/bab499f84fa131d631b9f40f39575af3446a14ac))
+
+
+### Performance
+
+* **ax-sim:** launch cost for each buffer of a kernel ([#30](https://github.com/kindlingai/open-ax8860/issues/30)) ([f54b25f](https://github.com/kindlingai/open-ax8860/commit/f54b25f25c4b61babae71da49eb31f0afe09a1af))
+* use the load sizes that are fastest on the device ([#29](https://github.com/kindlingai/open-ax8860/issues/29)) ([6ef5d27](https://github.com/kindlingai/open-ax8860/commit/6ef5d27c0774764f8201642055cec22ce4fcb7de))
+
 ## [0.2.1](https://github.com/kindlingai/open-ax8860/compare/v0.2.0...v0.2.1) (2026-12-29)
 
 
