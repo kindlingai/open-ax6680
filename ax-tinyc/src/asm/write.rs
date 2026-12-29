@@ -2,7 +2,7 @@
 
 use super::container::{self, CoreCode, LinkCode, ProgramSpan, CORE_SHARED_MEMORY};
 use super::{link, Code, Copy, Core, Link, Module, Statement, Symbol, LINE_BYTES};
-use crate::axmodel::{compressed_crc, crc32_mpeg2, extend_history};
+use crate::axmodel::{compressed_crc, crc32_mpeg2};
 use crate::isa::{Decoded, Inst};
 use crate::lz;
 use crate::regs::dispatcher;
@@ -84,7 +84,7 @@ impl<'a> Layout<'a> {
     fn new(core: &'a Core) -> Result<Self, String> {
         let mut data = BTreeMap::new();
         for program in &core.programs {
-            let mut history = Vec::new();
+            let mut previous = Vec::new();
             let names = copies(&program.statements)?;
             let jumps = has_jumps(&program.statements)?;
             let mut done = Vec::new();
@@ -97,13 +97,13 @@ impl<'a> Layout<'a> {
                 let code = code.ok_or_else(|| format!("no .code has the name {name}"))?;
                 let raw = microcode(code)?;
                 let one_copy = names.iter().filter(|n| **n == name).count() == 1;
-                let known: &[u8] = if one_copy && !jumps { &history } else { &[] };
+                let known: &[u8] = if one_copy && !jumps { &previous } else { &[] };
                 let packed = if code.stored {
                     lz::store(&raw)
                 } else {
                     lz::compress(&raw, known)
                 };
-                extend_history(&mut history, &raw);
+                previous.clone_from(&raw);
                 if data.insert(name, (raw, packed)).is_some() {
                     return Err(format!("two programs copy {name}"));
                 }
