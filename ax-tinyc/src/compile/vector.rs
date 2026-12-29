@@ -4,15 +4,18 @@ use super::function::{Function, TABLE_BYTES};
 use super::kernel::{
     FunctionJob, Job, Kernel, Read, Tensor, VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
-use super::matmul::{load_constant, pick, place, Keep, Rows, SDMA_UNITS, TENG_UNITS};
+use super::matmul::{load_constant, pick, place, FloatType, Keep, Rows, SDMA_UNITS, TENG_UNITS};
 use super::stream::Stream;
 use crate::asm::ArgumentPointers;
 use crate::regs::teng_core;
 use std::ops::Range;
 
 const BF16_BYTES: u32 = 2;
+const FP32_BYTES: u32 = 4;
 
-/// Flags of the core: the FP part, one bit for each input port, and the output port.
+/// Flags of the core: the sum of rows, the FP part, one bit for each input port, and the output
+/// port.
+const SUM: u32 = 0x3;
 const FP: u32 = 0x4;
 const IN0: u32 = 0x20;
 const OUT: u32 = 0x100;
@@ -20,6 +23,9 @@ const OUT: u32 = 0x100;
 /// Data types of the ports.
 const U8: u32 = 2 << 26;
 const BF16: u32 = 5 << 26;
+const FP32: u32 = 7 << 26;
+/// One FP32 element that the port repeats.
+const REPEATED_FP32: u32 = 0xf << 26;
 
 const LOAD_TABLE: u32 = 0x4400;
 const USE_TABLE: u32 = 0x4040;
@@ -37,13 +43,36 @@ const UNUSED: [Range<u8>; 6] = [
     0x34..0x39,
     0x4a..0x4b,
 ];
-/// Bit 24 changes an addition to a subtraction.
+/// Bit 24 changes an addition to a subtraction. For a sum, the low bits are the number of elements
+/// minus 1.
 const REG_SUM: u8 = 0x2a;
+const SUM_ELEMENTS: u32 = 1 << 28;
+/// How a sum adds the FP32 elements of a beat. The first two registers depend on the rows.
+const REG_SUM_UNUSED: u8 = 0x11;
+const REG_SUM_ROWS: u8 = 0x12;
+const SUM_ORDER: [(u8, u32); 12] = [
+    (0x13, 0),
+    (0x14, 0x40),
+    (0x15, 0),
+    (0x16, 0),
+    (0x17, 0x1c3),
+    (0x18, 0x1b1),
+    (0x19, 0x1a0),
+    (0x1a, 0),
+    (0x1b, 0),
+    (0x1c, 0),
+    (0x1d, 0),
+    (0x1e, 0),
+];
 
 /// Repeats one row of an input for all rows.
 const REPEAT_ROW: u32 = 1 << 31;
 /// Repeats one BF16 element for all elements of a row.
-const REPEAT_ELEMENT: u32 = 0x1a00_0000;
+const REPEAT_BF16: u32 = 0x1a00_0000;
+/// Repeats two copies of one FP32 element.
+const REPEAT_FP32: u32 = 0x1b00_0000;
+/// FP32 elements in one beat.
+const BEAT_FP32: u32 = BEAT_BYTES / FP32_BYTES;
 
 struct PortRegisters {
     beats: u8,
@@ -81,7 +110,6 @@ const PORTS: [PortRegisters; 3] = [
 #[derive(Clone, Copy)]
 struct PortData<'a> {
     element: u32,
-    /// Elements in one row, after the repeat.
     elements: u32,
     /// Rows to make from each element. The input has one beat for each element.
     repeat: Option<u32>,
@@ -89,8 +117,13 @@ struct PortData<'a> {
 }
 
 /// Run one job. An input is None if the job does not use its port.
-fn run(stream: &mut Stream, op: u32, inputs: &[Option<PortData>], output: Option<PortData>) {
-    let mut flags = FP | output.map_or(0, |_| OUT);
+fn run(
+    stream: &mut Stream,
+    (part, op): (u32, u32),
+    inputs: &[Option<PortData>],
+    output: Option<PortData>,
+) {
+    let mut flags = part | output.map_or(0, |_| OUT);
     for (port, input) in inputs.iter().enumerate() {
         flags |= input.map_or(0, |_| IN0 << port);
     }
@@ -103,11 +136,15 @@ fn run(stream: &mut Stream, op: u32, inputs: &[Option<PortData>], output: Option
         if let Some(data) = data {
             stream.set(registers.beats, data.view.beats() - 1);
         }
-        let repeat = data.and_then(|d| Some((d.repeat?, d.elements)));
-        let (rows, elements) = repeat.map_or((0, 0), |(rows, elements)| {
+        let repeat = data.and_then(|d| Some((d.repeat?, d)));
+        let (rows, elements) = repeat.map_or((0, 0), |(rows, data)| {
             // A result with one row does not repeat the row.
             let row = if rows > 1 { REPEAT_ROW | (rows - 1) } else { 0 };
-            (row, REPEAT_ELEMENT | (elements - 1))
+            let kind = match data.element {
+                REPEATED_FP32 => REPEAT_FP32,
+                _ => REPEAT_BF16,
+            };
+            (row, kind | (data.elements - 1))
         });
         stream.set(registers.repeat_row, rows);
         stream.set(registers.repeat_element, elements);
@@ -128,29 +165,48 @@ fn run(stream: &mut Stream, op: u32, inputs: &[Option<PortData>], output: Option
     stream.wait_idle();
 }
 
-fn bf16(view: &View) -> PortData<'_> {
+pub(super) fn element_bytes(float: FloatType) -> u32 {
+    match float {
+        FloatType::Bf16 => BF16_BYTES,
+        FloatType::Fp32 => FP32_BYTES,
+    }
+}
+
+fn data(float: FloatType, view: &View) -> PortData<'_> {
     PortData {
-        element: BF16,
-        elements: view.line_bytes / BF16_BYTES,
+        element: match float {
+            FloatType::Bf16 => BF16,
+            FloatType::Fp32 => FP32,
+        },
+        elements: view.line_bytes / element_bytes(float),
         repeat: None,
         view,
     }
 }
 
 /// An input that has the size of the output, one element for each row, or one element for all rows.
-fn bf16_input<'a>(view: &'a View, output: &View) -> Result<PortData<'a>, String> {
-    let size = |view: &View| (view.line_bytes, view.lines());
-    if size(view) == size(output) {
-        return Ok(bf16(view));
+fn input<'a>(float: FloatType, view: &'a View, output: &PortData) -> Result<PortData<'a>, String> {
+    let whole = data(float, view);
+    let rows = output.view.lines();
+    if (whole.elements, view.lines()) == (output.elements, rows) {
+        return Ok(whole);
     }
-    let repeat = output.lines() / view.lines();
-    if view.line_bytes != BF16_BYTES || (view.lines() != 1 && repeat != 1) {
+    let repeat = rows / view.lines();
+    if whole.elements != 1 || (view.lines() != 1 && repeat != 1) {
         return Err("an input of a vector job has a different size from the output".into());
     }
+    let (element, elements) = match float {
+        FloatType::Bf16 => (BF16, output.elements),
+        FloatType::Fp32 => {
+            let pairs = output.elements.div_ceil(2);
+            (REPEATED_FP32, pairs.max(BEAT_FP32))
+        }
+    };
     Ok(PortData {
-        elements: output.line_bytes / BF16_BYTES,
+        element,
+        elements,
         repeat: Some(repeat),
-        ..bf16(view)
+        view,
     })
 }
 
@@ -159,31 +215,76 @@ pub(super) fn vector_core(stream: &mut Stream, job: &VectorJob) -> Result<(), St
         VectorOp::Multiply => 0x4002,
         VectorOp::Add => 0x4010,
         VectorOp::MultiplyAdd => 0x4012,
+        VectorOp::SquareRoot => 0x40c0,
+        VectorOp::Reciprocal => 0x4140,
+        VectorOp::Sum => 0x4010,
+        VectorOp::SumSquares => 0x4016,
     };
     let ports = job.op.ports();
     if job.inputs.len() != ports.len() {
         return Err(format!("{:?} has {} inputs", job.op, ports.len()));
     }
-    let output = &job.output.view;
+    let output = data(job.output.0, &job.output.1.view);
     let mut inputs = [None; PORTS.len()];
-    for (&port, input) in ports.iter().zip(&job.inputs) {
-        inputs[port] = Some(bf16_input(&input.view, output)?);
+    for (&port, (float, read)) in ports.iter().zip(&job.inputs) {
+        inputs[port] = Some(match job.op.is_sum() {
+            true => data(*float, &read.view),
+            false => input(*float, &read.view, &output)?,
+        });
     }
-    stream.set(REG_SUM, 0);
-    run(stream, op, &inputs, Some(bf16(output)));
+    match job.op {
+        op if op.is_sum() => sum_registers(stream, job, output.elements)?,
+        VectorOp::SquareRoot | VectorOp::Reciprocal => {
+            stream.set(REG_SUM, 0);
+            for (addr, value) in [
+                (teng_core::TABLE_MODE, 0),
+                (teng_core::TABLE_FRACTION_BITS, 0),
+                (teng_core::TABLE_LOW_SLOPE, 0),
+                (teng_core::TABLE_HIGH_SLOPE, 0),
+                (teng_core::TABLE_LOW, f32::NEG_INFINITY.to_bits()),
+                (teng_core::TABLE_LOW_VALUE, 0),
+                (teng_core::TABLE_HIGH, f32::INFINITY.to_bits()),
+                (teng_core::TABLE_HIGH_VALUE, 0),
+            ] {
+                stream.set(addr, value);
+            }
+        }
+        _ => stream.set(REG_SUM, 0),
+    }
+    let part = if job.op.is_sum() { FP | SUM } else { FP };
+    run(stream, (part, op), &inputs, Some(output));
+    Ok(())
+}
+
+fn sum_registers(stream: &mut Stream, job: &VectorJob, rows: u32) -> Result<(), String> {
+    let mut floats = job.inputs.iter().map(|(float, _)| *float);
+    if !floats.all(|float| float == FloatType::Fp32) || rows > BEAT_FP32 {
+        return Err(format!(
+            "a sum has fp32 inputs and {BEAT_FP32} rows or less"
+        ));
+    }
+    let (_, first) = job.inputs.first().ok_or("a sum needs an input")?;
+    let elements = first.view.beats() * BEAT_FP32 / rows;
+    stream.set(REG_SUM, SUM_ELEMENTS | (elements - 1));
+    stream.set(REG_SUM_UNUSED, BEAT_FP32 - rows);
+    stream.set(REG_SUM_ROWS, rows);
+    for (addr, value) in SUM_ORDER {
+        stream.set(addr, value);
+    }
     Ok(())
 }
 
 /// Load the table, then calculate the function.
 pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<(), String> {
-    let input = bf16_input(&job.input.view, &job.output.view)?;
+    let output = data(FloatType::Bf16, &job.output.view);
+    let input = input(FloatType::Bf16, &job.input.view, &output)?;
     let table = PortData {
         element: U8,
         elements: job.table.view.line_bytes,
         repeat: None,
         view: &job.table.view,
     };
-    run(stream, LOAD_TABLE, &[Some(table)], None);
+    run(stream, (FP, LOAD_TABLE), &[Some(table)], None);
     let outside = job.function.outside();
     let [low_slope, high_slope] = outside.slopes;
     for (addr, value) in [
@@ -198,12 +299,7 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
     ] {
         stream.set(addr, value);
     }
-    run(
-        stream,
-        USE_TABLE,
-        &[Some(input)],
-        Some(bf16(&job.output.view)),
-    );
+    run(stream, (FP, USE_TABLE), &[Some(input)], Some(output));
     Ok(())
 }
 
@@ -254,11 +350,9 @@ impl SiluGate {
             if let (Some(scale), Some(scaled)) = (&self.scale, scaled) {
                 let all = |address| View::rows(address + first * 2 * row, 2 * row, 2 * row, rows);
                 let from = read(self.input, all(self.input.address));
-                let multiply = VectorJob {
-                    op: VectorOp::Multiply,
-                    inputs: vec![from, scale.clone()],
-                    output: write(scaled, all(scaled.address)),
-                };
+                let output = write(scaled, all(scaled.address));
+                let factors = vec![from, scale.clone()];
+                let multiply = VectorJob::bf16(VectorOp::Multiply, factors, output);
                 kernel.push(unit, Job::Vector(multiply));
                 input = scaled;
             }
@@ -271,11 +365,9 @@ impl SiluGate {
             };
             kernel.push(unit, Job::Function(function));
             let factor = view(input.address + row, 2 * row);
-            let multiply = VectorJob {
-                op: VectorOp::Multiply,
-                inputs: vec![read(gates, gate), read(input, factor)],
-                output: write(results, view(results.address, row)),
-            };
+            let output = write(results, view(results.address, row));
+            let factors = vec![read(gates, gate), read(input, factor)];
+            let multiply = VectorJob::bf16(VectorOp::Multiply, factors, output);
             kernel.push(unit, Job::Vector(multiply));
         }
         if let Some(output) = self.output {

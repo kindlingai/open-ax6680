@@ -292,9 +292,9 @@ impl Scheduler {
     fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<(), String> {
         let mut reads = Vec::new();
         for (port, read) in job.op.ports().iter().zip(&job.inputs) {
-            reads.push((TENG_INPUT + port, read));
+            reads.push((TENG_INPUT + port, &read.1));
         }
-        self.teng(eu, &reads, &job.output, |core| vector_core(core, job))
+        self.teng(eu, &reads, &job.output.1, |core| vector_core(core, job))
     }
 
     fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<(), String> {

@@ -46,48 +46,54 @@ def hyper_mix(a, with_router) {
         if cores > 1 {
             exchange
         }
-        silu_table = load silu
-        sigmoid_table = load sigmoid
-        divisor = load mean
-        buffer total bf16[batch, rank]
-        if cores == 1 {
-            total[:] = teng.mul(part, factors[0, 0]) on teng[0]
-        } else {
-            buffer sum bf16[batch, rank]
-            let parts = bf16[cores, batch, rank] at a[10, :]
-            sum_cores(sum, parts, batch, rank)
-            total[:] = teng.mul(sum, factors[0, 0]) on teng[0]
-        }
-        d = teng.silu(silu_table, total) on teng[0]
+        mix_up(a, xs, hidden, core * mix_width, factors, part, up_w, up_s, with_router)
+    }
+}
 
-        buffer mixed[streams] bf16[batch, mix_width]
-        for s in 0..streams {
-            buffer gate_in bf16[batch, mix_width]
-            for p in 0..mix_width / 128 {
-                turned = dau.transpose(up_s[s][128 * p..+128, :])
-                params = dau.add_zeros(turned[..rank / 16])
-                gate_in[:, 128 * p..+128] = conv.nvfp4(d, up_w[s][128 * p..+128, :], params) on conv[3 - p % 4]
-            }
-            let unit = s % 4
-            scaled = teng.mul(gate_in, factors[1, 0]) on teng[unit]
-            gate = teng.sigmoid(sigmoid_table, scaled) on teng[unit]
-            let xp = xs[:, s * hidden + core * mix_width..+mix_width]
-            if s == 0 {
-                mixed[s][:] = teng.mul(xp, gate) on teng[unit]
-            } else {
-                mixed[s][:] = teng.mul_add(xp, gate, mixed[s - 1]) on teng[unit]
-            }
+# The second part of the mix, after all cores have their part of the product with `down`. The
+# channels of this core for stream `s` are in columns[:, s * stride + offset..+mix_width].
+def mix_up(a, columns, stride, offset, factors, part, up_w, up_s, with_router) {
+    silu_table = load silu
+    sigmoid_table = load sigmoid
+    divisor = load mean
+    buffer total bf16[batch, rank]
+    if cores == 1 {
+        total[:] = teng.mul(part, factors[0, 0]) on teng[0]
+    } else {
+        buffer sum bf16[batch, rank]
+        let parts = bf16[cores, batch, rank] at a[10, :]
+        sum_cores(sum, parts, batch, rank)
+        total[:] = teng.mul(sum, factors[0, 0]) on teng[0]
+    }
+    d = teng.silu(silu_table, total) on teng[0]
+
+    buffer mixed[streams] bf16[batch, mix_width]
+    for s in 0..streams {
+        buffer gate_in bf16[batch, mix_width]
+        for p in 0..mix_width / 128 {
+            turned = dau.transpose(up_s[s][128 * p..+128, :])
+            params = dau.add_zeros(turned[..rank / 16])
+            gate_in[:, 128 * p..+128] = conv.nvfp4(d, up_w[s][128 * p..+128, :], params) on conv[3 - p % 4]
         }
-        out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
-        let y = bf16[batch, hidden] at a[8, :]
-        y[:, core * mix_width..+mix_width] = store out
-        if with_router {
-            buffer routed bf16[batch, routes]
-            let router = fp4[routes, hidden] at a[6, :]
-            let router_scales = fp8[routes, hidden / 16] at a[7, :]
-            split_product(out, router, router_scales, core * mix_width, mix_width, routed, routes)
-            let scores = bf16[cores, batch, routes] at a[9, :]
-            scores[core, :] = store routed
+        let unit = s % 4
+        scaled = teng.mul(gate_in, factors[1, 0]) on teng[unit]
+        gate = teng.sigmoid(sigmoid_table, scaled) on teng[unit]
+        let xp = columns[:, s * stride + offset..+mix_width]
+        if s == 0 {
+            mixed[s][:] = teng.mul(xp, gate) on teng[unit]
+        } else {
+            mixed[s][:] = teng.mul_add(xp, gate, mixed[s - 1]) on teng[unit]
         }
+    }
+    out = teng.mul(mixed[streams - 1], divisor) on teng[streams % 4]
+    let y = bf16[batch, hidden] at a[8, :]
+    y[:, core * mix_width..+mix_width] = store out
+    if with_router {
+        buffer routed bf16[batch, routes]
+        let router = fp4[routes, hidden] at a[6, :]
+        let router_scales = fp8[routes, hidden / 16] at a[7, :]
+        split_product(out, router, router_scales, core * mix_width, mix_width, routed, routes)
+        let scores = bf16[cores, batch, routes] at a[9, :]
+        scores[core, :] = store routed
     }
 }
