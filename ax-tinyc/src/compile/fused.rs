@@ -1,0 +1,241 @@
+//! Joins matmuls in one kernel. Each stage is a segment of the kernel, so its microcode and its
+//! tensors replace those of the stage before it.
+
+use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
+use super::matmul::{Input, MatMul, Places, SDMA_UNITS};
+use super::schedule::schedule;
+use crate::asm::{pointer_names, Argument, Module, SharedRegion, CORE_SHARED_MEMORY, PARAMS};
+use std::collections::{HashMap, HashSet};
+
+/// A matmul and the names of its data. Stages with the same input name share the input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stage {
+    pub matmul: MatMul,
+    /// An argument of the kernel, or the output of an earlier stage.
+    pub input: String,
+    pub weights: String,
+    pub output: String,
+}
+
+/// Matmuls that run one after the other in one launch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fused {
+    pub name: String,
+    pub stages: Vec<Stage>,
+    /// Stage outputs that the kernel writes to DRAM. A core cannot read the OCM of another core,
+    /// so with more than one core, a stage can only use an earlier output that is in this list.
+    pub outputs: Vec<String>,
+}
+
+/// Shared sync registers for each core, and the one that an exchange uses. The vendor compiler
+/// has one register for each TENG and SDMA unit, and `SDMA1` is the last of them.
+const SHARED_REGISTERS: u32 = 6;
+const EXCHANGE_REGISTER: u32 = 5;
+/// The vendor compiler reserves the registers of four cores in all kernels with these bytes.
+const SHARED_REGISTER_BYTES: u64 = 2 * 4 * SHARED_REGISTERS as u64;
+
+/// Memory that each kernel of the vendor compiler declares.
+fn shared_regions(cores: u32) -> Vec<SharedRegion> {
+    let region = |name: &str, bytes, kind| SharedRegion {
+        name: name.into(),
+        bytes,
+        kind,
+    };
+    let mut regions = vec![region("shmem", 6 << 20, 2)];
+    if cores > 1 {
+        regions.push(region(CORE_SHARED_MEMORY, SHARED_REGISTER_BYTES, 3));
+    }
+    regions
+}
+
+/// Add an argument. Stages that use the same argument must agree on its shape.
+fn add_argument(arguments: &mut Vec<Argument>, new: Argument) -> Result<(), String> {
+    match arguments.iter().find(|a| a.name == new.name) {
+        Some(old) if *old != new => Err(format!(
+            "stages use {} as {:?} and as {:?}",
+            new.name, old.shape, new.shape
+        )),
+        Some(_) => Ok(()),
+        None => {
+            arguments.push(new);
+            Ok(())
+        }
+    }
+}
+
+impl Fused {
+    fn cores(&self) -> Result<u32, String> {
+        let first = self.stages.first().ok_or("a kernel needs a stage")?;
+        Ok(first.matmul.cores)
+    }
+
+    fn is_used_after(&self, name: &str, stage: usize) -> bool {
+        self.stages[stage + 1..].iter().any(|s| s.input == name)
+    }
+
+    /// The module without code, and the start of the constants of each stage.
+    fn header(&self) -> Result<(Module, Vec<u32>), String> {
+        let cores = self.cores()?;
+        let mut module = Module {
+            name: self.name.clone(),
+            ocm: OCM_START..OCM_END,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            shared: shared_regions(cores),
+            constants: Vec::new(),
+            cores: Vec::new(),
+        };
+        let mut produced: HashMap<&str, Argument> = HashMap::new();
+        let mut constants: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut starts = Vec::new();
+        for (index, stage) in self.stages.iter().enumerate() {
+            let matmul = &stage.matmul;
+            matmul.check()?;
+            if matmul.cores != cores {
+                return Err("all stages must use the same number of cores".into());
+            }
+            let input = matmul.input_argument(&stage.input);
+            match produced.get(stage.input.as_str()) {
+                Some(output) if *output != input => {
+                    return Err(format!(
+                        "{} has the shape {:?}, but a stage reads {:?}",
+                        stage.input, output.shape, input.shape
+                    ));
+                }
+                Some(_) => {}
+                None => add_argument(&mut module.inputs, input)?,
+            }
+            add_argument(&mut module.inputs, matmul.weights_argument(&stage.weights))?;
+            let output = matmul.output_argument(&stage.output);
+            let stored = self.outputs.contains(&stage.output);
+            let used = self.is_used_after(&stage.output, index);
+            if used && cores > 1 && !stored {
+                return Err(format!(
+                    "{} must be an output of the kernel, because other cores read it",
+                    stage.output
+                ));
+            }
+            if !used && !stored {
+                return Err(format!("nothing uses {}", stage.output));
+            }
+            if stored {
+                module.outputs.push(output.clone());
+            }
+            if produced.insert(&stage.output, output).is_some() {
+                return Err(format!("two stages write {}", stage.output));
+            }
+            let data = matmul.constants();
+            let next = module.constants.len() as u32;
+            let start = *constants.entry(data.clone()).or_insert(next);
+            if start == next {
+                module.constants.extend(data);
+            }
+            starts.push(start);
+        }
+        for name in &self.outputs {
+            if !produced.contains_key(name.as_str()) {
+                return Err(format!("no stage writes {name}"));
+            }
+        }
+        let mut names = HashSet::new();
+        for name in pointer_names(&module) {
+            if names.contains(&name) {
+                return Err(format!("the name {name} has two uses"));
+            }
+            names.insert(name);
+        }
+        Ok((module, starts))
+    }
+
+    /// The kernel as an assembly module.
+    pub fn module(&self) -> Result<Module, String> {
+        let (mut module, constants) = self.header()?;
+        for core in 0..self.cores()? {
+            let kernel = self.lower(&module, &constants, core)?;
+            module.cores.push(schedule(&kernel)?);
+        }
+        Ok(module)
+    }
+
+    fn lower(&self, module: &Module, constants: &[u32], core: u32) -> Result<Kernel, String> {
+        let cores = self.cores()?;
+        let mut kernel = Kernel::default();
+        let mut in_ocm: HashMap<&str, Tensor> = HashMap::new();
+        // Stage outputs that other cores can be writing.
+        let mut unsynced: HashSet<&str> = HashSet::new();
+        let mut exchanges = 0;
+        for (index, stage) in self.stages.iter().enumerate() {
+            kernel.next_segment();
+            let mut after = None;
+            if unsynced.contains(stage.input.as_str()) {
+                exchanges += 1;
+                after = Some(exchange(&mut kernel, module, core, cores, exchanges)?);
+                unsynced.clear();
+            }
+            let find = |arguments: &[Argument], name: &str| {
+                let argument = arguments.iter().find(|a| a.name == name);
+                argument.map(|a| module.argument_pointers(a)).transpose()
+            };
+            let used_after = |name| self.is_used_after(name, index);
+            let input = match in_ocm.get(stage.input.as_str()) {
+                Some(&tensor) => Input::Ocm(tensor),
+                None => {
+                    let pointers = match find(&module.inputs, &stage.input)? {
+                        Some(pointers) => pointers,
+                        None => find(&module.outputs, &stage.input)?
+                            .ok_or_else(|| format!("{} is not in DRAM", stage.input))?,
+                    };
+                    Input::Dram {
+                        pointers,
+                        after,
+                        keep: used_after(&stage.input),
+                    }
+                }
+            };
+            let places = Places {
+                input,
+                weights: find(&module.inputs, &stage.weights)?
+                    .ok_or_else(|| format!("{} is not an argument", stage.weights))?,
+                constants: module.pointer(PARAMS)?,
+                constants_at: constants[index],
+                keep_output: cores == 1 && used_after(&stage.output),
+                output: find(&module.outputs, &stage.output)?,
+            };
+            let result = stage.matmul.lower(&mut kernel, &places, core)?;
+            if used_after(&stage.input) {
+                in_ocm.insert(&stage.input, result.input);
+            }
+            match result.output {
+                Some(tensor) => {
+                    in_ocm.insert(&stage.output, tensor);
+                }
+                None => {
+                    unsynced.insert(&stage.output);
+                }
+            }
+        }
+        Ok(kernel)
+    }
+}
+
+/// Wait for the outputs of all cores. Returns the tensor that shows that the wait is complete.
+fn exchange(
+    kernel: &mut Kernel,
+    module: &Module,
+    core: u32,
+    cores: u32,
+    count: u16,
+) -> Result<TensorId, String> {
+    let register = |core| (core * SHARED_REGISTERS + EXCHANGE_REGISTER) as u16;
+    let done = kernel.tensor_id();
+    let others = (0..cores).filter(|&other| other != core);
+    let exchange = Exchange {
+        base: module.pointer(CORE_SHARED_MEMORY)?,
+        register: register(core),
+        other_registers: others.map(register).collect(),
+        count,
+        done,
+    };
+    kernel.push(SDMA_UNITS[0], Job::Exchange(exchange));
+    Ok(done)
+}

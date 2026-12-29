@@ -1,7 +1,7 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, View};
-use crate::isa::{AddType, EuId, Inst};
+use super::kernel::{DramAddress, Exchange, View};
+use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{ocm_dma, system_dma};
 use std::collections::HashMap;
 
@@ -23,6 +23,8 @@ enum Cached {
     Scalar(u32),
     /// Result of an address calculation.
     Sum,
+    /// Base of the sync registers that cores share, from the pointer with this index.
+    SharedSync(u32),
 }
 
 /// Emits a register write only if it changes the register.
@@ -87,6 +89,21 @@ impl Stream {
         self.awaited.insert(reg, value);
         self.insts
             .push(Inst::sync(1, 0, reg, 0, 0, 0, false, value));
+    }
+
+    /// Set the shared sync register `register` of this core to `count`, then wait until the
+    /// other cores do the same.
+    pub fn exchange(&mut self, exchange: &Exchange) -> Result<(), String> {
+        let key = Cached::SharedSync(exchange.base);
+        let base = self.load_cached(key, exchange.base * 8, 1)?;
+        let registers = std::iter::once(&exchange.register).chain(&exchange.other_registers);
+        for (index, &register) in registers.enumerate() {
+            let wait = u8::from(index > 0);
+            let (group, count) = (SyncOp::SHARED_GROUP, exchange.count);
+            self.insts
+                .push(Inst::sync(wait, group, register, base, 0, 0, false, count));
+        }
+        Ok(())
     }
 
     /// One transfer of a stream that can only use OCM.

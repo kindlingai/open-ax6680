@@ -113,6 +113,7 @@ fn core_table(fbb: &mut FlatBufferBuilder, module: &Module, code: &CoreCode) -> 
 }
 
 /// Memory for data that cores share. A kernel for many cores must declare it.
+/// The runtime gives the base of the sync registers that cores share, not an address.
 pub const CORE_SHARED_MEMORY: &str = "_sys_global_sm_base";
 pub const PARAMS: &str = "params";
 pub const NEU_TENSOR: &str = "npu_0_dot_neu";

@@ -125,9 +125,11 @@ pub struct LookupJob {
 #[derive(Clone, Debug)]
 pub enum Job {
     /// `offset` is the tensor that holds the loaded byte offset of `from`.
+    /// The load starts when `after` is complete.
     Load {
         from: DramAddress,
         offset: Option<TensorId>,
+        after: Option<TensorId>,
         source: View,
         to: Write,
     },
@@ -139,22 +141,87 @@ pub enum Job {
     },
     Conv(ConvJob),
     Lookup(LookupJob),
+    Exchange(Exchange),
 }
 
+/// Waits until all cores have completed the segments before this one. Then other cores can use
+/// the data that this core wrote to DRAM.
+#[derive(Clone, Debug)]
+pub struct Exchange {
+    /// Index in the table of DRAM pointers of the base for the registers that cores share.
+    pub base: u32,
+    /// Shared sync register of this core.
+    pub register: u16,
+    pub other_registers: Vec<u16>,
+    /// Number of this exchange. The first is 1.
+    pub count: u16,
+    /// Has no data. Jobs that depend on the exchange wait for it.
+    pub done: TensorId,
+}
+
+/// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
     /// Jobs with their units. The order must be valid for execution one by one.
-    pub jobs: Vec<(EuId, Job)>,
+    segments: Vec<Vec<(EuId, Job)>>,
     tensors: usize,
     small_used: u32,
     main_used: u32,
+    kept: u32,
 }
 
 impl Kernel {
-    pub fn tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
-        let bytes = bytes.next_multiple_of(BEAT_BYTES);
+    pub fn segments(&self) -> &[Vec<(EuId, Job)>] {
+        &self.segments
+    }
+
+    /// Start a segment. It can use the OCM of all tensors that are not kept.
+    pub fn next_segment(&mut self) {
+        self.segments.push(Vec::new());
+        self.small_used = 0;
+        self.main_used = 0;
+    }
+
+    pub fn push(&mut self, unit: EuId, job: Job) {
+        let segment = self.segments.last_mut().expect("a segment is open");
+        segment.push((unit, job));
+    }
+
+    pub fn tensor_id(&mut self) -> TensorId {
         let id = TensorId(self.tensors);
         self.tensors += 1;
+        id
+    }
+
+    /// End of the main part of OCM. The tensors that are kept are after it.
+    fn main_end(&self) -> u32 {
+        SMALL_START - self.kept
+    }
+
+    fn check_main(&self) -> Result<(), String> {
+        let needed = self.main_used + self.kept;
+        let available = SMALL_START - OCM_START;
+        if needed > available {
+            return Err(format!(
+                "tensors need {needed} bytes of OCM, but {available} are available"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A tensor that later segments can also use.
+    pub fn kept_tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
+        self.kept += bytes.next_multiple_of(BEAT_BYTES);
+        self.check_main()?;
+        Ok(Tensor {
+            id: self.tensor_id(),
+            address: self.main_end(),
+        })
+    }
+
+    pub fn tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
+        let bytes = bytes.next_multiple_of(BEAT_BYTES);
+        let id = self.tensor_id();
         if SMALL_START + self.small_used + bytes <= OCM_END {
             let address = SMALL_START + self.small_used;
             self.small_used += bytes;
@@ -162,13 +229,7 @@ impl Kernel {
         }
         let address = OCM_START + self.main_used;
         self.main_used += bytes;
-        if address + bytes > SMALL_START {
-            return Err(format!(
-                "tensors need {} bytes of OCM, but {} are available",
-                self.main_used,
-                SMALL_START - OCM_START
-            ));
-        }
+        self.check_main()?;
         Ok(Tensor { id, address })
     }
 
@@ -180,7 +241,7 @@ impl Kernel {
         bytes: &[u32],
         count: u32,
     ) -> Result<Vec<Vec<Tensor>>, String> {
-        let free = SMALL_START - OCM_START - self.main_used;
+        let free = self.main_end() - OCM_START - self.main_used;
         let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
         let mut groups = Vec::new();
         for _ in 0..count.min((free / group).max(1)) {

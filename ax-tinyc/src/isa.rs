@@ -57,6 +57,11 @@ pub struct SyncOp {
     pub value_high: bool,
 }
 
+impl SyncOp {
+    /// The group of the registers that all cores share. Each core has its own group 0.
+    pub const SHARED_GROUP: u8 = 1;
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EuId {
