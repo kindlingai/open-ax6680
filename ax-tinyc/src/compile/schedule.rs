@@ -840,8 +840,14 @@ fn program(code: &ProgramCode) -> Program {
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
         let whens = code.when.iter().enumerate();
+        let mut tested = false;
         for (index, when) in whens.clone().rev() {
             if when.segments.start == number {
+                // Both programs must read the register before the next test changes it.
+                if tested {
+                    statements.push(Inst::barrier().into());
+                }
+                tested = true;
                 statements.extend(code.go_if_zero(when.word, format!("skip{index}")));
             }
         }
