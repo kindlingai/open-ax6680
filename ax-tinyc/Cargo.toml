@@ -1,5 +1,5 @@
 [package]
-name = "open-ax6680-tinyc"
+name = "open-ax8860-tinyc"
 version.workspace = true
 license.workspace = true
 repository.workspace = true

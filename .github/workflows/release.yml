@@ -106,7 +106,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/ax-prof${{ matrix.ext }}" dist/
           cp "target/${{ matrix.target }}/release/ax-sim${{ matrix.ext }}" dist/
           cp "target/${{ matrix.target }}/release/ax-tinyc${{ matrix.ext }}" dist/
-          tar -czf "tessera-ax6680-${{ matrix.target }}.tar.gz" -C dist .
+          tar -czf "open-ax8860-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package (windows)
         if: matrix.archive == 'zip'
@@ -118,13 +118,13 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/ax-prof${{ matrix.ext }}" dist/
           Copy-Item "target/${{ matrix.target }}/release/ax-sim${{ matrix.ext }}" dist/
           Copy-Item "target/${{ matrix.target }}/release/ax-tinyc${{ matrix.ext }}" dist/
-          Compress-Archive -Path dist/* -DestinationPath "tessera-ax6680-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "open-ax8860-${{ matrix.target }}.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tessera-ax6680-${{ matrix.target }}
-          path: tessera-ax6680-${{ matrix.target }}.${{ matrix.archive }}
+          name: open-ax8860-${{ matrix.target }}
+          path: open-ax8860-${{ matrix.target }}.${{ matrix.archive }}
 
   release:
     name: publish release

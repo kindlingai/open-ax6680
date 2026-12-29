@@ -5,8 +5,8 @@ members = ["ax-tinyc", "ax-bench", "ax-sim", "ax-prof"]
 [workspace.package]
 version = "0.1.1"
 license = "MIT"
-repository = "https://github.com/kindlingai/open-ax6680"
+repository = "https://github.com/kindlingai/open-ax8860"
 readme = "README.md"
 
 [workspace.dependencies]
-open-ax6680-tinyc = { path = "ax-tinyc", version = "0.1.1" }
+open-ax8860-tinyc = { path = "ax-tinyc", version = "0.1.1" }

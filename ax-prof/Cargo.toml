@@ -1,5 +1,5 @@
 [package]
-name = "open-ax6680-prof"
+name = "open-ax8860-prof"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,4 +15,4 @@ name = "ax-prof"
 path = "src/main.rs"
 
 [dependencies]
-open-ax6680-tinyc.workspace = true
+open-ax8860-tinyc.workspace = true

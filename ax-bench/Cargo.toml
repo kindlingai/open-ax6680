@@ -1,5 +1,5 @@
 [package]
-name = "open-ax6680-bench"
+name = "open-ax8860-bench"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
