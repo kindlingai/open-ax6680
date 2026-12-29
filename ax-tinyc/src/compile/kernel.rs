@@ -68,7 +68,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TensorId(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +222,36 @@ pub struct Exchange {
     pub count: u16,
     /// Has no data. Jobs that depend on the exchange wait for it.
     pub done: TensorId,
+    /// Shared sync register of this core to clear before the exchange.
+    pub clear: Option<u16>,
+    /// Also wait for all jobs before it. Then no core still loads data that another core
+    /// replaces in the next iteration.
+    pub after_all: bool,
+}
+
+/// Steps of a loop on more than one core. Each step has its own shared sync registers. A core
+/// clears a register after all cores have used it, and before a core can use it again. With
+/// fewer steps, a core can see the value from the last iteration.
+const LOOP_STEPS: u16 = 3;
+
+impl Exchange {
+    /// The shared sync register for a step of a loop. Exchanges in the kernel are step 0.
+    fn step_register(register: u16, step: u16) -> u16 {
+        register - step % LOOP_STEPS
+    }
+
+    fn step(&self, step: u16, done: TensorId) -> Self {
+        let register = |r| Self::step_register(r, step);
+        Self {
+            base: self.base,
+            register: register(self.register),
+            other_registers: self.other_registers.iter().map(|&r| register(r)).collect(),
+            count: 1,
+            done,
+            clear: Some(Self::step_register(self.register, step + 1)),
+            after_all: true,
+        }
+    }
 }
 
 /// Repeats all segments of a kernel.
@@ -237,7 +267,7 @@ pub struct Repeat {
 pub struct Kernel {
     /// Jobs with their units. The order must be valid for execution one by one.
     segments: Vec<Vec<(EuId, Job)>>,
-    pub repeat: Option<Repeat>,
+    repeat: Option<Repeat>,
     tensors: usize,
     small_used: u32,
     main_used: u32,
@@ -247,6 +277,30 @@ pub struct Kernel {
 impl Kernel {
     pub fn segments(&self) -> &[Vec<(EuId, Job)>] {
         &self.segments
+    }
+
+    pub fn repeat(&self) -> Option<Repeat> {
+        self.repeat
+    }
+
+    /// Repeat all segments. If the cores exchange data, they also complete each iteration
+    /// together, so all cores must stop after the same iteration.
+    pub fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = Some(repeat);
+        let mut jobs = self.segments.iter_mut().flatten();
+        let first = jobs.find_map(|(eu, job)| match job {
+            Job::Exchange(exchange) => Some((*eu, exchange)),
+            _ => None,
+        });
+        let Some((eu, first)) = first else {
+            return;
+        };
+        first.clear = Some(Exchange::step_register(first.register, 1));
+        let first = first.clone();
+        for step in 1..LOOP_STEPS {
+            let done = self.tensor_id();
+            self.push(eu, Job::Exchange(first.step(step, done)));
+        }
     }
 
     /// Start a segment. It can use the OCM of all tensors that are not kept.
