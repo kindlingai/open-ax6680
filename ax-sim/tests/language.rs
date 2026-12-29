@@ -2,7 +2,7 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{write_axmodel, Module};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
-use ax_tinyc::kernels::MATMUL_NVFP4;
+use ax_tinyc::kernels::{ECHO, MATMUL_NVFP4};
 
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
 
@@ -67,4 +67,20 @@ fn a_definition_must_have_a_name_and_a_valid_value() {
     for definition in ["batch=0", "inputs=1000", "n_cores=2", "rows=4", "batch"] {
         assert!(source.params(&[definition]).is_err(), "{definition}");
     }
+}
+
+#[test]
+fn cores_that_exchange_data_must_stop_together() {
+    let source = Source::parse(ECHO).expect("a source");
+    for cores in ["n_cores=1", "n_cores=4"] {
+        let module = source.module(&[cores]).expect("a module");
+        write_axmodel(&module).expect("a kernel");
+    }
+    let own_flag = ECHO.replace("while run[0]", "while data[0]");
+    let source = Source::parse(&own_flag).expect("a source");
+    let error = source.module(&["n_cores=4"]).map(|_| ()).expect_err("own");
+    assert!(
+        error.contains("all cores must have the same flag"),
+        "{error}"
+    );
 }
