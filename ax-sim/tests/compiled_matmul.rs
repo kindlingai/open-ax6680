@@ -102,7 +102,7 @@ fn unsupported_shapes_are_errors() {
             ..ONE_CORE
         },
         MatMul {
-            inputs: 4160,
+            inputs: 4112,
             ..NVFP4
         },
         MatMul {
