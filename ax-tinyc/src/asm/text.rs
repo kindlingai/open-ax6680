@@ -1,8 +1,12 @@
 //! Text of a module.
 
-use super::inst::{parse_inst, parse_number, print_inst};
-use super::{Argument, Code, Core, ElementType, Module, Program, SharedRegion, StreamCode};
+use super::inst::{parse_inst, parse_number, print_inst, register_range};
+use super::link::{parse_link, print_link, Channel, Link};
+use super::{
+    Argument, Code, Core, ElementType, FixedData, Module, Program, SharedRegion, StreamCode,
+};
 use crate::isa::EuId;
+use crate::link::GPRS;
 use crate::regs::Space;
 use crate::unit::UnitKind;
 use std::fmt::Write;
@@ -69,8 +73,16 @@ pub fn print(module: &Module) -> Result<String, String> {
         ));
     }
     for bytes in module.constants.chunks(BYTES_IN_LINE) {
-        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        line(format!(".constants {}", hex.join(" ")));
+        line(format!(".constants {}", print_bytes(bytes)));
+    }
+    for fixed in &module.fixed {
+        let name = check_name(&fixed.name)?;
+        for bytes in fixed.bytes.chunks(BYTES_IN_LINE) {
+            line(format!(".fixed {name}, {}", print_bytes(bytes)));
+        }
+    }
+    if let Some(names) = &module.pointers {
+        line(format!(".pointers {}", names.join(", ")));
     }
     for core in &module.cores {
         line("\n.core".into());
@@ -104,7 +116,32 @@ pub fn print(module: &Module) -> Result<String, String> {
             }
         }
     }
+    if let Some(link) = &module.link {
+        line(format!("\n.link r{}", link.sync_base));
+        for channel in &link.channels {
+            line(format!("\n.channel {}", channel.id));
+            for statement in &channel.insts {
+                line(format!("    {}", print_link(statement)));
+            }
+        }
+    }
     Ok(out)
+}
+
+fn print_bytes(bytes: &[u8]) -> String {
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    hex.join(" ")
+}
+
+fn parse_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for byte in hex.split(' ') {
+        let value = u8::from_str_radix(byte, 16)
+            .ok()
+            .filter(|_| byte.len() == 2);
+        bytes.push(value.ok_or_else(|| format!("not a hexadecimal byte: {byte}"))?);
+    }
+    Ok(bytes)
 }
 
 /// Declarations before the first core.
@@ -117,6 +154,8 @@ struct Header {
     outputs: Vec<Argument>,
     shared: Vec<SharedRegion>,
     constants: Vec<u8>,
+    fixed: Vec<FixedData>,
+    pointers: Option<Vec<String>>,
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), String> {
@@ -173,20 +212,30 @@ impl Header {
                 Ok(())
             }
             (".constants", [hex]) => {
-                for byte in hex.split(' ') {
-                    let value = u8::from_str_radix(byte, 16)
-                        .ok()
-                        .filter(|_| byte.len() == 2);
-                    let value = value.ok_or_else(|| format!("not a hexadecimal byte: {byte}"))?;
-                    self.constants.push(value);
+                self.constants.extend(parse_bytes(hex)?);
+                Ok(())
+            }
+            (".fixed", [name, hex]) => {
+                let bytes = parse_bytes(hex)?;
+                match self.fixed.last_mut().filter(|f| f.name == *name) {
+                    Some(fixed) => fixed.bytes.extend(bytes),
+                    None => self.fixed.push(FixedData {
+                        name: check_name(name)?.into(),
+                        bytes,
+                    }),
                 }
                 Ok(())
+            }
+            (".pointers", names) => {
+                let names: Result<Vec<String>, String> =
+                    names.iter().map(|n| Ok(check_name(n)?.into())).collect();
+                set_once(&mut self.pointers, names?)
             }
             _ => Err(format!("incorrect directive: {name} {rest}")),
         }
     }
 
-    fn module(self, cores: Vec<Core>) -> Result<Module, String> {
+    fn module(self, cores: Vec<Core>, link: Option<Link>) -> Result<Module, String> {
         Ok(Module {
             name: self.name.ok_or(".kernel is missing")?,
             ocm: self.ocm.ok_or(".ocm is missing")?,
@@ -194,7 +243,10 @@ impl Header {
             outputs: self.outputs,
             shared: self.shared,
             constants: self.constants,
+            fixed: self.fixed,
+            pointers: self.pointers,
             cores,
+            link,
         })
     }
 }
@@ -206,6 +258,8 @@ enum Section {
     Code,
     Stream(Space),
     Program,
+    Link,
+    Channel,
 }
 
 struct Parser {
@@ -213,6 +267,7 @@ struct Parser {
     label: Option<String>,
     header: Header,
     cores: Vec<Core>,
+    link: Option<Link>,
     section: Section,
 }
 
@@ -283,6 +338,27 @@ impl Parser {
                 });
                 self.section = Section::Program;
             }
+            (".link", [base]) => {
+                let (sync_base, _) = register_range(base, GPRS, 0)?;
+                let link = Link {
+                    sync_base,
+                    channels: Vec::new(),
+                };
+                set_once(&mut self.link, link)?;
+                self.section = Section::Link;
+            }
+            (".channel", [id]) if matches!(self.section, Section::Link | Section::Channel) => {
+                let id = u8::try_from(parse_number(id)?).map_err(|_| "number is too large")?;
+                let link = self.link.as_mut().ok_or("expected .link first")?;
+                if link.channels.iter().any(|c| c.id == id) {
+                    return Err(format!("channel {id} occurs more than once"));
+                }
+                link.channels.push(Channel {
+                    id,
+                    insts: Vec::new(),
+                });
+                self.section = Section::Channel;
+            }
             _ if matches!(self.section, Section::Header) => self.header.directive(name, rest)?,
             _ => return Err(format!("incorrect directive: {name} {rest}")),
         }
@@ -319,7 +395,12 @@ impl Parser {
                 let program = program.ok_or("expected .program first")?;
                 program.statements.push(statement);
             }
-            _ => return Err("an instruction must be in a .stream or a .program".into()),
+            Section::Channel => {
+                let channel = self.link.as_mut().and_then(|l| l.channels.last_mut());
+                let channel = channel.ok_or("expected .channel first")?;
+                channel.insts.push(parse_link(line)?);
+            }
+            _ => return Err("an instruction must be in a .stream, .program or .channel".into()),
         }
         Ok(())
     }
@@ -330,6 +411,7 @@ pub fn parse(text: &str) -> Result<Module, String> {
         label: None,
         header: Header::default(),
         cores: Vec::new(),
+        link: None,
         section: Section::Header,
     };
     for (index, line) in text.lines().enumerate() {
@@ -343,5 +425,5 @@ pub fn parse(text: &str) -> Result<Module, String> {
     if let Some(label) = parser.label {
         return Err(format!("no instruction comes after the label {label}"));
     }
-    parser.header.module(parser.cores)
+    parser.header.module(parser.cores, parser.link)
 }

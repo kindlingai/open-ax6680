@@ -1,6 +1,6 @@
 //! The `.axmodel` container: an ONNX model with one `neu mode` node.
 
-use super::{Argument, Module};
+use super::{Argument, FixedData, Module};
 use flatbuffers::{FlatBufferBuilder, TableFinishedWIPOffset, WIPOffset};
 
 /// Microcode of one core, in the layout of the container.
@@ -18,9 +18,25 @@ pub struct ProgramSpan {
     pub bytes: u32,
 }
 
+/// Microcode of NeuLink, in the layout of the container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkCode {
+    pub words: Vec<u64>,
+    /// Channel, byte offset and size of each program.
+    pub programs: Vec<(u8, u32, u32)>,
+    pub sync_base: u8,
+}
+
 /// Names of the DRAM pointers that the runtime writes at OCM address 0, in order: memory that
 /// is not for one core, each argument and its byte offset, the constants, then core memory.
 pub fn pointer_names(module: &Module) -> Vec<String> {
+    match &module.pointers {
+        Some(names) => names.clone(),
+        None => usual_pointer_names(module),
+    }
+}
+
+pub(super) fn usual_pointer_names(module: &Module) -> Vec<String> {
     let core_region = |name: &str| name == CORE_SHARED_MEMORY;
     let mut names = Vec::new();
     for region in &module.shared {
@@ -34,6 +50,11 @@ pub fn pointer_names(module: &Module) -> Vec<String> {
     }
     if !module.constants.is_empty() {
         names.push(PARAMS.into());
+    }
+    for fixed in &module.fixed {
+        if !names.contains(&fixed.name) {
+            names.push(fixed.name.clone());
+        }
     }
     for region in &module.shared {
         if core_region(&region.name) {
@@ -122,7 +143,50 @@ pub fn offset_name(argument: &Argument) -> String {
     format!("{}_offset", argument.name)
 }
 
-fn neu(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
+/// The table of the NeuLink programs.
+fn link_table(fbb: &mut FlatBufferBuilder, module: &Module, link: &LinkCode) -> Table {
+    let mut regions = Vec::new();
+    for region in &module.shared {
+        if region.name == CORE_SHARED_MEMORY {
+            let name = text(fbb, &region.name);
+            let fields = [
+                (0, name),
+                (1, Field::U64(region.bytes)),
+                (2, Field::U8(region.kind)),
+            ];
+            regions.push(table(fbb, &fields));
+        }
+    }
+    let regions = tables(fbb, &regions);
+    let mut info = Vec::new();
+    for unused in 0..3 {
+        info.push((unused, tables(fbb, &[])));
+    }
+    info.push((3, regions));
+    let info = table(fbb, &info);
+
+    let words = Field::Ref(fbb.create_vector(&link.words).value());
+    let mut programs = Vec::new();
+    for &(channel, offset, bytes) in &link.programs {
+        let fields = [
+            (0, Field::U8(channel)),
+            (1, Field::U32(bytes)),
+            (2, Field::U32(offset)),
+        ];
+        programs.push(table(fbb, &fields));
+    }
+    let programs = tables(fbb, &programs);
+    let microcode = table(fbb, &[(0, programs), (1, words)]);
+    let name = text(fbb, CORE_SHARED_MEMORY);
+    let pair = Field::U32(u32::from(link.sync_base / 2));
+    let pointer = table(fbb, &[(0, name), (1, pair)]);
+    let pointers = tables(fbb, &[pointer]);
+    let code = table(fbb, &[(0, Field::Ref(microcode.value())), (1, pointers)]);
+    let code = tables(fbb, &[code]);
+    table(fbb, &[(0, Field::Ref(info.value())), (1, code)])
+}
+
+fn neu(module: &Module, cores: &[CoreCode], link: Option<&LinkCode>) -> Vec<u8> {
     const OFFSET_BYTES: u64 = 4;
     const TARGET_AX8860P: u8 = 4;
     let fbb = &mut FlatBufferBuilder::new();
@@ -140,17 +204,30 @@ fn neu(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
         constants.push(table(fbb, &[(0, contents), (1, name)]));
         params.push(tensor(fbb, PARAMS, module.constants.len() as u64));
     }
+    for FixedData { name, bytes } in &module.fixed {
+        let contents = Field::Ref(fbb.create_vector(bytes).value());
+        let label = text(fbb, name);
+        constants.push(table(fbb, &[(0, contents), (1, label)]));
+        params.push(tensor(fbb, name, bytes.len() as u64));
+    }
     let constants = tables(fbb, &constants);
     let params = tables(fbb, &params);
+    let is_fixed = |name: &String| module.fixed.iter().any(|f| f.name == *name);
 
     let mut inputs = Vec::new();
     for argument in &module.inputs {
         inputs.push(tensor(fbb, &argument.name, argument.bytes()));
-        inputs.push(tensor(fbb, &offset_name(argument), OFFSET_BYTES));
+        let offset = offset_name(argument);
+        if !is_fixed(&offset) {
+            inputs.push(tensor(fbb, &offset, OFFSET_BYTES));
+        }
     }
     let mut outputs = Vec::new();
     for argument in &module.outputs {
-        inputs.push(tensor(fbb, &offset_name(argument), OFFSET_BYTES));
+        let offset = offset_name(argument);
+        if !is_fixed(&offset) {
+            inputs.push(tensor(fbb, &offset, OFFSET_BYTES));
+        }
         outputs.push(tensor(fbb, &argument.name, argument.bytes()));
     }
     let inputs = tables(fbb, &inputs);
@@ -178,10 +255,11 @@ fn neu(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
         ],
     );
 
+    let link = link.map(|link| link_table(fbb, module, link));
     let version = table(fbb, &[(0, Field::U8(1)), (1, Field::U8(1))]);
     let target = table(fbb, &[(0, Field::U8(TARGET_AX8860P))]);
     let name = text(fbb, &module.name);
-    let fields = [
+    let mut fields = vec![
         (0, Field::Ref(version.value())),
         (1, Field::Ref(target.value())),
         (3, Field::U8(1)),
@@ -190,6 +268,7 @@ fn neu(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
         (6, constants),
         (7, core_tables),
     ];
+    fields.extend(link.map(|link| (8, Field::Ref(link.value()))));
     let root = table(fbb, &fields);
     fbb.finish_minimal(root);
     fbb.finished_data().to_vec()
@@ -286,13 +365,13 @@ fn node(module: &Module) -> Message {
 }
 
 /// Write the model file for a kernel.
-pub fn axmodel(module: &Module, cores: &[CoreCode]) -> Vec<u8> {
+pub fn axmodel(module: &Module, cores: &[CoreCode], link: Option<&LinkCode>) -> Vec<u8> {
     const IR_VERSION: u64 = 10;
     const OPSET: u64 = 18;
     const TENSOR_UINT8: u64 = 2;
     /// Format version of the container: a small protobuf message in base64.
     const EXTRA_DATA: &str = "EgEwIgAoCQ==";
-    let neu = neu(module, cores);
+    let neu = neu(module, cores, link);
     let tensor = Message::default()
         .number(1, neu.len() as u64)
         .number(2, TENSOR_UINT8)

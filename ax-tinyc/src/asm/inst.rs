@@ -101,18 +101,28 @@ fn field<T: TryFrom<u32>>(text: &str, max: u32) -> Result<T, String> {
     T::try_from(value).map_err(|_| format!("{text} is too large"))
 }
 
-fn gpr(text: &str) -> Result<u8, String> {
+/// `registers` is the number of general registers that the instruction can select.
+fn register_index(text: &str, registers: u8) -> Result<u8, String> {
     let index = text
         .strip_prefix('r')
         .and_then(|n| n.parse::<u8>().ok())
-        .filter(|&n| n < GPRS && text == format!("r{n}"));
-    index.ok_or_else(|| format!("expected a register r0 to r63, not {text}"))
+        .filter(|&n| n < registers && text == format!("r{n}"));
+    index.ok_or_else(|| format!("expected a register r0 to r{}, not {text}", registers - 1))
+}
+
+fn gpr(text: &str) -> Result<u8, String> {
+    register_index(text, GPRS)
 }
 
 /// A register or a range such as `r2..r3`: the first register and the count minus one.
-fn gpr_range(text: &str, max_count_m1: u8) -> Result<(u8, u8), String> {
+pub(super) fn register_range(
+    text: &str,
+    registers: u8,
+    max_count_m1: u8,
+) -> Result<(u8, u8), String> {
     let (first, last) = text.split_once("..").unwrap_or((text, text));
-    let (first, last) = (gpr(first)?, gpr(last)?);
+    let first = register_index(first, registers)?;
+    let last = register_index(last, registers)?;
     let count_m1 = last
         .checked_sub(first)
         .filter(|&n| n <= max_count_m1)
@@ -120,7 +130,11 @@ fn gpr_range(text: &str, max_count_m1: u8) -> Result<(u8, u8), String> {
     Ok((first, count_m1))
 }
 
-fn print_range(first: u8, count_m1: u8) -> String {
+fn gpr_range(text: &str, max_count_m1: u8) -> Result<(u8, u8), String> {
+    register_range(text, GPRS, max_count_m1)
+}
+
+pub(super) fn print_range(first: u8, count_m1: u8) -> String {
     if count_m1 == 0 {
         format!("r{first}")
     } else {
@@ -151,13 +165,13 @@ fn print_memory(base: u8, words: u32) -> Result<String, String> {
 }
 
 /// The operands of one line.
-struct Operands<'a> {
+pub(super) struct Operands<'a> {
     all: Vec<&'a str>,
     next: usize,
 }
 
 impl<'a> Operands<'a> {
-    fn new(text: &'a str) -> Result<Self, String> {
+    pub(super) fn new(text: &'a str) -> Result<Self, String> {
         let mut all = Vec::new();
         if !text.is_empty() {
             all.extend(text.split(',').map(str::trim));
@@ -174,12 +188,12 @@ impl<'a> Operands<'a> {
         operand
     }
 
-    fn take(&mut self) -> Result<&'a str, String> {
+    pub(super) fn take(&mut self) -> Result<&'a str, String> {
         self.optional()
             .ok_or_else(|| "an operand is missing".into())
     }
 
-    fn finish(&self) -> Result<(), String> {
+    pub(super) fn finish(&self) -> Result<(), String> {
         match self.all.get(self.next) {
             Some(extra) => Err(format!("unexpected operand: {extra}")),
             None => Ok(()),

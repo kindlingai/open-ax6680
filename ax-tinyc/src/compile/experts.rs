@@ -2,7 +2,7 @@
 //! Each core calculates complete experts, and then the cores add their sums.
 
 use super::function::Function;
-use super::fused::{exchange, pointers, shared_regions};
+use super::fused::{exchange, exchange_registers, pointers, shared_regions};
 use super::kernel::{
     Job, Kernel, Read, Tensor, VectorJob, VectorOp, View, BEAT_BYTES, OCM_END, OCM_START,
 };
@@ -147,8 +147,11 @@ impl Experts {
             ocm: OCM_START..OCM_END,
             inputs,
             outputs,
-            shared: shared_regions(self.cores),
+            shared: shared_regions(exchange_registers(self.cores)),
             constants,
+            fixed: Vec::new(),
+            pointers: None,
+            link: None,
             cores: Vec::new(),
         })
     }
