@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/kindlingai/open-ax6680/compare/v0.1.0...v0.1.1) (2026-12-29)
+
+
+### Features
+
+* publish the crates to crates.io ([#6](https://github.com/kindlingai/open-ax6680/issues/6)) ([c06edd7](https://github.com/kindlingai/open-ax6680/commit/c06edd7d7bce51d347e90338dff786fd8cdff8ae))
+
 ## 0.1.0 (2026-12-29)
 
 

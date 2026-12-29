@@ -36,28 +36,28 @@ dependencies = [
 
 [[package]]
 name = "open-ax6680-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "open-ax6680-prof"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "open-ax6680-tinyc",
 ]
 
 [[package]]
 name = "open-ax6680-sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "open-ax6680-tinyc",
 ]
 
 [[package]]
 name = "open-ax6680-tinyc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flatbuffers",
 ]
