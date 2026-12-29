@@ -1,25 +1,14 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, Pointer, View};
+use super::kernel::{DramAddress, View};
 use crate::isa::{AddType, EuId, Inst};
+use crate::regs::{ocm_dma, system_dma};
 use std::collections::HashMap;
 
-/// Register that starts a job.
-pub const REG_START: u8 = 0x0;
-/// CRC of the data that a DMA stream moves. Zero turns the check off.
-pub const REG_CRC: u8 = 0x1;
-const REG_LINE_BYTES: u8 = 0x2;
-const REG_BASE: u8 = 0x3;
-
-/// Registers after `REG_LINE_BYTES` differ by one between the two DMA types.
-const OCM_ADDRESS: u8 = 0x4;
-const SYSTEM_ADDRESS: u8 = 0x5;
-const SYSTEM_TARGET: u8 = 0xe;
 const TARGET_OCM: u32 = 0;
 const TARGET_DRAM: u32 = 0x40;
 const LOOPS: u8 = 4;
 /// How a CONV output stream combines its data with the data in OCM.
-const OCM_WRITE_MODE: u8 = 0xd;
 const REPLACE: u32 = 0;
 const ADD_PARTIAL_SUMS: u32 = 0xb;
 
@@ -29,7 +18,7 @@ const GPRS: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Cached {
-    Pointer(Pointer),
+    Pointer(u32),
     /// Value of the scalar at an OCM address.
     Scalar(u32),
     /// Result of an address calculation.
@@ -43,6 +32,8 @@ pub struct Stream {
     regs: [Option<u32>; 256],
     gprs: HashMap<Cached, u8>,
     next_gpr: u8,
+    /// Highest value of each sync register that the stream waited for.
+    awaited: HashMap<u16, u16>,
 }
 
 impl Default for Stream {
@@ -52,6 +43,7 @@ impl Default for Stream {
             regs: [None; 256],
             gprs: HashMap::new(),
             next_gpr: FIRST_FREE_GPR,
+            awaited: HashMap::new(),
         }
     }
 }
@@ -74,7 +66,7 @@ impl Stream {
 
     pub fn start(&mut self, value: u32) {
         self.insts
-            .push(Inst::ldi(EuId::Dispatcher, REG_START, value));
+            .push(Inst::ldi(EuId::Dispatcher, ocm_dma::START, value));
     }
 
     pub fn wait_idle(&mut self) {
@@ -87,8 +79,12 @@ impl Stream {
             .push(Inst::sync(0, 0, reg, 0, 0, 0, false, value));
     }
 
-    /// Wait until a sync register is at least `value`.
+    /// Wait until a sync register is at least `value`. Sync registers only increase.
     pub fn wait_for(&mut self, reg: u16, value: u16) {
+        if self.awaited.get(&reg).is_some_and(|&last| last >= value) {
+            return;
+        }
+        self.awaited.insert(reg, value);
         self.insts
             .push(Inst::sync(1, 0, reg, 0, 0, 0, false, value));
     }
@@ -104,31 +100,31 @@ impl Stream {
     }
 
     fn ocm_transfer_in_mode(&mut self, view: &View, mode: u32) -> Result<(), String> {
-        self.set(REG_LINE_BYTES, view.line_bytes - 1);
-        self.move_gprs(0, REG_BASE, 1);
-        self.set(OCM_ADDRESS, view.address);
-        self.loops(OCM_ADDRESS + 1, view)?;
-        self.set(OCM_WRITE_MODE, mode);
+        self.set(ocm_dma::LINE_BYTES_M1, view.line_bytes - 1);
+        self.move_gprs(0, ocm_dma::BASE, 1);
+        self.set(ocm_dma::ADDRESS, view.address);
+        self.loops(ocm_dma::STRIDE0, view)?;
+        self.set(ocm_dma::WRITE_MODE, mode);
         self.run_transfer(0);
         Ok(())
     }
 
     /// One transfer of an SDMA system stream in OCM.
     pub fn system_ocm_transfer(&mut self, view: &View) -> Result<(), String> {
-        self.set(REG_LINE_BYTES, view.line_bytes - 1);
-        self.move_gprs(0, REG_BASE, 2);
-        self.set(SYSTEM_ADDRESS, view.address);
-        self.loops(SYSTEM_ADDRESS + 1, view)?;
-        self.set(SYSTEM_TARGET, TARGET_OCM);
+        self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
+        self.move_gprs(0, system_dma::BASE_LO, 2);
+        self.set(system_dma::ADDRESS, view.address);
+        self.loops(system_dma::STRIDE0, view)?;
+        self.set(system_dma::TARGET, TARGET_OCM);
         self.run_transfer(0);
         Ok(())
     }
 
     /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
     pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
-        self.set(REG_LINE_BYTES, view.line_bytes - 1);
-        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer.0 * 8, 2)?;
-        self.move_gprs(pointer, REG_BASE, 2);
+        self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
+        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer * 8, 2)?;
+        self.move_gprs(pointer, system_dma::BASE_LO, 2);
         match from.offset_at {
             Some(scalar) => {
                 let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1)?;
@@ -136,18 +132,18 @@ impl Stream {
                 let imm = view.address as i32;
                 self.insts
                     .push(Inst::add(AddType::SetGprAndImm, sum, offset, imm));
-                self.move_gprs(sum, SYSTEM_ADDRESS, 1);
+                self.move_gprs(sum, system_dma::ADDRESS, 1);
             }
-            None => self.set(SYSTEM_ADDRESS, view.address),
+            None => self.set(system_dma::ADDRESS, view.address),
         }
-        self.loops(SYSTEM_ADDRESS + 1, view)?;
-        self.set(SYSTEM_TARGET, TARGET_DRAM);
+        self.loops(system_dma::STRIDE0, view)?;
+        self.set(system_dma::TARGET, TARGET_DRAM);
         self.run_transfer(from.crc);
         Ok(())
     }
 
     fn run_transfer(&mut self, crc: u32) {
-        self.set(REG_CRC, crc);
+        self.set(ocm_dma::CRC, crc);
         self.start(1);
         self.wait_idle();
     }

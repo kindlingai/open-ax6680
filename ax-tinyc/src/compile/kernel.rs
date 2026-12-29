@@ -9,13 +9,10 @@ pub const OCM_END: u32 = 0x70_0000;
 /// Tensors that fit go in the last part of OCM, away from the weights.
 const SMALL_START: u32 = 0x6f_8000;
 
-/// Index in the table of DRAM pointers that the runtime writes at OCM address 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Pointer(pub u32);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DramAddress {
-    pub pointer: Pointer,
+    /// Index in the table of DRAM pointers.
+    pub pointer: u32,
     /// OCM address of a loaded byte offset that the runtime supplies.
     pub offset_at: Option<u32>,
     pub crc: u32,
@@ -56,7 +53,7 @@ impl View {
         view
     }
 
-    fn lines(&self) -> u32 {
+    pub fn lines(&self) -> u32 {
         self.loops.iter().map(|l| l.count).product()
     }
 
@@ -69,7 +66,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TensorId(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +114,14 @@ pub struct ConvJob {
     pub output_channels: u32,
 }
 
+/// Replaces each byte of `codes` with its 16-bit entry of `table`.
+#[derive(Clone, Debug)]
+pub struct LookupJob {
+    pub table: Read,
+    pub codes: Read,
+    pub output: Write,
+}
+
 #[derive(Clone, Debug)]
 pub enum Job {
     /// `offset` is the tensor that holds the loaded byte offset of `from`.
@@ -133,6 +138,7 @@ pub enum Job {
         target: View,
     },
     Conv(ConvJob),
+    Lookup(LookupJob),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,11 +172,22 @@ impl Kernel {
         Ok(Tensor { id, address })
     }
 
-    /// At most `count` tensors of `bytes`, as many as fit in the main part of OCM. A job can
-    /// write new data to a tensor again when only CONV jobs read the old data.
-    pub fn tensors_that_fit(&mut self, bytes: u32, count: u32) -> Result<Vec<Tensor>, String> {
+    /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in the main
+    /// part of OCM. A job can write new data to a tensor again when no SDMA job reads the old
+    /// data.
+    pub fn groups_that_fit(
+        &mut self,
+        bytes: &[u32],
+        count: u32,
+    ) -> Result<Vec<Vec<Tensor>>, String> {
         let free = SMALL_START - OCM_START - self.main_used;
-        let fit = count.min((free / bytes.next_multiple_of(BEAT_BYTES)).max(1));
-        (0..fit).map(|_| self.tensor(bytes)).collect()
+        let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
+        let mut groups = Vec::new();
+        for _ in 0..count.min((free / group).max(1)) {
+            let tensors: Result<Vec<Tensor>, String> =
+                bytes.iter().map(|&b| self.tensor(b)).collect();
+            groups.push(tensors?);
+        }
+        Ok(groups)
     }
 }

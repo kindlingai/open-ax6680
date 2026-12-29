@@ -40,7 +40,7 @@ pub struct PatchReport {
     pub sites_patched: usize,
 }
 
-fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, usize), String> {
+pub(crate) fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, usize), String> {
     let mut val = 0u64;
     let mut shift = 0u32;
     while i < end {
@@ -58,7 +58,7 @@ fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, usize), Str
     Err("truncated protobuf varint".into())
 }
 
-fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Result<usize, String> {
+pub(crate) fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Result<usize, String> {
     match wt {
         0 => Ok(read_varint(buf, i, end)?.1),
         1 => {
@@ -159,7 +159,7 @@ fn fb_u16(fb: &[u8], off: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn fb_u32(fb: &[u8], off: usize) -> Result<u32, String> {
+pub(crate) fn fb_u32(fb: &[u8], off: usize) -> Result<u32, String> {
     let bytes = fb.get(off..off + 4).ok_or("FlatBuffer u32 out of bounds")?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
@@ -170,7 +170,7 @@ fn fb_i32(fb: &[u8], off: usize) -> Result<i32, String> {
 }
 
 /// Position of a table field, or `None` if the table does not store it.
-fn fb_field(fb: &[u8], table: usize, index: usize) -> Result<Option<usize>, String> {
+pub(crate) fn fb_field(fb: &[u8], table: usize, index: usize) -> Result<Option<usize>, String> {
     let vtable = table as i64 - i64::from(fb_i32(fb, table)?);
     let vtable = usize::try_from(vtable).map_err(|_| "FlatBuffer vtable out of bounds")?;
     let slot = 4 + 2 * index;
@@ -182,14 +182,14 @@ fn fb_field(fb: &[u8], table: usize, index: usize) -> Result<Option<usize>, Stri
 }
 
 /// Position that a required offset field refers to.
-fn fb_follow(fb: &[u8], table: usize, index: usize) -> Result<usize, String> {
+pub(crate) fn fb_follow(fb: &[u8], table: usize, index: usize) -> Result<usize, String> {
     let field = fb_field(fb, table, index)?
         .ok_or_else(|| format!("FlatBuffer table at {table:#x} has no field {index}"))?;
     Ok(field + fb_u32(fb, field)? as usize)
 }
 
 /// Positions of the tables in a vector.
-fn fb_tables(fb: &[u8], vector: usize) -> Result<Vec<usize>, String> {
+pub(crate) fn fb_tables(fb: &[u8], vector: usize) -> Result<Vec<usize>, String> {
     let mut tables = Vec::new();
     for i in 0..fb_u32(fb, vector)? as usize {
         let at = vector + 4 + 4 * i;
@@ -298,7 +298,7 @@ pub(crate) fn compressed_crc(data: &[u8]) -> u32 {
     crc32_mpeg2(&padded)
 }
 
-fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>, String> {
+pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>, String> {
     let mut regs = [None::<(usize, u32)>; 256];
     let mut chunks = Vec::new();
     let mut history = Vec::new();
@@ -351,7 +351,7 @@ fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>, String> {
     Ok(chunks)
 }
 
-fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
+pub(crate) fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
     history.extend_from_slice(raw);
     let excess = history.len().saturating_sub(lz::WINDOW);
     history.drain(..excess);

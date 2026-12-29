@@ -1,0 +1,347 @@
+//! Text of a module.
+
+use super::inst::{parse_inst, parse_number, print_inst};
+use super::{Argument, Code, Core, ElementType, Module, Program, SharedRegion, StreamCode};
+use crate::isa::EuId;
+use crate::regs::Space;
+use crate::unit::UnitKind;
+use std::fmt::Write;
+use std::ops::Range;
+
+const VERSION: &str = "1";
+const BYTES_IN_LINE: usize = 32;
+
+fn check_name(name: &str) -> Result<&str, String> {
+    let valid = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    if name.is_empty() || !name.chars().all(valid) {
+        return Err(format!("incorrect name: {name:?}"));
+    }
+    Ok(name)
+}
+
+fn stream_name(eu: EuId, slot: usize) -> Result<String, String> {
+    let kind = UnitKind::of(eu)?;
+    let stream = kind.streams().get(slot);
+    let (name, _) = stream.ok_or_else(|| format!("{kind:?} has no stream {slot}"))?;
+    Ok(format!("{}.{name}", eu.name()))
+}
+
+fn parse_stream_name(text: &str) -> Result<(EuId, usize), String> {
+    let (unit, name) = text
+        .split_once('.')
+        .ok_or_else(|| format!("expected unit.stream, not {text}"))?;
+    let eu = EuId::parse(unit)?;
+    let streams = UnitKind::of(eu)?.streams();
+    let slot = streams.iter().position(|(n, _)| *n == name);
+    Ok((
+        eu,
+        slot.ok_or_else(|| format!("{unit} has no stream {name}"))?,
+    ))
+}
+
+pub fn print(module: &Module) -> Result<String, String> {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!(".axasm {VERSION}"));
+    line(format!(".kernel {}", check_name(&module.name)?));
+    line(format!(
+        ".ocm {:#x}, {:#x}",
+        module.ocm.start, module.ocm.end
+    ));
+    for (directive, arguments) in [(".input", &module.inputs), (".output", &module.outputs)] {
+        for argument in arguments {
+            let name = check_name(&argument.name)?;
+            let mut text = format!("{directive} {name}, {}", argument.element.name());
+            for size in &argument.shape {
+                write!(text, ", {size}").expect("write to a string");
+            }
+            line(text);
+        }
+    }
+    for region in &module.shared {
+        let name = check_name(&region.name)?;
+        line(format!(
+            ".shared {name}, {:#x}, {}",
+            region.bytes, region.kind
+        ));
+    }
+    for bytes in module.constants.chunks(BYTES_IN_LINE) {
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        line(format!(".constants {}", hex.join(" ")));
+    }
+    for core in &module.cores {
+        line("\n.core".into());
+        for code in &core.code {
+            let mut text = format!("\n.code {}", check_name(&code.name)?);
+            for address in &code.ocm {
+                write!(text, ", {address:#x}").expect("write to a string");
+            }
+            line(text);
+            for stream in &code.streams {
+                let label = check_name(&stream.label)?;
+                let name = stream_name(stream.eu, stream.slot)?;
+                line(format!(".stream {label}, {name}"));
+                let space = Space::of_stream(stream.kind()?, stream.slot)?;
+                for inst in &stream.insts {
+                    let text = print_inst(space, &(*inst).into());
+                    line(format!(
+                        "    {}",
+                        text.map_err(|e| format!("{label}: {e}"))?
+                    ));
+                }
+            }
+        }
+        for program in &core.programs {
+            line(format!("\n.program {}", program.vnpu));
+            for statement in &program.statements {
+                if let Some(label) = &statement.label {
+                    line(format!("{}:", check_name(label)?));
+                }
+                line(format!("    {}", print_inst(Space::Dispatcher, statement)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Declarations before the first core.
+#[derive(Default)]
+struct Header {
+    version: bool,
+    name: Option<String>,
+    ocm: Option<Range<u32>>,
+    inputs: Vec<Argument>,
+    outputs: Vec<Argument>,
+    shared: Vec<SharedRegion>,
+    constants: Vec<u8>,
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), String> {
+    match slot.replace(value) {
+        Some(_) => Err("this directive can occur only once".into()),
+        None => Ok(()),
+    }
+}
+
+fn argument(operands: &[&str]) -> Result<Argument, String> {
+    let [name, element, shape @ ..] = operands else {
+        return Err("expected a name, a type and a shape".into());
+    };
+    let types = ElementType::ALL.iter();
+    let element = types.copied().find(|e| e.name() == *element);
+    let shape: Result<Vec<u32>, String> = shape.iter().map(|n| parse_number(n)).collect();
+    let shape = shape?;
+    if shape.is_empty() || shape.contains(&0) {
+        return Err("a shape needs one size or more, and no size can be 0".into());
+    }
+    Ok(Argument {
+        name: check_name(name)?.into(),
+        element: element.ok_or("unknown element type")?,
+        shape,
+    })
+}
+
+impl Header {
+    fn directive(&mut self, name: &str, rest: &str) -> Result<(), String> {
+        let operands: Vec<&str> = rest.split(',').map(str::trim).collect();
+        match (name, operands.as_slice()) {
+            (".kernel", [name]) => set_once(&mut self.name, check_name(name)?.into()),
+            (".ocm", [start, end]) => {
+                let range = parse_number(start)?..parse_number(end)?;
+                if range.is_empty() {
+                    return Err("the OCM range is empty".into());
+                }
+                set_once(&mut self.ocm, range)
+            }
+            (".input", operands) => {
+                self.inputs.push(argument(operands)?);
+                Ok(())
+            }
+            (".output", operands) => {
+                self.outputs.push(argument(operands)?);
+                Ok(())
+            }
+            (".shared", [name, bytes, kind]) => {
+                self.shared.push(SharedRegion {
+                    name: check_name(name)?.into(),
+                    bytes: parse_number(bytes)?.into(),
+                    kind: u8::try_from(parse_number(kind)?).map_err(|_| "kind is too large")?,
+                });
+                Ok(())
+            }
+            (".constants", [hex]) => {
+                for byte in hex.split(' ') {
+                    let value = u8::from_str_radix(byte, 16)
+                        .ok()
+                        .filter(|_| byte.len() == 2);
+                    let value = value.ok_or_else(|| format!("not a hexadecimal byte: {byte}"))?;
+                    self.constants.push(value);
+                }
+                Ok(())
+            }
+            _ => Err(format!("incorrect directive: {name} {rest}")),
+        }
+    }
+
+    fn module(self, cores: Vec<Core>) -> Result<Module, String> {
+        Ok(Module {
+            name: self.name.ok_or(".kernel is missing")?,
+            ocm: self.ocm.ok_or(".ocm is missing")?,
+            inputs: self.inputs,
+            outputs: self.outputs,
+            shared: self.shared,
+            constants: self.constants,
+            cores,
+        })
+    }
+}
+
+/// Where the instructions of the next lines go.
+enum Section {
+    Header,
+    Core,
+    Code,
+    Stream(Space),
+    Program,
+}
+
+struct Parser {
+    /// Label for the next statement of a program.
+    label: Option<String>,
+    header: Header,
+    cores: Vec<Core>,
+    section: Section,
+}
+
+impl Parser {
+    fn core(&mut self) -> Result<&mut Core, String> {
+        self.cores
+            .last_mut()
+            .ok_or_else(|| "expected .core first".into())
+    }
+
+    fn directive(&mut self, name: &str, rest: &str) -> Result<(), String> {
+        let operands: Vec<&str> = rest.split(',').map(str::trim).collect();
+        match (name, operands.as_slice()) {
+            (".axasm", [version]) => {
+                if *version != VERSION || self.header.version {
+                    return Err(format!("expected one .axasm {VERSION}"));
+                }
+                self.header.version = true;
+            }
+            _ if !self.header.version => return Err(format!("expected .axasm {VERSION} first")),
+            (".core", [""]) => {
+                self.cores.push(Core::default());
+                self.section = Section::Core;
+            }
+            (".code", [name, ocm @ ..]) if !ocm.is_empty() => {
+                let ocm: Result<Vec<u32>, String> = ocm.iter().map(|n| parse_number(n)).collect();
+                let code = Code {
+                    name: check_name(name)?.into(),
+                    ocm: ocm?,
+                    streams: Vec::new(),
+                };
+                let core = self.core()?;
+                if core.code.iter().any(|c| c.name == code.name) {
+                    return Err(format!("{name} occurs more than once"));
+                }
+                core.code.push(code);
+                self.section = Section::Code;
+            }
+            (".stream", [label, stream]) => {
+                if !matches!(self.section, Section::Code | Section::Stream(_)) {
+                    return Err("expected .code first".into());
+                }
+                let (eu, slot) = parse_stream_name(stream)?;
+                let label: String = check_name(label)?.into();
+                let core = self.core()?;
+                let mut streams = core.code.iter().flat_map(|c| &c.streams);
+                if streams.any(|s| s.label == label) {
+                    return Err(format!("{label} occurs more than once"));
+                }
+                let code = core.code.last_mut().ok_or("expected .code first")?;
+                code.streams.push(StreamCode {
+                    label,
+                    eu,
+                    slot,
+                    insts: Vec::new(),
+                });
+                self.section = Section::Stream(Space::of_stream(UnitKind::of(eu)?, slot)?);
+            }
+            (".program", [vnpu]) => {
+                let vnpu = u8::try_from(parse_number(vnpu)?).map_err(|_| "number is too large")?;
+                let core = self.core()?;
+                if core.programs.iter().any(|p| p.vnpu == vnpu) {
+                    return Err(format!("program {vnpu} occurs more than once"));
+                }
+                core.programs.push(Program {
+                    vnpu,
+                    statements: Vec::new(),
+                });
+                self.section = Section::Program;
+            }
+            _ if matches!(self.section, Section::Header) => self.header.directive(name, rest)?,
+            _ => return Err(format!("incorrect directive: {name} {rest}")),
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &str) -> Result<(), String> {
+        if line.starts_with('.') {
+            if let Some(label) = &self.label {
+                return Err(format!("no instruction comes after the label {label}"));
+            }
+            let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+            return self.directive(name, rest.trim());
+        }
+        match self.section {
+            Section::Stream(space) => {
+                let statement = parse_inst(space, line)?;
+                if statement.symbol.is_some() {
+                    return Err("only a program can use symbols".into());
+                }
+                let code = self.core()?.code.last_mut();
+                let stream = code.and_then(|c| c.streams.last_mut());
+                let stream = stream.ok_or("expected .stream first")?;
+                stream.insts.push(statement.inst);
+            }
+            Section::Program => {
+                if let Some(label) = line.strip_suffix(':') {
+                    return set_once(&mut self.label, check_name(label)?.into())
+                        .map_err(|_| "an instruction can have only one label".into());
+                }
+                let mut statement = parse_inst(Space::Dispatcher, line)?;
+                statement.label = self.label.take();
+                let program = self.core()?.programs.last_mut();
+                let program = program.ok_or("expected .program first")?;
+                program.statements.push(statement);
+            }
+            _ => return Err("an instruction must be in a .stream or a .program".into()),
+        }
+        Ok(())
+    }
+}
+
+pub fn parse(text: &str) -> Result<Module, String> {
+    let mut parser = Parser {
+        label: None,
+        header: Header::default(),
+        cores: Vec::new(),
+        section: Section::Header,
+    };
+    for (index, line) in text.lines().enumerate() {
+        let code = line.split_once(';').map_or(line, |(code, _)| code).trim();
+        if !code.is_empty() {
+            parser
+                .line(code)
+                .map_err(|e| format!("line {}: {e}", index + 1))?;
+        }
+    }
+    if let Some(label) = parser.label {
+        return Err(format!("no instruction comes after the label {label}"));
+    }
+    parser.header.module(parser.cores)
+}
