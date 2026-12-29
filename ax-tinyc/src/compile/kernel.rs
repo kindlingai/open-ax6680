@@ -283,6 +283,7 @@ pub struct Kernel {
     /// Segments that run again until the 32-bit value at an OCM address is not 0.
     until: BTreeMap<usize, u32>,
     when: Vec<When>,
+    stored: bool,
     tensors: usize,
     small_used: u32,
     main_used: u32,
@@ -304,6 +305,15 @@ impl Kernel {
 
     pub fn when(&self) -> &[When] {
         &self.when
+    }
+
+    /// Whether the microcode is not compressed.
+    pub fn stored(&self) -> bool {
+        self.stored
+    }
+
+    pub fn set_stored(&mut self, stored: bool) {
+        self.stored = stored;
     }
 
     /// Run the last segment again until the value at the OCM address `word` is not 0.

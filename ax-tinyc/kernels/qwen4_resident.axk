@@ -38,7 +38,11 @@ param product_buffers = 4 in 1..=1024
 param experts = 9 in 1..=1024
 param inner = 512 in 512..=1048576 step 512
 
+# The device decodes microcode without compression in less time, but the file is 5 times larger.
+param compressed = 0 in [0, 1]
+
 cores n_cores
+compress compressed
 include "nvfp4.axk"
 include "hyper_mix.axk"
 include "experts.axk"

@@ -272,6 +272,8 @@ pub struct Chunk {
     /// OCM byte address.
     pub dst: usize,
     pub raw: Vec<u8>,
+    /// The compressed bytes have no matches, but `lz::compress` finds some.
+    pub stored: bool,
     /// Both stored CRCs agree with the data.
     pub crc_ok: bool,
     /// Instruction indexes of the length and CRC writes.
@@ -345,12 +347,14 @@ pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>
         }
         let (compressed_crc_inst, stored_compressed) = reg(idma::COMPRESSED_CRC)?;
         let (raw_crc_inst, stored_raw) = reg(idma::RAW_CRC)?;
+        let stored = compressed == lz::store(&raw) && compressed != lz::compress(&raw, &history);
         extend_history(&mut history, &raw);
         chunks.push(Chunk {
             start_inst: at,
             src,
             compressed_len,
             dst: reg(idma::DST)?.1 as usize,
+            stored,
             crc_ok: compressed_crc(compressed) == stored_compressed
                 && crc32_mpeg2(&raw) == stored_raw,
             raw,

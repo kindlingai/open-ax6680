@@ -98,7 +98,11 @@ impl<'a> Layout<'a> {
                 let raw = microcode(code)?;
                 let one_copy = names.iter().filter(|n| **n == name).count() == 1;
                 let known: &[u8] = if one_copy && !jumps { &history } else { &[] };
-                let packed = lz::compress(&raw, known);
+                let packed = if code.stored {
+                    lz::store(&raw)
+                } else {
+                    lz::compress(&raw, known)
+                };
                 extend_history(&mut history, &raw);
                 if data.insert(name, (raw, packed)).is_some() {
                     return Err(format!("two programs copy {name}"));

@@ -12,6 +12,9 @@ use crate::unit::UnitKind;
 use std::fmt::Write;
 use std::ops::Range;
 
+/// Last word of a `.code` line whose data is not compressed.
+const STORED: &str = "stored";
+
 const VERSION: &str = "1";
 const BYTES_IN_LINE: usize = 32;
 
@@ -90,6 +93,10 @@ pub fn print(module: &Module) -> Result<String, String> {
             let mut text = format!("\n.code {}", check_name(&code.name)?);
             for address in &code.ocm {
                 write!(text, ", {address:#x}").expect("write to a string");
+            }
+            if code.stored {
+                text.push_str(", ");
+                text.push_str(STORED);
             }
             line(text);
             for stream in &code.streams {
@@ -293,10 +300,15 @@ impl Parser {
                 self.section = Section::Core;
             }
             (".code", [name, ocm @ ..]) if !ocm.is_empty() => {
+                let (ocm, stored) = match ocm {
+                    [ocm @ .., last] if *last == STORED => (ocm, true),
+                    _ => (ocm, false),
+                };
                 let ocm: Result<Vec<u32>, String> = ocm.iter().map(|n| parse_number(n)).collect();
                 let code = Code {
                     name: check_name(name)?.into(),
                     ocm: ocm?,
+                    stored,
                     streams: Vec::new(),
                 };
                 let core = self.core()?;

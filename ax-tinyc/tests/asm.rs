@@ -1,4 +1,6 @@
-use ax_tinyc::asm::{parse, print, read_axmodel, write_axmodel};
+use ax_tinyc::asm::{parse, print, read_axmodel, write_axmodel, Module};
+use ax_tinyc::compile::Source;
+use ax_tinyc::kernels::MATMUL_NVFP4;
 
 /// A loop that runs one of two copies of its code. All names are those that the disassembler
 /// gives, so the text of the assembled kernel must be the same.
@@ -91,4 +93,25 @@ fn incorrect_modules_are_errors() {
         let result = parse(&text).and_then(|module| write_axmodel(&module));
         assert!(result.is_err(), "{old} -> {new}");
     }
+}
+
+#[test]
+fn stored_code_has_the_same_instructions() {
+    let source = Source::parse(MATMUL_NVFP4).expect("a kernel");
+    let compressed = source.module(&[]).expect("a module");
+    let mut stored = compressed.clone();
+    for core in &mut stored.cores {
+        core.code.iter_mut().for_each(|code| code.stored = true);
+    }
+    let text = print(&stored).expect("print");
+    assert_eq!(parse(&text).expect("parse"), stored);
+    let [small, large] = [&compressed, &stored].map(|m| write_axmodel(m).expect("assemble"));
+    assert!(small.len() < large.len());
+    let mut read = read_axmodel(&large).expect("disassemble");
+    let sections = |m: &mut Module| -> Vec<bool> {
+        let code = m.cores.iter_mut().flat_map(|c| &mut c.code);
+        code.map(|c| std::mem::take(&mut c.stored)).collect()
+    };
+    assert!(sections(&mut read).iter().all(|stored| *stored));
+    assert_eq!(read, read_axmodel(&small).expect("disassemble"));
 }

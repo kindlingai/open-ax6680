@@ -146,6 +146,7 @@ struct Section {
     source: usize,
     name: String,
     raw: Vec<u8>,
+    stored: bool,
     ocm: Vec<u32>,
     streams: Vec<Found>,
 }
@@ -196,6 +197,7 @@ impl CoreReader {
                     source: chunk.src,
                     name,
                     raw: chunk.raw.clone(),
+                    stored: chunk.stored,
                     ocm: Vec::new(),
                     streams: Vec::new(),
                 });
@@ -303,6 +305,7 @@ impl CoreReader {
                 streams: streams.map_err(|e| format!("{}: {e}", section.name))?,
                 name: section.name,
                 ocm: section.ocm,
+                stored: section.stored,
             });
         }
         self.core.programs.push(Program { vnpu, statements });
