@@ -1,6 +1,10 @@
-# Products with FP4 weights and an FP8 scale for each 16 weights.
+# Products with FP4 weights and an FP8 scale for each 16 weights. The kernel has the parameter
+# `batch`.
 
-# out[rows, outputs] = in[rows, inputs] * w[outputs, inputs], for 8 rows or fewer. One load has
+# The device writes partial sums in blocks of 8 rows.
+let sum_rows = div_ceil(batch, 8) * 8
+
+# out[rows, outputs] = in[rows, inputs] * w[outputs, inputs], for `batch` rows. One load has
 # the weights of `joined` products of 128 outputs. The loads use `buffers` buffers in turn.
 def product(out, in, w, s, inputs, outputs, joined, buffers) {
     let passes = inputs / 512
@@ -8,7 +12,7 @@ def product(out, in, w, s, inputs, outputs, joined, buffers) {
     buffer weight_scales[buffers] fp8[128 * joined, inputs / 16]
     buffer turned[buffers * joined * passes] fp8[32, 128]
     buffer params[buffers * joined * passes] u8[512 + 32 * 128]
-    buffer sums[buffers * joined] fp32[8, 128]
+    buffer sums[buffers * joined] fp32[sum_rows, 128]
     product_in(out, in, w, s, inputs, outputs, joined, buffers, 0, weights, weight_scales, turned, params, sums)
 }
 
@@ -70,13 +74,13 @@ def sum_cores(out, parts, batch, size) {
     }
 }
 
-# The outputs of 8 rows or fewer from a part of the input channels, in passes of 512 channels.
+# The outputs of `batch` rows from a part of the input channels, in passes of 512 channels.
 def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
     for p in 0..outputs / 128 {
         let rows = 128 * p..+128
         wb = load weights[rows, first..+inputs] on sdma[1 - p % 2]
         sb = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
-        buffer sum fp32[8, 128]
+        buffer sum fp32[sum_rows, 128]
         for pass in 0..inputs / 512 {
             turned = dau.transpose(sb[:, 32 * pass..+32])
             params = dau.add_zeros(turned)

@@ -9,7 +9,7 @@
 kernel hyper_step_nvfp4
 
 param n_cores = 4 in [1, 4]
-param batch = 1 in 1..=8
+param batch = 1 in 1..=1024
 param streams = 4 in [1, 2, 4, 8]
 param hidden = 2048 in 512..=1048576 step 512
 param rank = 256 in [128, 256, 384, 512]
@@ -18,19 +18,20 @@ param epsilon = 0.000001
 
 cores n_cores
 input last bf16[batch, hidden]
-# One gain for each row. A stream has a full beat.
-input gains fp32[streams, 8, 1]
+# One gain for each row. The gains of a stream have full beats.
+let gain_rows = div_ceil(batch, 8) * 8
+input gains fp32[streams, gain_rows, 1]
 input norm fp32[streams, hidden]
 input inject bf16[streams, streams * hidden]
 include "hyper_mix.axk"
 output hyper fp32[batch, streams, hidden]
-output next_gains fp32[streams, 8, 1]
+output next_gains fp32[streams, gain_rows, 1]
 output y bf16[batch, hidden]
 if routes > 0 {
     output scores bf16[cores, batch, routes]
 }
 output x bf16[batch, streams, hidden]
-output gain_parts fp32[cores, streams, 8, 1]
+output gain_parts fp32[cores, streams, gain_rows, 1]
 if cores > 1 {
     output parts bf16[cores, batch, rank]
 }
@@ -57,16 +58,16 @@ def add_norm(out, added, h, p, g, w, share, small) {
     buffer level fp32[step_rows, hidden]
     for u in 0..step_units {
         let own = 2 * u..+2
-        added[own, :] = teng.mul_add(p[own, :], g[own, :], h[own, :]) on teng[u]
-        squares[own, :] = teng.sum_squares(added[own, :]) on teng[u]
+        added[own, :] = teng.mul_add(p[own, :], g[own, :], h[own, :]) on teng[u % 4]
+        squares[own, :] = teng.sum_squares(added[own, :]) on teng[u % 4]
     }
     mean_square[:] = teng.mul_add(squares, share, small) on teng[0]
     root[:] = teng.sqrt(mean_square) on teng[0]
     rate[:] = teng.reciprocal(root) on teng[0]
     for u in 0..step_units {
         let own = 2 * u..+2
-        level[own, :] = teng.mul(added[own, :], rate[own, :]) on teng[u]
-        out[own, :] = teng.mul(level[own, :], w) on teng[u]
+        level[own, :] = teng.mul(added[own, :], rate[own, :]) on teng[u % 4]
+        out[own, :] = teng.mul(level[own, :], w) on teng[u % 4]
     }
 }
 
@@ -106,8 +107,8 @@ segment {
         for u in 0..step_units {
             let own = 2 * u..+2
             for q in 0..streams {
-                terms[q][own, :] = teng.mul(own_x[own, :], weights[q, :]) on teng[u]
-                dots[k][q, own, :] = teng.sum(terms[q][own, :]) on teng[u]
+                terms[q][own, :] = teng.mul(own_x[own, :], weights[q, :]) on teng[u % 4]
+                dots[k][q, own, :] = teng.sum(terms[q][own, :]) on teng[u % 4]
             }
         }
     }

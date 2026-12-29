@@ -3,7 +3,7 @@
 kernel product_nvfp4
 
 param n_cores = 1 in [1, 4]
-param batch = 1 in 1..=8
+param batch = 1 in 1..=1024
 param inputs = 2048 in 512..=1048576 step 512
 param outputs = 1024 in 128..=1048576 step 128
 

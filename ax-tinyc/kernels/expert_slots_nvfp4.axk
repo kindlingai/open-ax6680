@@ -4,16 +4,16 @@
 #   expert(slot, x) = down(silu(s * gate(x)) * s * up(x)), with s = scales[slot, 0, 0]
 #
 # The host puts the experts in the slots of the groups that it selects with `used`, in the same
-# order for all commands. The groups have 1, 2, 4, 8 slots and so on, and the last group has the
-# other slots. The factor 0 removes a slot from the sum of a row.
+# order for all commands. The groups have 1, 2, 4 slots and so on. After `small_groups` groups,
+# all groups have the same number of slots. The last group has the other slots. The factor 0 removes a slot from the sum of a row.
 #
 # Each core adds the results of its slots in fp32. The slot of an expert can depend on the other
 # rows, so the order of the additions must have almost no effect on the bf16 result.
 kernel expert_slots_nvfp4
 
 param n_cores = 4 in [1, 4]
-param batch = 1 in 1..=8
-param experts = 65 in 1..=127
+param batch = 1 in 1..=1024
+param experts = 65 in 1..=1048576
 param hidden = 2048 in 512..=1048576 step 512
 param inner = 512 in 512..=1048576 step 512
 
@@ -37,13 +37,19 @@ const silu = teng.silu_table()
 const zero32 = teng.fp32(0.0)
 const unity32 = teng.fp32(1.0)
 
-# A group for each bit of the number of slots.
-flag used[7]
+# The microcode of a group must fit in on-chip memory with its buffers.
+param small_groups = 5 in 0..=16
 
-# Buffers of a group for the loads of its weights, and for the activations of its experts.
-param gate_up_buffers = 8 in 1..=1024
-param down_buffers = 8 in 1..=1024
-param expert_buffers = 3 in 1..=1024
+let largest_group = 1 << small_groups
+let small_slots = largest_group - 1
+let groups = small_groups + div_ceil(max(experts - small_slots, 0), largest_group)
+flag used[groups]
+
+# Buffers of a group for the loads of its weights, and for the activations of its experts. With
+# more rows, fewer buffers fit in on-chip memory.
+param gate_up_buffers = max(4, min(8, 320 / batch)) in 1..=1024
+param down_buffers = max(4, min(8, 320 / batch)) in 1..=1024
+param expert_buffers = max(2, min(3, 160 / batch)) in 1..=1024
 
 # Calculate `count` experts from slot `first`. The cores take the slots in turn.
 # total = total + scales * down(silu(s * gate(x)) * s * up(x)), for all rows of x.
@@ -64,25 +70,26 @@ def expert_group(total, first, count) {
         buffer gs[gate_ring] fp8[128 * gate_up_joined, hidden / 16]
         buffer gt[gate_up_sets * passes] fp8[32, 128]
         buffer gp[gate_up_sets * passes] u8[512 + 32 * 128]
-        buffer gsum[gate_up_sets] fp32[8, 128]
+        buffer gsum[gate_up_sets] fp32[sum_rows, 128]
         buffer dw[down_ring] fp4[128 * down_joined, inner]
         buffer ds[down_ring] fp8[128 * down_joined, inner / 16]
         buffer dt[down_sets * inner_passes] fp8[32, 128]
         buffer dp[down_sets * inner_passes] u8[512 + 32 * 128]
-        buffer dsum[down_sets] fp32[8, 128]
+        buffer dsum[down_sets] fp32[sum_rows, 128]
         buffer factors[ring] bf16[batch, 2 * inner]
         buffer scaled[ring] bf16[batch, 2 * inner]
         buffer g[ring] bf16[batch, inner]
         buffer h[ring] bf16[batch, inner]
         buffer results[ring] bf16[batch, hidden]
-        buffer sums[2] fp32[batch, hidden]
+        # The sum goes from `total` to `sum` and back, and is in `total` after the last expert.
+        buffer sum fp32[batch, hidden]
         let lane = hidden / 4
         x_rows = load x
         silu_table = load silu
-        if mine == 1 {
+        if mine % 2 == 1 {
             one = load unity32
             for l in 0..4 {
-                sums[1][:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
+                sum[:, l * lane..+lane] = teng.mul(total[:, l * lane..+lane], one) on teng[l]
             }
         }
         for m in 0..mine {
@@ -100,14 +107,10 @@ def expert_group(total, first, count) {
                 let own = l * lane..+lane
                 let result = results[i][:, own]
                 let factor = of_rows[:, ..1]
-                if m == 0 && mine > 1 {
-                    sums[0][:, own] = teng.mul_add(result, factor, total[:, own]) on teng[l]
-                }
-                if m > 0 && m < mine - 1 {
-                    sums[m % 2][:, own] = teng.mul_add(result, factor, sums[(m + 1) % 2][:, own]) on teng[l]
-                }
-                if m == mine - 1 {
-                    total[:, own] = teng.mul_add(result, factor, sums[(m + 1) % 2][:, own]) on teng[l]
+                if (mine - m) % 2 == 1 {
+                    total[:, own] = teng.mul_add(result, factor, sum[:, own]) on teng[l]
+                } else {
+                    sum[:, own] = teng.mul_add(result, factor, total[:, own]) on teng[l]
                 }
             }
         }
@@ -119,9 +122,11 @@ segment {
     nothing = load zero32
     total[:, :] = teng.mul(nothing, nothing)
 }
-for g in 0..7 {
-    let first = (1 << g) - 1
-    let count = min(1 << g, experts - first)
+for g in 0..groups {
+    let large = max(g - small_groups, 0)
+    let size = min(1 << g, largest_group)
+    let first = size - 1 + large * largest_group
+    let count = min(size, experts - first)
     if count > 0 {
         when used[g] {
             segment {

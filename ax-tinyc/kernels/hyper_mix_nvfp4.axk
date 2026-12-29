@@ -8,7 +8,7 @@
 kernel hyper_mix_nvfp4
 
 param n_cores = 4 in [1, 4]
-param batch = 1 in 1..=8
+param batch = 1 in 1..=1024
 param streams = 4 in [1, 2, 4, 8]
 param hidden = 2048 in 512..=1048576 step 512
 param rank = 256 in [128, 256, 384, 512]
