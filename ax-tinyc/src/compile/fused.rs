@@ -2,7 +2,7 @@
 //! tensors replace those of the stage before it.
 
 use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
-use super::matmul::{Input, MatMul, Places, SDMA_UNITS};
+use super::matmul::{Input, Keep, MatMul, Places, SDMA_UNITS};
 use super::schedule::schedule;
 use super::vector::silu_table;
 use crate::asm::{
@@ -86,7 +86,7 @@ const EXCHANGE_REGISTER: u32 = 5;
 const SHARED_REGISTER_BYTES: u64 = 2 * 4 * SHARED_REGISTERS as u64;
 
 /// Memory that each kernel of the vendor compiler declares.
-fn shared_regions(cores: u32) -> Vec<SharedRegion> {
+pub(super) fn shared_regions(cores: u32) -> Vec<SharedRegion> {
     let region = |name: &str, bytes, kind| SharedRegion {
         name: name.into(),
         bytes,
@@ -263,12 +263,13 @@ impl Fused {
                         .transpose()?,
                     constants_at: constants[index],
                     activation: stage.activation,
-                    keep_output: cores == 1 && used_after(&stage.output),
+                    keep: (cores == 1 && used_after(&stage.output)).then_some(Keep::Kernel),
                     output: stored
                         .then(|| pointers(module, &stage.output))
                         .transpose()?,
+                    weight_bytes: u32::MAX,
                 };
-                if !stored && !places.keep_output {
+                if !stored && places.keep.is_none() {
                     return Err(format!(
                         "{} must be an output of the kernel, because its batch does not fit in OCM",
                         stage.output
@@ -295,7 +296,7 @@ impl Fused {
 }
 
 /// DRAM pointers of an argument or an output of the kernel.
-fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers, String> {
+pub(super) fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers, String> {
     let mut arguments = module.inputs.iter().chain(&module.outputs);
     let argument = arguments
         .find(|a| a.name == name)
@@ -304,7 +305,7 @@ fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers, String> {
 }
 
 /// Wait for the outputs of all cores. Returns the tensor that shows that the wait is complete.
-fn exchange(
+pub(super) fn exchange(
     kernel: &mut Kernel,
     module: &Module,
     core: u32,

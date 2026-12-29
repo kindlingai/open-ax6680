@@ -130,9 +130,25 @@ pub struct LookupJob {
 pub enum VectorOp {
     /// Port 0 times port 1.
     Multiply,
+    /// Port 0 plus port 2.
+    Add,
+    /// Port 0 times port 1, plus port 2.
+    MultiplyAdd,
 }
 
-/// Calculates one BF16 output from the BF16 elements at the same position of the inputs.
+impl VectorOp {
+    /// Ports of the inputs, in their order.
+    pub fn ports(self) -> &'static [usize] {
+        match self {
+            Self::Multiply => &[0, 1],
+            Self::Add => &[0, 2],
+            Self::MultiplyAdd => &[0, 1, 2],
+        }
+    }
+}
+
+/// Calculates one BF16 output from the BF16 elements at the same position of the inputs. An
+/// input with only one element has the same value at all positions.
 #[derive(Clone, Debug)]
 pub struct VectorJob {
     pub op: VectorOp,
@@ -287,15 +303,15 @@ impl Kernel {
         Ok(Tensor { id, address })
     }
 
-    /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in the main
-    /// part of OCM. A job can write new data to a tensor again when no SDMA job reads the old
+    /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in `free` bytes
+    /// of the main part of OCM. A job can write new data to a tensor again when no SDMA job reads the old
     /// data.
     pub fn groups_that_fit(
         &mut self,
         bytes: &[u32],
         count: u32,
+        free: u32,
     ) -> Result<Vec<Vec<Tensor>>, String> {
-        let free = self.free_bytes();
         let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
         let mut groups = Vec::new();
         for _ in 0..count.min((free / group).max(1)) {

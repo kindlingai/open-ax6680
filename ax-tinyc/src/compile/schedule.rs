@@ -218,7 +218,7 @@ impl Scheduler {
             Job::Function(function) => self.function(eu, function),
             Job::Arrange(arrange) => self.arrange(eu, arrange),
             Job::Exchange(exchange) => {
-                self.stream(eu, SDMA_TARGET).exchange(exchange)?;
+                self.stream(eu, SDMA_TARGET).exchange(exchange);
                 self.post_write(eu, SDMA_TARGET, exchange.done)?;
                 Ok(())
             }
@@ -280,7 +280,7 @@ impl Scheduler {
 
     fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<(), String> {
         let mut reads = Vec::new();
-        for (port, read) in job.inputs.iter().enumerate() {
+        for (port, read) in job.op.ports().iter().zip(&job.inputs) {
             reads.push((TENG_INPUT + port, read));
         }
         self.teng(eu, &reads, &job.output, |core| vector_core(core, job))

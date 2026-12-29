@@ -32,7 +32,8 @@ enum Cached {
 pub struct Stream {
     insts: Vec<Inst>,
     regs: [Option<u32>; 256],
-    gprs: HashMap<Cached, u8>,
+    /// The first register and the number of registers of each value.
+    gprs: HashMap<Cached, (u8, u8)>,
     next_gpr: u8,
     /// Highest value of each sync register that the stream waited for.
     awaited: HashMap<u16, u16>,
@@ -93,9 +94,9 @@ impl Stream {
 
     /// Set the shared sync register `register` of this core to `count`, then wait until the
     /// other cores do the same.
-    pub fn exchange(&mut self, exchange: &Exchange) -> Result<(), String> {
+    pub fn exchange(&mut self, exchange: &Exchange) {
         let key = Cached::SharedSync(exchange.base);
-        let base = self.load_cached(key, exchange.base * 8, 1)?;
+        let base = self.load_cached(key, exchange.base * 8, 1);
         let registers = std::iter::once(&exchange.register).chain(&exchange.other_registers);
         for (index, &register) in registers.enumerate() {
             let wait = u8::from(index > 0);
@@ -103,7 +104,6 @@ impl Stream {
             self.insts
                 .push(Inst::sync(wait, group, register, base, 0, 0, false, count));
         }
-        Ok(())
     }
 
     /// One transfer of a stream that can only use OCM.
@@ -140,12 +140,12 @@ impl Stream {
     /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
     pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
         self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
-        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer * 8, 2)?;
+        let pointer = self.load_cached(Cached::Pointer(from.pointer), from.pointer * 8, 2);
         self.move_gprs(pointer, system_dma::BASE_LO, 2);
         match from.offset_at {
             Some(scalar) => {
-                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1)?;
-                let (sum, _) = self.gpr(Cached::Sum, 1)?;
+                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1);
+                let (sum, _) = self.gpr(Cached::Sum, 1);
                 let imm = view.address as i32;
                 self.insts
                     .push(Inst::add(AddType::SetGprAndImm, sum, offset, imm));
@@ -191,26 +191,29 @@ impl Stream {
             .push(Inst::mv(EuId::Dispatcher, gpr, addr, count - 1, u32::MAX));
     }
 
-    /// Register for a value, and whether it is new.
-    fn gpr(&mut self, key: Cached, count: u8) -> Result<(u8, bool), String> {
-        if let Some(&gpr) = self.gprs.get(&key) {
-            return Ok((gpr, false));
+    /// Register for a value, and whether it is new. New values replace the oldest ones when all
+    /// registers are in use.
+    fn gpr(&mut self, key: Cached, count: u8) -> (u8, bool) {
+        if let Some(&(gpr, _)) = self.gprs.get(&key) {
+            return (gpr, false);
+        }
+        if self.next_gpr + count > GPRS {
+            self.next_gpr = FIRST_FREE_GPR;
         }
         let gpr = self.next_gpr;
-        if gpr + count > GPRS {
-            return Err("a stream needs more general registers than it has".into());
-        }
         self.next_gpr += count;
-        self.gprs.insert(key, gpr);
-        Ok((gpr, true))
+        self.gprs
+            .retain(|_, &mut (first, len)| first + len <= gpr || first >= gpr + count);
+        self.gprs.insert(key, (gpr, count));
+        (gpr, true)
     }
 
-    fn load_cached(&mut self, key: Cached, address: u32, words: u8) -> Result<u8, String> {
-        let (gpr, new) = self.gpr(key, words)?;
+    fn load_cached(&mut self, key: Cached, address: u32, words: u8) -> u8 {
+        let (gpr, new) = self.gpr(key, words);
         if new {
             self.insts
                 .push(Inst::ldm_eu(gpr, 0, words - 1, address / 4, false, 0));
         }
-        Ok(gpr)
+        gpr
     }
 }

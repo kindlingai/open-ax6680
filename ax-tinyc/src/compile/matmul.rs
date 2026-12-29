@@ -6,7 +6,7 @@ use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
     TensorId, View, Write, BEAT_BYTES,
 };
-use super::vector::SiluGate;
+use super::vector::{load_silu_table, SiluGate};
 use crate::asm::{Argument, ArgumentPointers, ElementType, Module};
 use crate::axmodel::crc32_mpeg2;
 use crate::isa::EuId;
@@ -63,7 +63,7 @@ impl Format {
         }
     }
 
-    fn output(&self) -> ElementType {
+    pub(super) fn output(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
             Self::Group128 { results, .. } | Self::Nvfp4 { results } => match results {
@@ -150,15 +150,24 @@ pub(super) struct Places {
     /// Start of the data of this matmul in the constants.
     pub constants_at: u32,
     pub activation: Option<Activation>,
-    /// Later segments use the results in OCM.
-    pub keep_output: bool,
+    /// Later jobs use the results in OCM.
+    pub keep: Option<Keep>,
     pub output: Option<ArgumentPointers>,
+    /// Bytes of OCM for the weights that the units use and load.
+    pub weight_bytes: u32,
+}
+
+/// How long the results of a matmul stay in OCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keep {
+    Segment,
+    Kernel,
 }
 
 /// The activations and the results of a matmul in OCM.
 pub(super) struct InOcm {
     pub input: Tensor,
-    /// One tensor with all results, if later segments use it.
+    /// One tensor with all results, if later jobs use it.
     pub output: Option<Tensor>,
 }
 
@@ -469,11 +478,14 @@ impl MatMul {
         let job_bytes = JOB_OUTPUTS * output_bytes;
         let mut result_stride = tile_bytes;
         // An activation reads the results from one tensor.
-        if places.keep_output || places.activation.is_some() {
+        let keep = places
+            .activation
+            .map_or(places.keep, |_| Some(Keep::Segment));
+        if let Some(keep) = keep {
             let bytes = batch * self.outputs * output_bytes;
-            let all = match places.activation {
-                Some(_) => kernel.tensor(bytes)?,
-                None => kernel.kept_tensor(bytes)?,
+            let all = match keep {
+                Keep::Segment => kernel.tensor(bytes)?,
+                Keep::Kernel => kernel.kept_tensor(bytes)?,
             };
             for tile in 0..tiles {
                 let address = all.address + (first_tile + tile) * tile_bytes;
@@ -491,7 +503,8 @@ impl MatMul {
         for _ in 0..self.partials() {
             partials.push(kernel.tensor(partial_bytes)?);
         }
-        let banks = self.banks(kernel, products)?;
+        let weight_bytes = places.weight_bytes.min(kernel.free_bytes());
+        let banks = self.banks(kernel, products, weight_bytes)?;
 
         for product in 0..products {
             let bank = &banks[product as usize % banks.len()];
@@ -564,13 +577,16 @@ impl MatMul {
         }
 
         if let (Some(Activation::SiluGate), Some(data)) = (places.activation, kept) {
+            let constants = places.constants.ok_or("the kernel has no constants")?;
+            let table_at = places.constants_at + self.constants().len() as u32;
             let gate = SiluGate {
                 input: data,
+                scale: None,
                 rows,
                 width: self.outputs / 2,
-                constants: places.constants.ok_or("the kernel has no constants")?,
-                table_at: places.constants_at + self.constants().len() as u32,
-                keep_output: places.keep_output,
+                table: load_silu_table(kernel, constants, table_at)?,
+                unit: 0,
+                keep: places.keep,
                 output: places.output,
             };
             let output = gate.lower(kernel)?;
@@ -632,9 +648,9 @@ impl MatMul {
 
     /// Tensors for the weights of `products`, or of as many as fit. Later products use them
     /// again.
-    fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>, String> {
+    fn banks(&self, kernel: &mut Kernel, products: u32, free: u32) -> Result<Vec<Bank>, String> {
         let mut banks = Vec::new();
-        for group in kernel.groups_that_fit(&self.bank_sizes(), products)? {
+        for group in kernel.groups_that_fit(&self.bank_sizes(), products, free)? {
             let mut tensors = group.into_iter();
             let mut next = || tensors.next().ok_or("a bank has too few tensors");
             let weights = next()?;
@@ -744,7 +760,7 @@ impl MatMul {
     }
 
     /// Load the activations. Both SDMA units share the rows of a batch.
-    fn load_input(
+    pub(super) fn load_input(
         &self,
         kernel: &mut Kernel,
         activations: Placed,
