@@ -1,0 +1,25 @@
+kernel p04_max
+input a bf16[8, 64]
+input b bf16[8, 64]
+input c bf16[8, 64]
+const ten = teng.fp32(10.0)
+const ten16 = teng.value(10.0)
+const low16 = teng.value(-10.0)
+const one32 = teng.fp32(1.0)
+const silu = teng.silu_table()
+output y fp32[8, 64]
+output z bf16[8, 64]
+segment {
+    x = load a
+    w = load b
+    v = load c
+    limit = load ten
+    limit16 = load ten16
+    low = load low16
+    buffer r fp32[8, 64]
+    buffer s bf16[8, 64]
+    r[:] = teng.max(x, v)
+    s[:] = teng.max(x, limit)
+    y[:] = store r
+    z[:] = store s
+}

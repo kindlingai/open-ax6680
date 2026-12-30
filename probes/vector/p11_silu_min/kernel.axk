@@ -1,0 +1,26 @@
+kernel p11_silu_min
+input a bf16[8, 64]
+input b bf16[8, 64]
+input c bf16[8, 64]
+const ten = teng.fp32(10.0)
+const ten16 = teng.value(10.0)
+const low16 = teng.value(-10.0)
+const one32 = teng.fp32(1.0)
+const silu = teng.silu_table()
+output y bf16[8, 64]
+output z bf16[8, 64]
+segment {
+    x = load a
+    w = load b
+    v = load c
+    limit = load ten
+    limit16 = load ten16
+    low = load low16
+    table = load silu
+    buffer plain bf16[8, 64]
+    plain[:] = teng.silu(table, x)
+    r = teng.silu_min(table, x, limit16)
+    s = teng.min(plain, limit16)
+    y[:] = store r
+    z[:] = store s
+}

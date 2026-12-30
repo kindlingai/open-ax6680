@@ -1,0 +1,24 @@
+kernel p13_clamped_gate
+input a bf16[8, 64]
+input b bf16[8, 64]
+input c bf16[8, 64]
+const ten = teng.fp32(10.0)
+const ten16 = teng.value(10.0)
+const low16 = teng.value(-10.0)
+const one32 = teng.fp32(1.0)
+const silu = teng.silu_table()
+output y bf16[8, 64]
+segment {
+    x = load a
+    w = load b
+    v = load c
+    limit = load ten
+    limit16 = load ten16
+    low = load low16
+    table = load silu
+    gate = teng.silu_min(table, x, limit16)
+    up = teng.max(v, low)
+    up2 = teng.min(up, limit16)
+    r = teng.mul(gate, up2)
+    y[:] = store r
+}

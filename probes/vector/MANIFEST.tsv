@@ -1,0 +1,14 @@
+order	probe	note
+1	p01_add	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+2	p02_sub	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+3	p03_min	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+4	p04_max	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+5	p05_div	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+6	p06_mul_sub	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+7	p07_mul_min	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+8	p08_mul_max	two arrays to fp32, and one bound of 10.0 (fp32) to bf16
+9	p09_row_min	the smallest or largest value of each row, with 8 rows and 2 rows
+10	p10_row_max	the smallest or largest value of each row, with 8 rows and 2 rows
+11	p11_silu_min	y: silu with a bound in one job. z: the same in two jobs. y must be equal to z
+12	p12_silu_max	y: silu with a bound in one job. z: the same in two jobs. y must be equal to z
+13	p13_clamped_gate	min(silu(a), 10) * clamp(c, -10, 10) in 4 jobs
