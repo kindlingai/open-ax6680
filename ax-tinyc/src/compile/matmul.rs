@@ -36,7 +36,7 @@ pub enum Format {
     /// S8 activations and results, and S4 weights. The scale is the activation scale times the
     /// weight scale, divided by the output scale.
     S8 { scale: f32 },
-    /// 4-bit weights, and a scale for each group of weights of an output.
+    /// Weights with a scale for each group of weights of an output.
     Groups {
         weights: Weights,
         group: Group,
@@ -50,7 +50,7 @@ pub enum Format {
     Bf16 { results: FloatType },
 }
 
-/// 4-bit weights with group scales, and the activations that they are for.
+/// Weights with group scales, and the activations that they are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weights {
     /// BF16 activations. A weight selects one of 16 FP8 values. `DEFAULT_S4_LUT_FP8_E4M3` has the
@@ -60,6 +60,10 @@ pub enum Weights {
     S4,
     /// BF16 activations and FP4 weights. The scales are powers of two.
     Mxfp4,
+    /// BF16 activations and FP8 weights.
+    Fp8,
+    /// The same, but the scales are powers of two. Each input block has a copy of its scale.
+    Mxfp8,
 }
 
 /// Weights of an output that one scale is for.
@@ -144,6 +148,39 @@ impl Format {
         }
     }
 
+    /// The format for a name such as `nvfp4`, `mxfp4`, `g64_bf16` or `s8_g128_fp8`. The scales have
+    /// the order of the CONV units, but not for `nvfp4`. `values` is for weights from a table.
+    pub fn named(name: &str, values: [u32; 8], results: FloatType) -> Option<Self> {
+        let (weights, group, scale) = match name {
+            "nvfp4" => return Some(Self::Nvfp4 { results }),
+            "g16" => return Some(Self::group16(values, results)),
+            "mxfp4" => (Weights::Mxfp4, Group::Of32, ScaleType::E8m0),
+            "mxfp8" => (Weights::Mxfp8, Group::Of32, ScaleType::E8m0),
+            _ => {
+                let (weights, groups) = match name.split_once('_')? {
+                    ("s8", groups) => (Weights::S4, groups),
+                    ("fp8", groups) => (Weights::Fp8, groups),
+                    _ => (Weights::Table(values), name),
+                };
+                let (group, scale) = groups.strip_prefix('g')?.split_once('_')?;
+                let scale = match scale {
+                    "fp32" => ScaleType::Fp32,
+                    "bf16" => ScaleType::Bf16,
+                    "fp8" => ScaleType::Fp8,
+                    _ => return None,
+                };
+                (weights, Group::of(group.parse().ok()?)?, scale)
+            }
+        };
+        Some(Self::Groups {
+            weights,
+            group,
+            scale,
+            order: ScaleOrder::Units,
+            results,
+        })
+    }
+
     pub(super) fn input(&self) -> ElementType {
         match self {
             Self::S8 { .. }
@@ -192,10 +229,30 @@ impl Format {
 
     /// Bytes of the scales for `inputs` channels of one output, in the parameters of a product.
     pub(super) fn scale_bytes(&self, inputs: u32) -> u32 {
+        if let Self::Groups {
+            weights: Weights::Mxfp8,
+            ..
+        } = self
+        {
+            return inputs / self.block().0;
+        }
         match self.scales() {
             Some(scales) => MatMul::scale_row_bytes(scales, inputs),
             None => size_of::<f32>() as u32,
         }
+    }
+
+    /// Input channels of one weight line.
+    pub(super) fn line_inputs(&self) -> u32 {
+        let bits = match self {
+            Self::Groups {
+                weights: Weights::Fp8 | Weights::Mxfp8,
+                ..
+            } => 8,
+            Self::Bf16 { .. } => 16,
+            Self::S8 { .. } | Self::Groups { .. } | Self::Nvfp4 { .. } => 4,
+        };
+        BEAT_BYTES * 8 / bits
     }
 
     /// Input channels and output channels in one block of the array.
@@ -207,9 +264,9 @@ impl Format {
                 weights: Weights::S4 | Weights::Mxfp4,
                 ..
             } => (32, 16),
-            // The unit keeps the FP8 value of each weight.
+            // For a table, the unit keeps the FP8 value of each weight.
             Self::Groups {
-                weights: Weights::Table(_),
+                weights: Weights::Table(_) | Weights::Fp8 | Weights::Mxfp8,
                 ..
             } => (16, 16),
             Self::Bf16 { .. } => (16, 8),
@@ -246,7 +303,7 @@ pub struct MatMul {
 pub(super) const JOB_OUTPUTS: u32 = 128;
 /// Output channels that one store writes: the results of two CONV units.
 const TILE_OUTPUTS: u32 = 2 * JOB_OUTPUTS;
-/// Input channels of one weight line.
+/// Input channels of one line of 4-bit weights.
 pub(super) const LINE_INPUTS: u32 = 64;
 /// The CONV registers are known for passes of this many input channels or more.
 pub(super) const MIN_PASS_INPUTS: u32 = 512;
@@ -352,6 +409,17 @@ impl MatMul {
                 "{} cores are not supported: use 1 or 4",
                 self.cores
             ));
+        }
+        if self.format.line_inputs() != LINE_INPUTS {
+            return Err("a matmul needs 4-bit weights".into());
+        }
+        if let Format::Groups {
+            weights: Weights::S4,
+            group: Group::Of16,
+            ..
+        } = self.format
+        {
+            return Err("the order of these scales in the CONV units is not known".into());
         }
         if self.has_scales() {
             let group = self.format.scales().map_or(0, |scales| scales.group);
@@ -704,7 +772,7 @@ impl MatMul {
                         view: weight_order(
                             bank.weights.address + start / 2,
                             self.weight_row_bytes(),
-                            width,
+                            width / LINE_INPUTS,
                         ),
                     },
                     params,
@@ -1026,7 +1094,7 @@ impl MatMul {
 
 /// The array takes one line of input channels for 16 output channels at a time. `row` is the
 /// distance between output channels in bytes.
-pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
+pub(super) fn weight_order(address: u32, row: u32, lines: u32) -> View {
     const GROUP: u32 = 16;
     const LINE: u32 = BEAT_BYTES;
     View {
@@ -1039,7 +1107,7 @@ pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
             },
             Loop {
                 stride: LINE,
-                count: inputs / LINE_INPUTS,
+                count: lines,
             },
             Loop {
                 stride: row * GROUP,
@@ -1050,13 +1118,12 @@ pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
 }
 
 /// The order for BF16 weights: 8 output channels at a time.
-pub(super) fn wide_weight_order(address: u32, row: u32, inputs: u32) -> View {
+pub(super) fn wide_weight_order(address: u32, row: u32, lines: u32) -> View {
     const GROUP: u32 = 8;
-    let line_inputs = BEAT_BYTES / size_of::<u16>() as u32;
     let level = |stride, count| Loop { stride, count };
     let mut loops = vec![
         level(row, GROUP),
-        level(BEAT_BYTES, inputs / line_inputs),
+        level(BEAT_BYTES, lines),
         level(row * GROUP, JOB_OUTPUTS / GROUP),
     ];
     // The unit does not permit an outer loop after a loop with one iteration.

@@ -1,0 +1,17 @@
+kernel p26_mxfp8_g16
+input a bf16[40, 512]
+input w fp8[384, 512]
+input params u8[3, 4608]
+output out fp32[3, 40, 128]
+segment {
+    x = load a
+    weights = load w
+    ps = load params
+    buffer y[3] fp32[40, 128]
+    for p in 0..3 {
+        y[p][:] = conv.mxfp8(x, weights[128 * p..+128], ps[p]) on conv[0]
+    }
+    for p in 0..3 {
+        out[p] = store y[p]
+    }
+}

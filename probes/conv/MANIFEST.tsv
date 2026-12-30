@@ -22,3 +22,12 @@ order	probe	prediction	inputs	outputs	products	parameter bytes	note
 21	p21_mxfp4_1536	unknown	1536	128	3	6656	MXFP4 with 48 input blocks
 22	p22_s8_g32_fp8	unknown	512	128	3	2560	S8 activations, S4 weights, groups of 32
 23	p23_s8_g16_fp8	unknown	512	128	3	4608	S8 activations, S4 weights, groups of 16: do the scales have the NVFP4 order
+24	p24_mxfp8	pass	512	128	3	4608	MXFP8: weight type 15, E8M0 scales, each scale row two times (one for each input block)
+25	p25_mxfp8_768	unknown	768	128	3	6656	MXFP8 with 48 input blocks
+26	p26_mxfp8_g16	unknown	512	128	3	4608	MXFP8 with different scales in the two copies: does each input block use its own copy
+27	p27_fp8_g128_fp32	pass	512	128	3	2560	FP8 weights, weight type 4, an FP32 scale for each 128
+28	p28_fp8_g32_fp32	unknown	512	128	3	8704	FP8 weights, an FP32 scale for each 32, each scale one time
+29	p29_fp8_g32_fp8	unknown	512	128	3	2560	FP8 weights, an FP8 scale for each 32, each scale one time
+30	p30_table_g32_fp8	unknown	512	128	3	2560	table weights, an FP8 scale for each 32, one time
+31	p31_mxfp8_one_copy	unknown	512	128	3	2560	MXFP8 with each scale one time
+32	p32_weight_type_17	unknown	512	128	3	2560	weight type 17 with the settings of MXFP4: not in known kernels

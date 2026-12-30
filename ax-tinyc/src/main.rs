@@ -22,7 +22,15 @@ matmul formats:
   g16:<results>    BF16 activations, S4 weights, an FP8 scale for each 16 inputs, with the shape
                    [outputs / 128, inputs / 16, 128]
   nvfp4:<results>  BF16 activations, FP4 weights, an FP8 scale for each 16 inputs
-The results are bf16 or fp32. After the results, g128 and g16 can have the 16 values of the weight
+  mxfp4:<results>  BF16 activations, FP4 weights, an E8M0 scale for each 32 inputs, with the shape
+                   [outputs / 128, inputs / 32, 128]
+  g<n>_<scale>:<results>
+                   BF16 activations, S4 weights, a scale for each n inputs, with the shape
+                   [outputs / 128, inputs / n, 128]. n is 16, 32, 64 or 128. The scale is fp32,
+                   bf16 or fp8.
+  s8_g<n>_<scale>:<results>
+                   the same with S8 activations
+The results are bf16 or fp32. After the results, the g formats can have the 16 values of the weight
 codes -8 to 7, such as g16:bf16:-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7. Each must be an exact
 FP8_E4M3 value.
 
@@ -48,7 +56,7 @@ fn format(text: &str) -> Result<Format, String> {
     let unknown = || format!("unknown format: {text}");
     let (name, value) = text.split_once(':').ok_or_else(unknown)?;
     let (value, table) = match value.split_once(':') {
-        Some((value, table)) if matches!(name, "g128" | "g16") => (value, Some(table)),
+        Some((value, table)) if name.starts_with('g') => (value, Some(table)),
         _ => (value, None),
     };
     let values = match table {
@@ -70,11 +78,7 @@ fn format(text: &str) -> Result<Format, String> {
                 .map_err(|_| format!("not a number: {value}"))?,
         }),
         "g128" => Ok(Format::group128(values, results()?)),
-        "g16" => Ok(Format::group16(values, results()?)),
-        "nvfp4" => Ok(Format::Nvfp4 {
-            results: results()?,
-        }),
-        _ => Err(unknown()),
+        name => Format::named(name, values, results()?).ok_or_else(unknown),
     }
 }
 

@@ -11,9 +11,9 @@ use crate::compile::kernel::{
     TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
-    load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format, Group,
-    MatMul, ScaleOrder, ScaleType, Weights, CONV_UNITS, DAU_UNITS, JOB_OUTPUTS, LINE_INPUTS,
-    MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS, TENG_UNITS,
+    load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
+    MatMul, Weights, CONV_UNITS, DAU_UNITS, JOB_OUTPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS,
+    TENG_UNITS,
 };
 use crate::compile::vector::function_table;
 use crate::{pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3};
@@ -602,7 +602,15 @@ impl Machine<'_> {
             _ => FloatType::Bf16,
         };
         let s8 = Element::Whole(ElementType::S8);
-        let format = product_format(format, values, results)?;
+        // Without a list, the weights have the values of s4.
+        let values = values.unwrap_or(DEFAULT_S4_LUT_FP8_E4M3);
+        let format = match format {
+            "s8" => Format::S8 { scale: 1.0 },
+            "g128" => Format::group128(values, results),
+            "bf16" => Format::Bf16 { results },
+            name => Format::named(name, values, results)
+                .ok_or_else(|| format!("{name} is not a format of a product"))?,
+        };
         let input_type = Element::Whole(format.input());
         let output_type = match format {
             Format::S8 { .. } => s8,
@@ -615,13 +623,14 @@ impl Machine<'_> {
                 weights: Weights::Mxfp4,
                 ..
             } => Element::Fp4,
+            Format::Groups {
+                weights: Weights::Fp8 | Weights::Mxfp8,
+                ..
+            } => FP8,
             Format::S8 { .. } | Format::Groups { .. } => Element::S4,
         };
-        let step = match format {
-            // An input has 4 times the bits of the other formats.
-            Format::Bf16 { .. } => LINE_INPUTS / 4,
-            _ => LINE_INPUTS.max(format.group_inputs().unwrap_or(LINE_INPUTS)),
-        };
+        let line = format.line_inputs();
+        let step = line.max(format.group_inputs().unwrap_or(line));
         let least = match format {
             Format::S8 { .. } => MIN_PASS_INPUTS,
             _ => step,
@@ -681,7 +690,7 @@ impl Machine<'_> {
         let job = ConvJob {
             format,
             pass,
-            weights: read(weights, order(weights.address()?, row, inputs))?,
+            weights: read(weights, order(weights.address()?, row, inputs / line))?,
             params: read(params, params_view)?,
             input: read(input, input.rows()?)?,
             output,
@@ -731,46 +740,4 @@ fn weight_values(op: &str, values: &[f32]) -> Result<[u32; 8]> {
         return Err(format!("{op} does not use a list of weight values"));
     }
     pack_lut_fp8_e4m3(values)
-}
-
-/// The format for a name such as `nvfp4`, `g64_bf16` or `s8_g128_fp8`. Without a list, the weights
-/// have the values of s4.
-fn product_format(name: &str, values: Option<[u32; 8]>, results: FloatType) -> Result<Format> {
-    let unknown = || format!("{name} is not a format of a product");
-    let values = values.unwrap_or(DEFAULT_S4_LUT_FP8_E4M3);
-    let name = match name {
-        "s8" => return Ok(Format::S8 { scale: 1.0 }),
-        "nvfp4" => return Ok(Format::Nvfp4 { results }),
-        "bf16" => return Ok(Format::Bf16 { results }),
-        "mxfp4" => {
-            return Ok(Format::Groups {
-                weights: Weights::Mxfp4,
-                group: Group::Of32,
-                scale: ScaleType::E8m0,
-                order: ScaleOrder::Units,
-                results,
-            })
-        }
-        "g128" => "g128_fp32",
-        "g16" => "g16_fp8",
-        name => name,
-    };
-    let (weights, groups) = match name.strip_prefix("s8_") {
-        Some(groups) => (Weights::S4, groups),
-        None => (Weights::Table(values), name),
-    };
-    let (group, scale) = groups.split_once('_').ok_or_else(unknown)?;
-    let group = group.strip_prefix('g').and_then(|n| n.parse().ok());
-    Ok(Format::Groups {
-        weights,
-        group: group.and_then(Group::of).ok_or_else(unknown)?,
-        scale: match scale {
-            "fp32" => ScaleType::Fp32,
-            "bf16" => ScaleType::Bf16,
-            "fp8" => ScaleType::Fp8,
-            _ => return Err(unknown()),
-        },
-        order: ScaleOrder::Units,
-        results,
-    })
 }

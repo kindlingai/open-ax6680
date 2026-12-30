@@ -555,7 +555,9 @@ fn conv_codes(format: &Format) -> conv::Codes {
             let (weights, multiply) = match weights {
                 Weights::S4 => (0, 1),
                 Weights::Table(_) => (8, 1),
+                Weights::Fp8 => (4, 1),
                 Weights::Mxfp4 => (12, 0),
+                Weights::Mxfp8 => (15, 0),
             };
             let scale = match scale {
                 ScaleType::Fp32 => 0,

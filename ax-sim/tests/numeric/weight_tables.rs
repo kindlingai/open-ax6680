@@ -1,5 +1,5 @@
-//! Products with custom weight values.
-use crate::simulator::Simulator;
+//! Products with 4-bit weights and group scales.
+use crate::simulator::{bf16, Simulator};
 use ax_sim::fp8_e4m3_to_f32;
 use ax_tinyc::asm::Module;
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
@@ -150,4 +150,86 @@ fn incorrect_tables_are_errors() {
     let text = PRODUCT.replace("conv.g16", "conv.nvfp4");
     let found = build(&text, &long("0")).expect_err("a format with fixed values");
     assert!(found.contains("does not use a list"), "{found}");
+}
+
+/// An NVFP4 product with its scales in the order of the unit. A chip gave the same order.
+const NVFP4: &str = "kernel product
+input a bf16[1, 64]
+input w fp4[128, 64]
+input scales fp8[2, 128, 2]
+output out fp32[1, 128]
+segment {
+    x = load a
+    weights = load w
+    params = dau.add_zeros(load scales)
+    buffer y fp32[1, 128]
+    y[:] = conv.nvfp4(x, weights, params)
+    out[:] = store y
+}
+";
+
+#[test]
+fn nvfp4_has_the_scales_of_two_groups_next_to_each_other() {
+    const ONE: u8 = 0x22;
+    let module = Source::parse(NVFP4).expect("a source").module(&[]);
+    let module = module.expect("a module");
+    let scales: Vec<u8> = (0..512).map(|at| 0x20 + (at % 61) as u8).collect();
+    for group in 0..4 {
+        let mut activations = [0.0; 64];
+        activations[group * GROUP + 5] = 1.0;
+        let out = run(&module, &[&bf16(&activations), &[ONE; 128 * 32], &scales]);
+        let first = group / 2 * 256 + group % 2;
+        let used = scales[first..].iter().step_by(2).take(PRODUCT_OUTPUTS);
+        assert_eq!(out, used.map(|&b| fp8_e4m3_to_f32(b)).collect::<Vec<_>>());
+    }
+}
+
+/// A product of S8 activations with more inputs than a weight bank holds.
+#[test]
+fn a_matmul_of_s8_activations_has_a_scale_for_each_group() {
+    let (batch, inputs, outputs) = (9, 2048, 1024);
+    let activation = |row: usize, input: usize| ((row * 7 + input * 3) % 19) as i8 - 9;
+    let code = |output: usize, input: usize| (output * 5 + input * 11 + input / 16) % 16;
+    let scale = |output: usize, group: usize| 0x30 + ((output * 3 + group * 5) % 16) as u8;
+    let mut activations = Vec::new();
+    for row in 0..batch {
+        activations.extend((0..inputs).map(|input| activation(row, input) as u8));
+    }
+    let mut codes = Vec::new();
+    for output in 0..outputs {
+        let pairs = (0..inputs).step_by(2);
+        codes.extend(pairs.map(|i| (code(output, i) | code(output, i + 1) << 4) as u8));
+    }
+    for (name, group) in [("s8_g128_fp8", 128), ("s8_g64_fp8", 64)] {
+        let format = Format::named(name, [0; 8], FloatType::Fp32);
+        let matmul = MatMul {
+            cores: 4,
+            batch: batch as u32,
+            inputs: inputs as u32,
+            outputs: outputs as u32,
+            format: format.expect("a format"),
+            codes: None,
+        };
+        let mut scales = Vec::new();
+        for first in (0..outputs).step_by(PRODUCT_OUTPUTS) {
+            for group in 0..inputs / group {
+                scales.extend((first..first + PRODUCT_OUTPUTS).map(|o| scale(o, group)));
+            }
+        }
+        let mut product = Vec::new();
+        for row in 0..batch {
+            for output in 0..outputs {
+                let mut sum = 0.0;
+                for input in 0..inputs {
+                    let weight = (code(output, input) as f32 + 8.0) % 16.0 - 8.0;
+                    let scale = fp8_e4m3_to_f32(scale(output, input / group));
+                    sum += f32::from(activation(row, input)) * weight * scale;
+                }
+                product.push(sum);
+            }
+        }
+        let module = matmul.module().expect("a module");
+        let out = run(&module, &[&activations, &codes, &scales]);
+        assert!(out == product, "{name}");
+    }
 }

@@ -22,6 +22,7 @@ enum Weights {
     Table,
     Bf16,
     Fp4,
+    Fp8,
 }
 
 /// Types of the activations, weights and scales of a product.
@@ -31,6 +32,8 @@ struct Format {
     weights: Weights,
     /// Weights that one scale is for. None if an output has one scale.
     group: Option<usize>,
+    /// Copies of each row of scales in the parameters.
+    copies: usize,
     scale: Scale,
     input_block: usize,
     output_block: usize,
@@ -73,7 +76,7 @@ impl Codes {
 
     fn compute(self, results: u32) -> u32 {
         // The unit needs this bit for these weights only. Its function is not known.
-        let multiply = u32::from(!matches!(self.weights, 6 | 12));
+        let multiply = u32::from(!matches!(self.weights, 6 | 12 | 15));
         let types = self.input << 16 | self.weights << 19 | self.scale << 27;
         types | results << 24 | multiply << 31
     }
@@ -99,6 +102,8 @@ impl Codes {
             (0, 0) => (Weights::S4, 32, 16),
             (6, 8) if self.group != 0 => (Weights::Table, 16, 16),
             (6, 6) if self.group == 0 => (Weights::Bf16, 16, 8),
+            (6, 4) if (self.group, self.scale) == (4, 0) => (Weights::Fp8, 16, 16),
+            (6, 15) if (self.group, self.scale) == (2, 5) => (Weights::Fp8, 16, 16),
             (6, 12) if (self.group, self.scale) == (2, 5) => (Weights::Fp4, 32, 16),
             (6, 18) if (self.group, self.scale) == (1, 3) => (Weights::Fp4, 32, 16),
             _ => return Err(unknown()),
@@ -116,6 +121,7 @@ impl Codes {
             s8_input: self.input == 0,
             weights,
             group,
+            copies: if self.weights == 15 { 2 } else { 1 },
             scale,
             input_block,
             output_block,
@@ -332,11 +338,10 @@ impl Job {
 
     /// Weights with their group scales, as rows of `inputs` for each output.
     fn weights(&self, bank: &Bank, scales: &[u8]) -> Result<Vec<f64>, String> {
-        const LINE_INPUTS: usize = 2 * BEAT;
-        const WIDE_LINE_INPUTS: usize = BEAT / 2;
         let line_inputs = match self.format.weights {
-            Weights::Bf16 => WIDE_LINE_INPUTS,
-            _ => LINE_INPUTS,
+            Weights::Bf16 => BEAT / 2,
+            Weights::Fp8 => BEAT,
+            Weights::S4 | Weights::Table | Weights::Fp4 => 2 * BEAT,
         };
         let group = self.format.output_block;
         let lines = self.inputs / line_inputs;
@@ -349,7 +354,6 @@ impl Job {
                 self.outputs
             ));
         }
-        let s4 = |code: u8| f64::from(((code << 4) as i8) >> 4);
         let table = unpack_conv_weight_lut(&bank.values);
         let scales = Scales::new(self, scales)?;
         let mut out = Vec::with_capacity(self.outputs * self.inputs);
@@ -358,17 +362,18 @@ impl Job {
                 let line = output / group * lines + input / line_inputs;
                 let line = (line * group + output % group) * BEAT;
                 let at = input % line_inputs;
-                let weight = if self.format.weights == Weights::Bf16 {
-                    let at = line + 2 * at;
-                    f64::from(Float::Bf16.read(&bank.weights[at..at + 2])[0])
-                } else {
-                    let code = bank.weights[line + at / 2] >> (4 * (at % 2)) & 0xf;
-                    match self.format.weights {
-                        Weights::Table => f64::from(conv_lut_lookup(&table, code)),
-                        Weights::Fp4 => f64::from(FP4[code as usize]),
-                        Weights::S4 | Weights::Bf16 => s4(code),
+                let code = || bank.weights[line + at / 2] >> (4 * (at % 2)) & 0xf;
+                let weight = match self.format.weights {
+                    Weights::Bf16 => {
+                        let at = line + 2 * at;
+                        Float::Bf16.read(&bank.weights[at..at + 2])[0]
                     }
+                    Weights::Fp8 => fp8(bank.weights[line + at]),
+                    Weights::Table => conv_lut_lookup(&table, code()),
+                    Weights::Fp4 => FP4[code() as usize],
+                    Weights::S4 => f32::from(((code() << 4) as i8) >> 4),
                 };
+                let weight = f64::from(weight);
                 out.push(weight * scales.get(output, input));
             }
         }
@@ -400,7 +405,24 @@ impl Scales {
             return Ok(scales);
         };
         scales.joined = (job.format.input_block / group).max(1);
-        scales.values = job.format.scale.read(bytes);
+        let rows: Vec<_> = bytes.chunks_exact(outputs).collect();
+        let copies = job.format.copies;
+        let bytes = match copies {
+            1 => bytes.to_vec(),
+            _ if rows
+                .chunks(copies)
+                .any(|c| c.iter().any(|&row| row != c[0])) =>
+            {
+                return Err("CONV has different copies of a scale".into())
+            }
+            _ => rows
+                .into_iter()
+                .step_by(copies)
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        scales.values = job.format.scale.read(&bytes);
         let count = job.inputs / group * outputs;
         if !job.inputs.is_multiple_of(group) || scales.values.len() != count {
             return Err(format!(

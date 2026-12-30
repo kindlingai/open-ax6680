@@ -30,6 +30,10 @@ def fp8(byte):
     return mantissa * 2.0**-9 if exponent == 0 else (1 + mantissa / 8) * 2.0 ** (exponent - 7)
 
 
+def signed_fp8(byte):
+    return -fp8(byte & 0x7F) if byte & 0x80 else fp8(byte)
+
+
 def scale_code(output, group, product):
     return (output * 3 + group * 5 + product * 7) % 32
 
@@ -54,7 +58,9 @@ class Probe:
         self.patch = more.get("patch", {})
         self.s8 = op.startswith("s8")
         self.block = more.get("block", 32 if self.s8 or "fp4" in op else 16)
-        self.weight = fp4 if "fp4" in op else s4
+        self.copies = more.get("copies", 1)
+        self.bytes = "fp8" in op.split("_")[0]
+        self.weight = signed_fp8 if self.bytes else fp4 if "fp4" in op else s4
         self.rows = max(16, inputs // self.block) + DENSE_ROWS
 
     def activation(self, row, column):
@@ -63,18 +69,21 @@ class Probe:
             return int(column == (row * self.block + row * 7 % self.block) % self.inputs)
         return (row * 7 + column * 3) % 5 - 2
 
-    @staticmethod
-    def code(output, column, product):
-        return (output * 5 + column * 3 + column // 16 * 7 + product * 11) % 16
+    def code(self, output, column, product):
+        code = output * 5 + column * 3 + column // 16 * 7 + product * 11
+        if self.bytes:
+            return 0x30 + code % 16 | (output + column) % 2 << 7
+        return code % 16
 
     def params_bytes(self):
         size = len(SCALES[self.scale](0)[0])
-        return self.outputs * (4 + self.inputs // self.group * size)
+        return self.outputs * (4 + self.inputs // self.group * self.copies * size)
 
     def params(self, product):
         groups = self.inputs // self.group
         data = [bytes(4 * self.outputs)]
-        for first in range(0, groups, self.joined):
+        firsts = range(0, groups, self.joined)
+        for first in (f for f in firsts for _ in range(self.copies)):
             for output in range(self.outputs):
                 for group in range(first, first + self.joined):
                     data.append(SCALES[self.scale](scale_code(output, group, product))[0])
@@ -83,7 +92,7 @@ class Probe:
     def source(self):
         rows, inputs, outputs, products = self.rows, self.inputs, self.outputs, self.products
         element = "s8" if self.s8 else "bf16"
-        weights = "fp4" if "fp4" in self.op else "s4"
+        weights = "fp8" if self.bytes else "fp4" if "fp4" in self.op else "s4"
         return f"""kernel {self.name}
 input a {element}[{rows}, {inputs}]
 input w {weights}[{products * outputs}, {inputs}]
@@ -134,7 +143,8 @@ segment {{
             values = []
             for output in range(self.outputs):
                 codes = [self.code(output, c, product) for c in range(inputs)]
-                weights += bytes(a | b << 4 for a, b in zip(codes[::2], codes[1::2]))
+                pairs = zip(codes[::2], codes[1::2])
+                weights += bytes(codes) if self.bytes else bytes(a | b << 4 for a, b in pairs)
                 scales = [
                     SCALES[self.scale](scale_code(output, g, product))[1]
                     for g in range(inputs // self.group)
@@ -147,6 +157,20 @@ segment {{
         put("in_params.bin", b"".join(self.params(p) for p in range(self.products)))
         put("out_out.fp32.bin", struct.pack(f"<{len(out)}f", *out))
 
+
+# Register values that change one format into another. The second value of COMPUTE is for bank 1.
+MXFP8_CODES = {
+    "ldi load_shape, 0x2c4": "ldi load_shape, 0x2cf",
+    "ldi load_flags, 0xd02": "ldi load_flags, 0x1502",
+    "ldi load_flags, 0xd82": "ldi load_flags, 0x1582",
+    "ldi compute, 0x9e26": "ldi compute, 0x2e7e",
+    "ldi compute, 0xde26": "ldi compute, 0x6e7e",
+}
+TYPE_17_CODES = {
+    "ldi load_shape, 0x2cc": "ldi load_shape, 0x2d1",
+    "ldi compute, 0x2e66": "ldi compute, 0x2e8e",
+    "ldi compute, 0x6e66": "ldi compute, 0x6e8e",
+}
 
 PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
 
@@ -196,6 +220,24 @@ PROBES = [
           "S8 activations, S4 weights, groups of 32"),
     Probe("s8_g16_fp8", "s8_g16_fp8", 512, 16, "fp8", UNKNOWN,
           "S8 activations, S4 weights, groups of 16: do the scales have the NVFP4 order", joined=2),
+    Probe("mxfp8", "mxfp8", 512, 32, "e8m0", PASS,
+          "MXFP8: weight type 15, E8M0 scales, each scale row two times (one for each input block)",
+          copies=2),
+    Probe("mxfp8_768", "mxfp8", 768, 32, "e8m0", UNKNOWN, "MXFP8 with 48 input blocks", copies=2),
+    Probe("mxfp8_g16", "mxfp8", 512, 16, "e8m0", UNKNOWN,
+          "MXFP8 with different scales in the two copies: does each input block use its own copy"),
+    Probe("fp8_g128_fp32", "fp8_g128_fp32", 512, 128, "fp32", PASS,
+          "FP8 weights, weight type 4, an FP32 scale for each 128"),
+    Probe("fp8_g32_fp32", "fp8_g32_fp32", 512, 32, "fp32", UNKNOWN,
+          "FP8 weights, an FP32 scale for each 32, each scale one time"),
+    Probe("fp8_g32_fp8", "fp8_g32_fp8", 512, 32, "fp8", UNKNOWN,
+          "FP8 weights, an FP8 scale for each 32, each scale one time"),
+    table("table_g32_fp8", 512, UNKNOWN, "table weights, an FP8 scale for each 32, one time",
+          "g32_fp8", 32),
+    Probe("mxfp8_one_copy", "fp8_g32_fp8", 512, 32, "e8m0", UNKNOWN,
+          "MXFP8 with each scale one time", patch=MXFP8_CODES),
+    Probe("weight_type_17", "mxfp4", 512, 32, "e8m0", UNKNOWN,
+          "weight type 17 with the settings of MXFP4: not in known kernels", patch=TYPE_17_CODES),
 ]
 
 
