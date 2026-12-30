@@ -1,12 +1,18 @@
 //! Builds the program of one NeuLink channel from copies, sums and signals.
 
-use crate::asm::{AddressHalf, Channel, ChipAddress, LinkStatement};
+use super::fused::shared_regions;
+use super::kernel::View;
+use crate::asm::{
+    AddressHalf, Channel, ChipAddress, Core, Link, LinkStatement, Module, Program, Statement,
+    CORE_SHARED_MEMORY,
+};
+use crate::isa::Inst;
 use crate::link::{LinkInst, LinkSync};
 use crate::regs::link as reg;
 
 /// The runtime puts the base of the shared sync registers in this pair of registers. Kernels
 /// from Axera use the same pair.
-pub const SYNC_BASE: u8 = 72;
+const SYNC_BASE: u8 = 72;
 /// A register for values that the program does not use.
 const UNUSED: u8 = SYNC_BASE + 2;
 /// Registers for which no function is known. Kernels from Axera write 0 to them.
@@ -19,14 +25,40 @@ const PART_TARGET: u32 = 4;
 const OP_COPY: u32 = 0;
 const OP_ADD_BF16: u32 = 2;
 
+/// Nested loops of lines that the engine has registers for.
+const LOOPS: usize = 4;
+
 /// Lines in the memory of a chip. Dimension 0 is the inner one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lines {
-    pub at: ChipAddress,
-    pub offset: u32,
-    pub line_bytes: u32,
-    pub strides: [u32; 4],
-    pub counts: [u32; 4],
+    at: ChipAddress,
+    offset: u32,
+    line_bytes: u32,
+    strides: [u32; LOOPS],
+    counts: [u32; LOOPS],
+}
+
+impl Lines {
+    pub fn new(at: ChipAddress, view: &View) -> Result<Self, String> {
+        if view.loops.len() > LOOPS {
+            return Err(format!(
+                "a transfer has {LOOPS} dimensions of lines, not {}",
+                view.loops.len()
+            ));
+        }
+        let mut lines = Self {
+            at,
+            offset: view.address,
+            line_bytes: view.line_bytes,
+            strides: [0; LOOPS],
+            counts: [1; LOOPS],
+        };
+        for (index, one) in view.loops.iter().enumerate() {
+            lines.strides[index] = one.stride;
+            lines.counts[index] = one.count;
+        }
+        Ok(lines)
+    }
 }
 
 /// First register of a stream of the engine. The registers of all streams have the same order.
@@ -202,4 +234,31 @@ impl ChannelBuilder {
         insts.push(LinkInst::Exit.into());
         Channel { id, insts }
     }
+}
+
+/// Add the channels to a module, and a core that starts them.
+pub fn connect(module: &mut Module, channels: Vec<Channel>) -> Result<(), String> {
+    /// First of the pair of registers for the base of the shared sync registers.
+    const BASE: u8 = 4;
+    let registers = channels.iter().map(|c| u32::from(c.id) + 1).max();
+    module.shared = shared_regions(registers.ok_or("the kernel has no channel")?);
+    let pointer = module.pointer(CORE_SHARED_MEMORY)?;
+    let mut insts = vec![Inst::ldm_dispatcher(BASE, 0, 0, 2 * pointer)];
+    for channel in &channels {
+        insts.push(Inst::sync(0, 1, channel.id.into(), BASE, 0, 0, false, 1));
+    }
+    insts.push(Inst::exit());
+    let program = Program {
+        vnpu: 1,
+        statements: insts.into_iter().map(Statement::from).collect(),
+    };
+    module.cores = vec![Core {
+        code: Vec::new(),
+        programs: vec![program],
+    }];
+    module.link = Some(Link {
+        sync_base: SYNC_BASE,
+        channels,
+    });
+    Ok(())
 }

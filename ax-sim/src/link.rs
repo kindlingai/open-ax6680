@@ -116,7 +116,8 @@ impl Fabric {
     /// Chips that run `modules`, one module for each chip. The memory contains zeros.
     pub fn new(modules: &[Module]) -> Result<Self, String> {
         let first = modules.first().ok_or("there are no chips")?;
-        let buffers: Vec<String> = first.inputs.iter().map(|a| a.name.clone()).collect();
+        let names = first.inputs.iter().chain(&first.outputs);
+        let buffers: Vec<String> = names.map(|a| a.name.clone()).collect();
         let mut signals = Vec::new();
         for link in modules.iter().filter_map(|m| m.link.as_ref()) {
             for half in link.channels.iter().flat_map(|c| &c.insts) {
@@ -128,16 +129,12 @@ impl Fabric {
         }
         let mut chips = Vec::new();
         for module in modules {
-            let names = module.inputs.iter().map(|a| &a.name);
-            if !names.eq(&buffers) {
+            let arguments = || module.inputs.iter().chain(&module.outputs);
+            if !arguments().map(|a| &a.name).eq(&buffers) {
                 return Err("the chips have different buffers".into());
             }
             chips.push(Chip {
-                buffers: module
-                    .inputs
-                    .iter()
-                    .map(|a| vec![0; a.bytes() as usize])
-                    .collect(),
+                buffers: arguments().map(|a| vec![0; a.bytes() as usize]).collect(),
                 signals: vec![0; signals.len()],
                 shared: Vec::new(),
             });

@@ -1,0 +1,17 @@
+# Chip `n` supplies part `n` of the data. All chips get all parts.
+kernel all_gather
+
+param chips = 4 in 2..=256
+param rank = 0 in 0..=chips - 1
+param channels = 2 in 1..=2
+# The data has `chips * channels * lines * width` bytes. A line is `width` bytes.
+param lines = 1
+param width = 10240
+
+input data u8[chips * channels, lines, width]
+chip rank
+include "ring.axk"
+
+for c in 0..channels {
+    ring(c, 0)
+}

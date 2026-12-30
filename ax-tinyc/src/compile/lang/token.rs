@@ -15,7 +15,7 @@ pub enum Token {
 /// Longer symbols are before their prefixes.
 const SYMBOLS: &[&str] = &[
     "..=", "..", "<<", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "=",
-    "(", ")", "[", "]", "{", "}", ",", ":", ".",
+    "(", ")", "[", "]", "{", "}", ",", ":", ".", "@",
 ];
 
 fn number(text: &str) -> Result<(Token, usize), String> {

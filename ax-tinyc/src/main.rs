@@ -1,7 +1,7 @@
 //! Compiles kernels, and converts them to and from assembly text.
 use ax_tinyc::{
     asm::{self, ChipAddress},
-    compile::{CodeTable, Collective, FloatType, Format, MatMul, Ring, Source},
+    compile::{CodeTable, FloatType, Format, MatMul, Source},
     pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3,
 };
 use std::collections::HashMap;
@@ -9,13 +9,12 @@ use std::env;
 use std::fs;
 
 const USAGE: &str = "usage:
-  ax-tinyc build <in.axk> <out.axmodel> [-D <name>=<value>]...
+  ax-tinyc build <in.axk> <out.axmodel|out.asm> [-D <name>=<value>]...
   ax-tinyc params <in.axk> [-D <name>=<value>]...
   ax-tinyc commands <in.axk> [-D <name>=<value>]...
   ax-tinyc asm <in.asm> <out.axmodel> [addresses file]
   ax-tinyc disasm <in.axmodel> <out.asm>
   ax-tinyc matmul <cores> <batch> <inputs> <outputs> <format> <plain|code table file> <out.asm>
-  ax-tinyc ring <all-gather|all-reduce> <chips> <chip> <bytes> <channels> <out.asm>
 
 matmul formats:
   s8:<scale>       S8 activations and results, S4 weights, one scale
@@ -29,10 +28,6 @@ FP8_E4M3 value.
 
 An addresses file has a line <name>@<chip> <address> for each address in the NeuLink programs.
 The address of a signal of the same chip is the index of its sync register.";
-
-/// Bytes in a line and lines in a dimension of a NeuLink transfer. Kernels from Axera use them.
-const LINK_LINE_BYTES: u32 = 10240;
-const LINK_LINES: u32 = 256;
 
 fn code_table(path: &str) -> Result<CodeTable, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -130,8 +125,11 @@ fn build(args: &[String]) -> Result<(), String> {
     };
     let module = read_source(input)?.module(&definitions(rest)?);
     let module = module.map_err(|e| format!("{input}: {e}"))?;
-    let axmodel = asm::write_axmodel(&module)?;
-    fs::write(output, axmodel).map_err(|e| format!("{output}: {e}"))
+    let data = match output.ends_with(".asm") {
+        true => asm::print(&module)?.into_bytes(),
+        false => asm::write_axmodel(&module)?,
+    };
+    fs::write(output, data).map_err(|e| format!("{output}: {e}"))
 }
 
 fn params(args: &[String]) -> Result<(), String> {
@@ -174,31 +172,6 @@ fn commands(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn ring(args: &[String]) -> Result<(), String> {
-    let [collective, chips, chip, bytes, channels, path] = args else {
-        return Err(USAGE.into());
-    };
-    let size = |text: &String| {
-        text.parse::<u32>()
-            .map_err(|_| format!("not a size: {text}"))
-    };
-    let small = |text: &String| u8::try_from(size(text)?).map_err(|_| format!("too large: {text}"));
-    let ring = Ring {
-        collective: match collective.as_str() {
-            "all-gather" => Collective::AllGather,
-            "all-reduce" => Collective::AllReduce,
-            _ => return Err(format!("unknown collective: {collective}")),
-        },
-        chips: small(chips)?,
-        bytes: size(bytes)?,
-        line_bytes: LINK_LINE_BYTES,
-        lines: LINK_LINES,
-        channels: small(channels)?,
-    };
-    let text = asm::print(&ring.module(small(chip)?)?)?;
-    fs::write(path, text).map_err(|e| format!("{path}: {e}"))
 }
 
 fn addresses(path: &str) -> Result<HashMap<ChipAddress, u64>, String> {
@@ -256,7 +229,6 @@ fn main() {
         Some("build") => build(&args[2..]),
         Some("params") => params(&args[2..]),
         Some("commands") => commands(&args[2..]),
-        Some("ring") => ring(&args[2..]),
         Some("asm") => assemble(&args[2..]),
         Some("disasm") => disassemble(&args[2..]),
         _ => Err(USAGE.into()),

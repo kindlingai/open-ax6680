@@ -1,0 +1,44 @@
+# All chips get the sum of the data of all chips. In each round, a chip adds half of the data that
+# it has left, and the other chip of the pair adds the other half. Then the rounds occur in the
+# opposite order, and each chip sends its sums to the other one.
+kernel all_reduce_halving
+
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+# The data has `chips * channels * lines * width` elements. A line is `width` elements.
+param lines = 1
+param width = 5120
+
+let chips = 1 << rounds
+input data bf16[channels * chips, lines, width]
+chip rank
+include "pairs.axk"
+
+# Sum the parts `first..+size`. The channels use the links in different orders, so that all links
+# are in use at the same time.
+def sum_parts(c, r, first, size) {
+    if r < rounds {
+        let block = 2 << (r + c) % rounds
+        let at = rank % block
+        # Both chips of a pair must have the same half in all other rounds. The number of a chip
+        # as a Gray code has this property.
+        let high = (rank / (block / 2) + rank / block) % 2
+        let peer = rank - at + block - 1 - at
+        let half = size / 2
+        let mine = first + high * half
+        let index = c * rounds + r
+        meet(ready, index, peer)
+        data[mine..+half] = link.add(data[mine..+half]@peer, data[mine..+half])
+        sum_parts(c, r + 1, mine, half)
+        data[mine..+half]@peer = link.copy(data[mine..+half])
+        meet(done, index, peer)
+        fence data
+    }
+}
+
+for c in 0..channels {
+    channel c {
+        sum_parts(c, 0, c * chips, chips)
+    }
+}

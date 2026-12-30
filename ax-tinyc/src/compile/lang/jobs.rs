@@ -239,6 +239,7 @@ impl Machine<'_> {
                     ..from.clone()
                 });
             }
+            Place::OnChip(..) => return Err("only a channel can use another chip".into()),
             Place::Ocm(_) => return Err("the data is in OCM already".into()),
         };
         let is_output = argument.is_some_and(|a| a >= module.inputs.len());

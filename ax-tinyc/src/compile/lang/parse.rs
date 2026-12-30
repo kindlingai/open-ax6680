@@ -31,6 +31,14 @@ impl Element {
         }
     }
 
+    /// The type in the container, if one element has full bytes.
+    pub fn whole(self) -> Option<ElementType> {
+        match self {
+            Self::S4 | Self::Fp4 => None,
+            Self::Whole(element) => Some(element),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         let entry = Self::NAMES.iter().find(|(_, e)| *e == self);
         entry.map_or("unnamed", |(name, _)| name)
@@ -70,6 +78,8 @@ pub enum ExprKind {
     /// The start and the length.
     Span(Box<Expr>, Box<Expr>),
     Index(Box<Expr>, Vec<Item>),
+    /// Data or a signal of the chip with this number.
+    OnChip(Box<Expr>, Box<Expr>),
     /// Numbers in brackets.
     List(Vec<Expr>),
     /// Data in DRAM, and the tensor in OCM with its address.
@@ -191,6 +201,30 @@ pub enum StmtKind {
         value: Expr,
     },
     Exchange,
+    /// The number of the chip that the kernel is for.
+    Chip(Expr),
+    /// Sync registers that the other chips can also set.
+    Signal {
+        name: String,
+        count: Option<Expr>,
+    },
+    /// The program of a NeuLink channel.
+    Channel {
+        id: Expr,
+        body: Vec<Stmt>,
+    },
+    /// Set a signal to a value.
+    Post {
+        signal: Expr,
+        value: Expr,
+    },
+    /// Wait until a signal of this chip has the value or more.
+    Await {
+        signal: Expr,
+        value: Expr,
+    },
+    /// Wait until the writes to the memory of a tensor are complete.
+    Fence(Expr),
     /// A group of statements with names for its arguments.
     Group {
         name: String,
@@ -362,12 +396,17 @@ impl Parser {
             return Ok(Expr { kind });
         }
         let mut value = self.primary()?;
-        while self.take("[") {
-            let items = self.items()?;
-            let kind = ExprKind::Index(Box::new(value), items);
+        loop {
+            let kind = if self.take("[") {
+                let items = self.items()?;
+                ExprKind::Index(Box::new(value), items)
+            } else if self.take("@") {
+                ExprKind::OnChip(Box::new(value), Box::new(self.primary()?))
+            } else {
+                return Ok(value);
+            };
             value = Expr { kind };
         }
-        Ok(value)
     }
 
     fn items(&mut self) -> Result<Vec<Item>> {
@@ -633,6 +672,29 @@ impl Parser {
                 name: self.name()?,
                 count: self.count()?,
             },
+            "chip" if !self.is("=") && !self.is("[") => StmtKind::Chip(self.binary(0)?),
+            "signal" if matches!(self.peek(), Token::Name(_)) => StmtKind::Signal {
+                name: self.name()?,
+                count: self.count()?,
+            },
+            "channel" if !self.is("=") && !self.is("[") => {
+                let id = self.binary(0)?;
+                let body = self.block()?;
+                StmtKind::Channel { id, body }
+            }
+            "post" if matches!(self.peek(), Token::Name(_)) => {
+                let signal = self.unary()?;
+                self.expect("=")?;
+                let value = self.binary(0)?;
+                StmtKind::Post { signal, value }
+            }
+            "await" if matches!(self.peek(), Token::Name(_)) => {
+                let signal = self.unary()?;
+                self.expect(">=")?;
+                let value = self.binary(0)?;
+                StmtKind::Await { signal, value }
+            }
+            "fence" if matches!(self.peek(), Token::Name(_)) => StmtKind::Fence(self.unary()?),
             "segment" => {
                 let until = match self.take_word("until") {
                     true => Some(self.unary()?),
@@ -716,7 +778,7 @@ impl Parser {
                         name,
                         value,
                     },
-                    ExprKind::Index(..) => StmtKind::Write { target, value },
+                    ExprKind::Index(..) | ExprKind::OnChip(..) => StmtKind::Write { target, value },
                     _ => return Err("only a tensor can receive results".into()),
                 }
             }

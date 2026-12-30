@@ -1,0 +1,43 @@
+# Collective operations on a ring of chips. A chip uses only the memory of its two neighbors, so
+# only they need links. Channel 1 moves its half of the data around the ring in the other
+# direction. The kernel has `rank`, `chips`, `channels`, and `data` with the size
+# [chips * channels, ...].
+
+# A chip sets `ready` of the chip before it when that chip can use its memory, and `parts` of the
+# chip after it to the number of steps that are complete.
+signal ready[channels]
+signal parts[channels]
+
+# Tell the next chip that a step is complete, and wait for the chip before this one.
+def step_done(c, next, number) {
+    post parts[c]@next = number
+    await parts[c] >= number
+}
+
+# With `reduce`, all chips get the sum of the data. Without it, chip `n` has part `n` and all
+# chips get all parts.
+def ring(c, reduce) {
+    let way = 1 - 2 * c
+    let next = (rank + way) % chips
+    let before = (rank - way) % chips
+    channel c {
+        # The chip after this one sets `ready`, so its `parts` is 0 for this run.
+        post ready[c]@before = 1
+        await ready[c] >= 1
+        post ready[c] = 0
+        if reduce {
+            for step in 1..chips {
+                step_done(c, next, step)
+                let share = (rank - way * step) % chips * channels + c
+                data[share] = link.add(data[share]@before, data[share])
+            }
+        }
+        for step in 1..chips {
+            let share = (rank + way * (reduce + 1 - step)) % chips * channels + c
+            data[share]@next = link.copy(data[share])
+            step_done(c, next, reduce * (chips - 1) + step)
+            fence data
+        }
+        post parts[c] = 0
+    }
+}
