@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.7.0](https://github.com/kindlingai/open-ax8860/compare/v0.6.1...v0.7.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* `Format::Groups` replaces `Format::Group128` and `Format::Group16`. A product with weights from a table has at most 768 inputs.
+
+### Features
+
+* a kernel can set the size of its microcode in OCM ([#64](https://github.com/kindlingai/open-ax8860/issues/64)) ([f2c54f0](https://github.com/kindlingai/open-ax8860/commit/f2c54f0a522d4da00529ace815443e27e0bdaa3a))
+* a view of a tensor can have a different element type ([#70](https://github.com/kindlingai/open-ax8860/issues/70)) ([7b499c3](https://github.com/kindlingai/open-ax8860/commit/7b499c3d4191411da6b79cab6fa5a7ca1d5fab21))
+* add S8 activations, MXFP4 and FP8 weights with group scales ([#63](https://github.com/kindlingai/open-ax8860/issues/63)) ([6eb6b8c](https://github.com/kindlingai/open-ax8860/commit/6eb6b8c1ccbbafe8a0430026825d292382a9e8bc))
+* load and store rows that a list selects ([#67](https://github.com/kindlingai/open-ax8860/issues/67)) ([438c86a](https://github.com/kindlingai/open-ax8860/commit/438c86af6b75b3ad7c9f58fbc4fcbd3dfdadeff1))
+* minimum, maximum, subtraction and division of vectors ([#65](https://github.com/kindlingai/open-ax8860/issues/65)) ([5bfd81b](https://github.com/kindlingai/open-ax8860/commit/5bfd81bff4ec048ffb78ee872bc769eae0d5e9c8))
+* resident kernels can move data between chips ([#62](https://github.com/kindlingai/open-ax8860/issues/62)) ([1266f6d](https://github.com/kindlingai/open-ax8860/commit/1266f6dbf3aed89730895fda9aecea5db46a9fd6))
+* run segments and channels in one kernel ([#60](https://github.com/kindlingai/open-ax8860/issues/60)) ([5edd108](https://github.com/kindlingai/open-ax8860/commit/5edd10838ce36e87e1fb6928ee69b42bc96aad62))
+* size the OCM ranges of the microcode from the programs ([#69](https://github.com/kindlingai/open-ax8860/issues/69)) ([3d13846](https://github.com/kindlingai/open-ax8860/commit/3d13846515cea77668432bb25f1c16f3fd2fc106))
+
+
+### Bug Fixes
+
+* repeat one value for full beats ([#68](https://github.com/kindlingai/open-ax8860/issues/68)) ([51ff3e4](https://github.com/kindlingai/open-ax8860/commit/51ff3e45434258a585f41b3d22cdf40efd219c6f))
+
+
+### Performance
+
+* keep the microcode of a loop in OCM ([#66](https://github.com/kindlingai/open-ax8860/issues/66)) ([3a4e16e](https://github.com/kindlingai/open-ax8860/commit/3a4e16ecb3bbc4f841484f857a2b815c146285a9))
+
 ## [0.6.1](https://github.com/kindlingai/open-ax8860/compare/v0.6.0...v0.6.1) (2026-12-30)
 
 
