@@ -109,7 +109,8 @@ impl Teng {
         for start in (0..rows * elements).step_by(elements) {
             for at in start..start + elements {
                 let value = |port: usize| ports[port].get(at).copied().unwrap_or(0.0);
-                float.write(op.value([value(0), value(1), value(2)])?.into(), &mut out);
+                let result = op.value([value(0), value(1), value(2)].map(unit_value))?;
+                float.write(unit_value(result).into(), &mut out);
             }
             out.resize(out.len().next_multiple_of(BEAT), 0);
         }
@@ -124,6 +125,17 @@ fn float(element: u32) -> Result<Float, String> {
         BF16 => Ok(Float::Bf16),
         FP32 => Ok(Float::Fp32),
         _ => Err(unknown("data type", element)),
+    }
+}
+
+/// The value that the unit uses. It has no NaN and no subnormal values.
+fn unit_value(value: f32) -> f32 {
+    if value.is_nan() {
+        f32::INFINITY
+    } else if value.is_subnormal() {
+        0.0f32.copysign(value)
+    } else {
+        value
     }
 }
 
@@ -286,7 +298,7 @@ impl<'a> Op<'a> {
                     // One rounding for the product and the sum.
                     Some(Join::Add) => a.mul_add(factor, c),
                     Some(Join::Subtract) => a.mul_add(factor, -c),
-                    Some(join) => join.values((a * factor).into(), c.into()) as f32,
+                    Some(join) => join.values(unit_value(a * factor).into(), c.into()) as f32,
                 }
             }
             Self::Divide => a / b,
@@ -299,7 +311,7 @@ impl<'a> Op<'a> {
                 table,
             } => {
                 let x = if *multiply { a * b } else { a };
-                let value = table.function(*function, x)?;
+                let value = unit_value(table.function(*function, x)?);
                 join.map_or(value, |join| join.values(value.into(), c.into()) as f32)
             }
         })
@@ -445,7 +457,7 @@ fn join_rows(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     let mut sums = vec![None; rows];
     for (index, beat) in input.chunks_exact(BEAT).enumerate() {
         for value in Float::Fp32.read(beat) {
-            let value = f64::from(value);
+            let value = f64::from(unit_value(value));
             let value = if squares { value * value } else { value };
             let sum = &mut sums[index % rows];
             *sum = Some(sum.map_or(value, |sum| join.values(sum, value)));
