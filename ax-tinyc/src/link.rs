@@ -30,11 +30,13 @@ pub enum LinkInst {
         gpr: u8,
         count_m1: u8,
     },
-    /// Read a word at the address in a pair of general registers. The read completes after the
-    /// writes before it to the same memory.
+    /// Read words of 4 bytes. The address is in a pair of general registers, and `offset` is in
+    /// words. The read completes after the writes before it to the same memory.
     Load {
         gpr: u8,
+        count_m1: u8,
         base: u8,
+        offset: u32,
     },
     Sync(LinkSync),
     /// Wait for the parts of the engine that `START` names.
@@ -46,14 +48,14 @@ pub enum LinkInst {
         gpr: u8,
         value: u32,
     },
-    /// Go forward if a general register is 0. The distance is in instructions.
+    /// Go forward if a general register is 0. The distance is in pairs of instructions, from the
+    /// pair of this instruction.
     BranchZ {
         gpr: u8,
         distance: u32,
     },
-    /// Go forward or back. The general register must be 0.
+    /// Go forward or back, with a distance as for `BranchZ`.
     Jump {
-        gpr: u8,
         forward: bool,
         distance: u32,
     },
@@ -84,6 +86,7 @@ const WAIT: Field = (8, 1);
 const FORWARD: Field = (8, 1);
 const ADD_KIND: Field = (8, 2);
 const COUNT: Field = (8, 8);
+const LOAD_COUNT: Field = (8, 7);
 const ENGINE_ADDR: Field = (16, 8);
 const BASE: Field = (15, 7);
 const GPR: Field = (23, 7);
@@ -133,9 +136,20 @@ impl LinkInst {
                     (HIGH, ALL_REGISTERS),
                 ],
             ),
-            Self::Load { gpr, base } => {
-                word(Opcode::Ldm, &[(GPR, gpr.into()), (BASE, base.into())])
-            }
+            Self::Load {
+                gpr,
+                count_m1,
+                base,
+                offset,
+            } => word(
+                Opcode::Ldm,
+                &[
+                    (LOAD_COUNT, count_m1.into()),
+                    (GPR, gpr.into()),
+                    (BASE, base.into()),
+                    (HIGH, offset),
+                ],
+            ),
             Self::Sync(sync) => word(
                 Opcode::Sync,
                 &[
@@ -154,18 +168,9 @@ impl LinkInst {
             Self::BranchZ { gpr, distance } => {
                 word(Opcode::BranchZ, &[(BASE, gpr.into()), (HIGH, distance)])
             }
-            Self::Jump {
-                gpr,
-                forward,
-                distance,
-            } => word(
-                Opcode::Jump,
-                &[
-                    (FORWARD, forward.into()),
-                    (BASE, gpr.into()),
-                    (HIGH, distance),
-                ],
-            ),
+            Self::Jump { forward, distance } => {
+                word(Opcode::Jump, &[(FORWARD, forward.into()), (HIGH, distance)])
+            }
             Self::Word(word) => Ok(word),
             Self::Interrupt => word(Opcode::Interrupt, &[]),
             Self::Exit => word(Opcode::Exit, &[]),
@@ -190,7 +195,6 @@ impl LinkInst {
             }
         } else if is(Opcode::Jump) {
             Self::Jump {
-                gpr: byte(BASE),
                 forward: get(word, FORWARD) == 1,
                 distance: value,
             }
@@ -213,7 +217,9 @@ impl LinkInst {
         } else if is(Opcode::Ldm) {
             Self::Load {
                 gpr: byte(GPR),
+                count_m1: byte(LOAD_COUNT),
                 base: byte(BASE),
+                offset: value,
             }
         } else if is(Opcode::Sync) {
             Self::Sync(LinkSync {

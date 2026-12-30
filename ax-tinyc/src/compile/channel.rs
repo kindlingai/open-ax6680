@@ -164,7 +164,12 @@ impl ChannelBuilder {
     /// Wait for the writes to a memory. A read of a memory comes after the writes before it.
     pub fn fence(&mut self, memory: &ChipAddress) -> Result<(), String> {
         let base = self.base(memory)?;
-        self.insts.push(LinkInst::Load { gpr: UNUSED, base });
+        self.insts.push(LinkInst::Load {
+            gpr: UNUSED,
+            count_m1: 0,
+            base,
+            offset: 0,
+        });
         Ok(())
     }
 

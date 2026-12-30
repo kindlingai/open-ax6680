@@ -1,0 +1,7 @@
+order	name	flag	expected_file	model	note
+6	a6_jump_back	flag0.bin	a6_jump_back.want	yes	jump back, no loop
+7	a7_loop_100	flag0.bin	a7_loop_100.want	yes	loop: out[0] is the number of iterations
+9	a7b_loop_odd	flag0.bin	a7b_loop_odd.want	yes	the same loop, one instruction later
+10	a7c_loop_nested	flag0.bin	a7c_loop_nested.want	yes	a loop in a loop: 5 x 7
+8	a8_loop_with_cores	flag0.bin	a8_loop_with_cores.want	yes	50 rounds of handshake between a core and a loop in the channel
+11	a9_select	flag0.bin	a9_select.want	yes	3 rounds. In each round DRAM words select the parts to run: flag[1] is not 0, flag[0] is 0

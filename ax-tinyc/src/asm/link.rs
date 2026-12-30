@@ -6,6 +6,8 @@ use super::LINE_INSTS;
 use crate::link::{LinkInst, LinkSync, GPRS};
 use crate::regs::Space;
 
+const WORD_BYTES: u32 = 4;
+
 /// The NeuLink section of a kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -162,7 +164,6 @@ pub fn parse_link(line: &str) -> Result<LinkStatement, String> {
             distance: parse_number(ops.take()?)?,
         },
         "jump.inc" | "jump.dec" => LinkInst::Jump {
-            gpr: gpr(ops.take()?)?,
             forward: mnemonic == "jump.inc",
             distance: parse_number(ops.take()?)?,
         },
@@ -195,12 +196,22 @@ pub fn parse_link(line: &str) -> Result<LinkStatement, String> {
             }
         }
         "ldm" => {
-            let to = gpr(ops.take()?)?;
+            let (gpr_first, count_m1) = register_range(ops.take()?, GPRS, GPRS - 1)?;
             let from = ops.take()?;
-            let base = from.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+            let inner = from.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+            let inner = inner.ok_or_else(|| format!("expected [register], not {from}"))?;
+            let (base, offset) = match inner.split_once(" + ") {
+                Some((base, offset)) => (base, parse_number(offset)?),
+                None => (inner, 0),
+            };
+            if !offset.is_multiple_of(WORD_BYTES) {
+                return Err(format!("{offset} is not a multiple of {WORD_BYTES}"));
+            }
             LinkInst::Load {
-                gpr: to,
-                base: gpr(base.ok_or_else(|| format!("expected [register], not {from}"))?)?,
+                gpr: gpr_first,
+                count_m1,
+                base: gpr(base)?,
+                offset: offset / WORD_BYTES,
             }
         }
         "post" | "await" => {
@@ -221,13 +232,9 @@ pub fn print_link(statement: &LinkStatement) -> String {
         LinkInst::Word(word) => format!("word {word:#018x}"),
         LinkInst::AddImm { gpr, value } => format!("add.imm r{gpr}, {}", number(value)),
         LinkInst::BranchZ { gpr, distance } => format!("bz r{gpr}, {}", number(distance)),
-        LinkInst::Jump {
-            gpr,
-            forward,
-            distance,
-        } => {
+        LinkInst::Jump { forward, distance } => {
             let step = if forward { "inc" } else { "dec" };
-            format!("jump.{step} r{gpr}, {}", number(distance))
+            format!("jump.{step} {}", number(distance))
         }
         LinkInst::Exit => "exit".into(),
         LinkInst::Wait { parts } => format!("wait {parts}"),
@@ -250,7 +257,18 @@ pub fn print_link(statement: &LinkStatement) -> String {
             print_engine_register(addr),
             print_range(gpr, count_m1)
         ),
-        LinkInst::Load { gpr, base } => format!("ldm r{gpr}, [r{base}]"),
+        LinkInst::Load {
+            gpr,
+            count_m1,
+            base,
+            offset,
+        } => {
+            let to = print_range(gpr, count_m1);
+            match offset {
+                0 => format!("ldm {to}, [r{base}]"),
+                _ => format!("ldm {to}, [r{base} + {}]", number(offset * WORD_BYTES)),
+            }
+        }
         LinkInst::Sync(sync) => {
             let name = if sync.wait { "await" } else { "post" };
             let remote = if sync.remote { "remote." } else { "" };

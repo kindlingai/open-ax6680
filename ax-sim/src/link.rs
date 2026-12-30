@@ -414,23 +414,16 @@ impl State {
             }
             LinkInst::BranchZ { gpr, distance } => {
                 if thread.gprs[usize::from(gpr)] == 0 {
-                    thread.at += distance as usize;
+                    thread.at = (thread.at / 2 + distance as usize) * 2;
                     return Ok(true);
                 }
             }
-            LinkInst::Jump {
-                gpr,
-                forward,
-                distance,
-            } => {
-                if thread.gprs[usize::from(gpr)] != 0 {
-                    return Err("a jump needs a register with 0".into());
-                }
-                let distance = distance as usize;
-                thread.at = match forward {
-                    true => thread.at + distance,
-                    false => thread.at - distance,
+            LinkInst::Jump { forward, distance } => {
+                let pair = match forward {
+                    true => thread.at / 2 + distance as usize,
+                    false => thread.at / 2 - distance as usize,
                 };
+                thread.at = 2 * pair;
                 return Ok(true);
             }
             LinkInst::Exit => return Ok(false),
@@ -458,7 +451,12 @@ impl State {
                 };
                 writes.push(write);
             }
-            LinkInst::Load { gpr, base } => {
+            LinkInst::Load {
+                gpr,
+                count_m1,
+                base,
+                offset,
+            } => {
                 let memory = self.memory(thread.pair(base))?;
                 for write in std::mem::take(writes) {
                     if write.thread == index && (write.chip, write.buffer) == memory {
@@ -467,9 +465,18 @@ impl State {
                         writes.push(write);
                     }
                 }
-                let word = self.chips[memory.0].buffers.0[memory.1].first_chunk();
-                let word = word.ok_or("a load reads after the end of its buffer")?;
-                thread.gprs[usize::from(gpr)] = u32::from_le_bytes(*word);
+                let buffer = &self.chips[memory.0].buffers.0[memory.1];
+                let words = buffer.chunks_exact(4).skip(offset as usize);
+                let count = usize::from(count_m1) + 1;
+                if words.len() < count {
+                    return Err("a load reads after the end of its buffer".into());
+                }
+                for (gpr, word) in thread.gprs[usize::from(gpr)..]
+                    .iter_mut()
+                    .zip(words.take(count))
+                {
+                    *gpr = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                }
             }
             LinkInst::Sync(sync) => {
                 let register = self.sync_register(thread, sync)?;
