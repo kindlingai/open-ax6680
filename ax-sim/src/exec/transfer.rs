@@ -1,0 +1,202 @@
+//! Transfers of the DMA streams, and the data between a stream and its unit.
+
+use super::memory::{Memory, ADDRESS_UNIT};
+use crate::timing::unit::{uses_dram, Port, Regs};
+use ax_tinyc::axmodel::crc32_mpeg2;
+use ax_tinyc::regs::{ocm_dma, system_dma};
+
+pub const BEAT: usize = 32;
+const LOOPS: usize = 4;
+
+/// Data that goes from a stream to its unit or back. Each line starts a new beat.
+#[derive(Default)]
+pub struct Fifo {
+    data: Vec<u8>,
+    start: usize,
+}
+
+impl Fifo {
+    pub fn len(&self) -> usize {
+        self.data.len() - self.start
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        self.data.resize(self.data.len().next_multiple_of(BEAT), 0);
+    }
+
+    pub fn take(&mut self, bytes: usize) -> &[u8] {
+        if self.start > self.data.len() / 2 {
+            self.data.drain(..self.start);
+            self.start = 0;
+        }
+        let start = self.start;
+        self.start += bytes;
+        &self.data[start..self.start]
+    }
+}
+
+/// How a CONV output stream combines its data with the data in OCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combine {
+    Replace,
+    AddFp32,
+}
+
+/// One transfer, from the registers of its stream.
+pub struct Transfer {
+    line_bytes: usize,
+    address: u32,
+    strides: [u32; LOOPS],
+    counts: [u32; LOOPS],
+    /// The base address in DRAM, or `None` for OCM.
+    dram: Option<u64>,
+    combine: Combine,
+    crc: u32,
+    /// Lines that are complete.
+    done: u32,
+    lines: u32,
+}
+
+impl Transfer {
+    pub fn new(port: Port, regs: &Regs) -> Result<Self, String> {
+        let system = matches!(port, Port::ReadSystem | Port::WriteSystem);
+        let (address, stride, count) = match system {
+            true => (
+                system_dma::ADDRESS,
+                system_dma::STRIDE0,
+                system_dma::COUNT0_M1,
+            ),
+            false => (ocm_dma::ADDRESS, ocm_dma::STRIDE0, ocm_dma::COUNT0_M1),
+        };
+        let mut counts = [0; LOOPS];
+        let mut strides = [0; LOOPS];
+        for level in 0..LOOPS {
+            counts[level] = regs.get(count + level as u8)? + 1;
+            // The stride of a loop with one iteration has no effect.
+            if counts[level] > 1 {
+                strides[level] = regs.get(stride + level as u8)?;
+            }
+        }
+        let base = match system {
+            true => {
+                let low = regs.get(system_dma::BASE_LO)?;
+                u64::from(regs.get(system_dma::BASE_HI)?) << 32 | u64::from(low)
+            }
+            false => u64::from(regs.get(ocm_dma::BASE)?),
+        };
+        let dram = uses_dram(port, regs)?.then_some(base.wrapping_mul(ADDRESS_UNIT));
+        if dram.is_none() && base != 0 {
+            return Err(format!("the OCM base of the stream is {base:#x}"));
+        }
+        Ok(Self {
+            line_bytes: regs.get(ocm_dma::LINE_BYTES_M1)? as usize + 1,
+            address: regs.get(address)?,
+            strides,
+            counts,
+            dram,
+            combine: match system {
+                true => Combine::Replace,
+                false => combine(port, regs)?,
+            },
+            crc: regs.get(ocm_dma::CRC)?,
+            done: 0,
+            lines: counts.iter().product(),
+        })
+    }
+
+    /// Address of the next line, before the DRAM base.
+    fn next_address(&self) -> u32 {
+        let mut index = self.done;
+        let mut address = self.address;
+        for (stride, count) in self.strides.iter().zip(self.counts) {
+            address = address.wrapping_add(stride.wrapping_mul(index % count));
+            index /= count;
+        }
+        address
+    }
+
+    /// Read all lines.
+    pub fn read(mut self, ocm: &[u8], memory: &Memory, fifo: &mut Fifo) -> Result<(), String> {
+        let mut line = vec![0; self.line_bytes];
+        let mut all = Vec::new();
+        while self.done < self.lines {
+            let address = self.next_address();
+            match self.dram {
+                Some(base) => memory.read(base.wrapping_add(address.into()), &mut line)?,
+                None => line.copy_from_slice(&ocm[ocm_range(ocm, address, self.line_bytes)?]),
+            }
+            fifo.push(&line);
+            // The CRC includes the zeros that fill the last beat of a line.
+            if self.crc != 0 {
+                all.extend_from_slice(&line);
+                all.resize(all.len().next_multiple_of(BEAT), 0);
+            }
+            self.done += 1;
+        }
+        if self.crc != 0 && crc32_mpeg2(&all) != self.crc {
+            return Err("the data does not have the CRC of the transfer".into());
+        }
+        Ok(())
+    }
+
+    /// Write the lines that the unit has produced. Gives whether it wrote a line.
+    pub fn write(
+        &mut self,
+        ocm: &mut [u8],
+        memory: &Memory,
+        fifo: &mut Fifo,
+    ) -> Result<bool, String> {
+        let padded = self.line_bytes.next_multiple_of(BEAT);
+        let before = self.done;
+        while self.done < self.lines && fifo.len() >= padded {
+            let address = self.next_address();
+            let line = &fifo.take(padded)[..self.line_bytes];
+            match (self.dram, self.combine) {
+                (Some(base), _) => memory.write(base.wrapping_add(address.into()), line)?,
+                (None, Combine::Replace) => {
+                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    ocm[range].copy_from_slice(line);
+                }
+                (None, Combine::AddFp32) => {
+                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    add_fp32(&mut ocm[range], line);
+                }
+            }
+            self.done += 1;
+        }
+        Ok(self.done > before)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done == self.lines
+    }
+}
+
+fn combine(port: Port, regs: &Regs) -> Result<Combine, String> {
+    const REPLACE: u32 = 0;
+    const ADD_PARTIAL_SUMS: u32 = 0xb;
+    /// Reads 16-bit weights in the order of the CONV array.
+    const WIDE_WEIGHTS: u32 = 0x40;
+    match (port, regs.get(ocm_dma::WRITE_MODE)?) {
+        (_, REPLACE) | (Port::ReadOcm, WIDE_WEIGHTS) => Ok(Combine::Replace),
+        (Port::WriteOcm, ADD_PARTIAL_SUMS) => Ok(Combine::AddFp32),
+        (_, mode) => Err(format!("the stream mode {mode:#x} is not known")),
+    }
+}
+
+pub fn ocm_range(ocm: &[u8], address: u32, bytes: usize) -> Result<std::ops::Range<usize>, String> {
+    let start = address as usize;
+    match start.checked_add(bytes) {
+        Some(end) if end <= ocm.len() => Ok(start..end),
+        _ => Err(format!("{bytes} bytes at {address:#x} are out of OCM")),
+    }
+}
+
+fn add_fp32(sums: &mut [u8], more: &[u8]) {
+    let word = |b: &[u8]| f32::from_le_bytes(b.try_into().expect("4 bytes"));
+    for (sum, more) in sums.chunks_exact_mut(4).zip(more.chunks_exact(4)) {
+        let total = word(sum) + word(more);
+        sum.copy_from_slice(&total.to_le_bytes());
+    }
+}

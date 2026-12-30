@@ -5,7 +5,7 @@ pub mod cost;
 mod dram;
 mod engine;
 mod stream;
-mod unit;
+pub(crate) mod unit;
 
 pub use cost::Costs;
 pub use engine::{simulate, Report};

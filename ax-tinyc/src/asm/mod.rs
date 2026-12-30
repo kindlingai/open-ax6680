@@ -5,6 +5,7 @@
 
 mod container;
 mod flow;
+mod image;
 mod inst;
 mod link;
 mod read;
@@ -16,9 +17,10 @@ use crate::unit::UnitKind;
 use std::ops::Range;
 
 pub use container::{pointer_names, CORE_SHARED_MEMORY, PARAMS};
+pub use image::{read_image, CoreImage, Image, Region};
 pub use inst::{parse_inst, print_inst};
 pub use link::{parse_link, print_link, AddressHalf, Channel, ChipAddress, Link, LinkStatement};
-pub use read::read_axmodel;
+pub use read::{read_arguments, read_axmodel};
 pub use text::{parse, print};
 pub use write::write_axmodel;
 

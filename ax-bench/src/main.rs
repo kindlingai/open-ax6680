@@ -197,6 +197,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ax_sim::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+    use ax_sim::fp8_e4m3_to_f32;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     #[test]
     fn all_cases_compile_and_have_random_inputs() {
@@ -210,5 +215,120 @@ mod tests {
                 filled.expect(case.name);
             }
         }
+    }
+
+    /// Inputs and outputs of a case by name.
+    type Tensors = HashMap<String, Vec<u8>>;
+
+    /// Run a case in the simulator with the inputs of `ax-bench test`. Gives the checksums of the
+    /// outputs, and all tensors.
+    fn simulate(case: &Case) -> Result<(Vec<u32>, Tensors), String> {
+        let memory = Memory::new();
+        let module = (case.kernel)()?;
+        let kernel = Kernel::from_axmodel(&memory, &write_axmodel(&module)?)?;
+        let mut random = Random::new(1);
+        let mut tensors = Tensors::new();
+        let mut arguments = Vec::new();
+        for region in kernel.inputs().iter().chain(kernel.outputs()) {
+            let (address, _) = memory.alloc(region.bytes, ADDRESS_UNIT, false)?;
+            arguments.push(address);
+            let mut data = vec![0; region.bytes as usize];
+            if let Some(input) = module.inputs.iter().find(|i| i.name == region.name) {
+                random.fill(input.element, &mut data)?;
+                memory.write(address, &data)?;
+            }
+            tensors.insert(region.name.clone(), data);
+        }
+        Chip::default().run(&kernel, &arguments)?;
+        let mut sums = Vec::new();
+        let addresses = &arguments[kernel.inputs().len()..];
+        for (region, &address) in kernel.outputs().iter().zip(addresses) {
+            let data = tensors.get_mut(&region.name).ok_or("no output")?;
+            memory.read(address, data)?;
+            sums.push(crc32_mpeg2(data));
+        }
+        Ok((sums, tensors))
+    }
+
+    /// The bf16 results of these cases go through a second product with group scales. There, the
+    /// order of the additions in the device has an effect on the last bit.
+    const NOT_EQUAL: [&str; 7] = [
+        "fused_g128_gate_up_down",
+        "experts_nvfp4_1c_3",
+        "experts_nvfp4_4c_9",
+        "experts_nvfp4_4c_8_1",
+        "experts_g128_4c_8_1",
+        "axk_experts_nvfp4_1c_3",
+        "axk_experts_nvfp4_4c_9",
+    ];
+
+    #[test]
+    fn the_simulator_gives_the_output_of_the_device() {
+        const THREADS: usize = 4;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(case) = CASES.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let (sums, _) = simulate(case).expect(case.name);
+                let known = NOT_EQUAL.contains(&case.name);
+                assert_eq!(sums != case.outputs, known, "{}: {sums:x?}", case.name);
+            }
+        };
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(work);
+            }
+        });
+    }
+
+    fn bf16(bytes: &[u8]) -> Vec<f64> {
+        let words = bytes.chunks_exact(2);
+        let bits = words.map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+        bits.map(|b| f32::from_bits(b).into()).collect()
+    }
+
+    /// The product of NVFP4 weights and a vector.
+    fn product(tensors: &Tensors, name: &str, expert: usize, x: &[f64]) -> Vec<f64> {
+        const VALUES: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        const GROUP: usize = 16;
+        let weights = &tensors[&format!("{name}{expert}")];
+        let scales = &tensors[&format!("{name}_scales{expert}")];
+        let mut out = vec![0.0; 2 * weights.len() / x.len()];
+        for (row, out) in out.iter_mut().enumerate() {
+            for (column, value) in x.iter().enumerate() {
+                let at = row * x.len() + column;
+                let code = weights[at / 2] >> (4 * (at % 2)) & 0xf;
+                let sign = if code < 8 { 1.0 } else { -1.0 };
+                let scale = f64::from(fp8_e4m3_to_f32(scales[at / GROUP]));
+                *out += value * sign * VALUES[(code & 7) as usize] * scale;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn experts_agree_with_a_calculation_in_f64() {
+        const SCALES: usize = 32;
+        let case = CASES.iter().find(|c| c.name == "experts_nvfp4_1c_3");
+        let (_, tensors) = simulate(case.unwrap()).unwrap();
+        let x = bf16(&tensors["x"]);
+        let mut want = vec![0.0; x.len()];
+        for (expert, scales) in bf16(&tensors["scales"]).chunks_exact(SCALES).enumerate() {
+            let (scale, out_scale) = (scales[0], scales[SCALES / 2]);
+            let both = product(&tensors, "gate_up", expert, &x);
+            let (gates, ups) = both.split_at(both.len() / 2);
+            let gated = gates.iter().zip(ups).map(|(gate, up)| {
+                let gate = gate * scale;
+                gate / (1.0 + (-gate).exp()) * scale * up
+            });
+            let down = product(&tensors, "down", expert, &gated.collect::<Vec<_>>());
+            for (want, down) in want.iter_mut().zip(down) {
+                *want += out_scale * down;
+            }
+        }
+        let squares = |v: &mut dyn Iterator<Item = f64>| v.map(|v| v * v).sum::<f64>();
+        let got = bf16(&tensors["y"]);
+        let error = squares(&mut got.iter().zip(&want).map(|(g, w)| g - w));
+        let ratio = (error / squares(&mut want.iter().copied())).sqrt();
+        assert!(ratio < 0.01, "{ratio}");
     }
 }
