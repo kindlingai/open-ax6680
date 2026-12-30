@@ -10,8 +10,9 @@ const LOOKUP: u32 = 0x8;
 const FP: u32 = 0x4;
 const SUM: u32 = 0x3;
 const OUT: u32 = 0x100;
-/// Changes an addition to a subtraction, or has the length of a sum.
-const REG_SUM: u8 = 0x2a;
+/// The code of a join, and the number of the elements that a job joins in a row.
+const REG_JOIN: u8 = 0x2a;
+const JOIN_CODE: u32 = 24;
 
 /// The last tables that a unit loaded.
 #[derive(Default)]
@@ -35,7 +36,7 @@ impl Teng {
         match flags & 0x1f {
             LOOKUP => self.look_up(regs, &inputs[0], has_output),
             FP => self.arithmetic(regs, inputs, has_output),
-            part if part == FP | SUM => sum(regs, &inputs[0]),
+            part if part == FP | SUM => join_rows(regs, &inputs[0]),
             part => Err(unknown("part", part)),
         }
     }
@@ -91,11 +92,6 @@ impl Teng {
             self.function = table.to_vec();
             return Ok(Vec::new());
         }
-        // A kernel without sums does not set this register.
-        let sum = regs.0[REG_SUM as usize].map_or(0, |sum| sum);
-        if sum != 0 {
-            return Err(unknown("sum mode", sum));
-        }
         let float = float(regs.get(teng_core::OUT_TYPE)?)?;
         let elements = regs.count(teng_core::OUT_ELEMENTS_M1)? as usize;
         let row = (elements * float.bytes()).next_multiple_of(BEAT);
@@ -128,6 +124,36 @@ fn float(element: u32) -> Result<Float, String> {
         BF16 => Ok(Float::Bf16),
         FP32 => Ok(Float::Fp32),
         _ => Err(unknown("data type", element)),
+    }
+}
+
+/// How the unit makes one value from two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    Add,
+    Subtract,
+    Minimum,
+    Maximum,
+}
+
+impl Join {
+    fn new(code: u32) -> Result<Self, String> {
+        match code {
+            0 => Ok(Self::Add),
+            1 => Ok(Self::Subtract),
+            2 => Ok(Self::Minimum),
+            3 => Ok(Self::Maximum),
+            _ => Err(unknown("join", code)),
+        }
+    }
+
+    fn values(self, a: f64, b: f64) -> f64 {
+        match self {
+            Self::Add => a + b,
+            Self::Subtract => a - b,
+            Self::Minimum => a.min(b),
+            Self::Maximum => a.max(b),
+        }
     }
 }
 
@@ -190,16 +216,19 @@ enum Function {
 
 /// An operation on the values at one position of the ports.
 enum Op<'a> {
-    /// Ports 0 and 1, then port 2.
-    MultiplyAdd {
+    /// The product of ports 0 and 1, or port 0, then port 2.
+    Arithmetic {
         multiply: bool,
-        add: bool,
+        join: Option<Join>,
     },
+    Divide,
     SquareRoot,
     Reciprocal,
     Function {
         function: Function,
         multiply: bool,
+        /// Joins the value of the function with port 2.
+        join: Option<Join>,
         table: Table<'a>,
     },
 }
@@ -207,21 +236,21 @@ enum Op<'a> {
 impl<'a> Op<'a> {
     fn new(op: u32, regs: &Regs, table: &'a [u8]) -> Result<Self, String> {
         const MULTIPLY: u32 = 0x2;
-        const ADD: u32 = 0x10;
+        const JOIN: u32 = 0x10;
+        const JOIN_VALUE: u32 = 0x2010;
         let multiply = op & MULTIPLY != 0;
-        let function = match op & !MULTIPLY {
-            0x4000 if multiply => {
-                return Ok(Self::MultiplyAdd {
-                    multiply,
-                    add: false,
-                })
-            }
-            0x4010 => {
-                return Ok(Self::MultiplyAdd {
-                    multiply,
-                    add: op & ADD != 0,
-                })
-            }
+        let join = match op & JOIN {
+            0 => None,
+            _ => Some(Join::new(regs.get(REG_JOIN)? >> JOIN_CODE)?),
+        };
+        let mut kind = op & !MULTIPLY;
+        if kind & JOIN_VALUE == JOIN_VALUE {
+            kind &= !JOIN_VALUE;
+        }
+        let function = match kind {
+            0x4000 if multiply => return Ok(Self::Arithmetic { multiply, join }),
+            0x4010 => return Ok(Self::Arithmetic { multiply, join }),
+            0x4008 if !multiply => return Ok(Self::Divide),
             0x40c0 if !multiply => return Ok(Self::SquareRoot),
             0x4140 if !multiply => return Ok(Self::Reciprocal),
             0x4040 => Function::Table,
@@ -232,35 +261,46 @@ impl<'a> Op<'a> {
         Ok(Self::Function {
             function,
             multiply,
+            join,
             table: Table::new(function, regs, table)?,
         })
     }
 
     fn uses(&self, port: usize) -> bool {
-        let (multiply, add) = match *self {
-            Self::MultiplyAdd { multiply, add } => (multiply, add),
+        let (second, third) = match *self {
+            Self::Divide => (true, false),
             Self::SquareRoot | Self::Reciprocal => (false, false),
-            Self::Function { multiply, .. } => (multiply, false),
+            Self::Arithmetic { multiply, join } | Self::Function { multiply, join, .. } => {
+                (multiply, join.is_some())
+            }
         };
-        [true, multiply, add][port]
+        [true, second, third][port]
     }
 
     fn value(&self, [a, b, c]: [f32; PORTS]) -> Result<f32, String> {
         Ok(match self {
-            Self::MultiplyAdd { multiply, add } => match (multiply, add) {
-                (true, true) => a.mul_add(b, c),
-                (true, false) => a * b,
-                _ => a + c,
-            },
+            Self::Arithmetic { multiply, join } => {
+                let factor = if *multiply { b } else { 1.0 };
+                match join {
+                    None => a * factor,
+                    // One rounding for the product and the sum.
+                    Some(Join::Add) => a.mul_add(factor, c),
+                    Some(Join::Subtract) => a.mul_add(factor, -c),
+                    Some(join) => join.values((a * factor).into(), c.into()) as f32,
+                }
+            }
+            Self::Divide => a / b,
             Self::SquareRoot => a.sqrt(),
             Self::Reciprocal => a.recip(),
             Self::Function {
                 function,
                 multiply,
+                join,
                 table,
             } => {
                 let x = if *multiply { a * b } else { a };
-                table.function(*function, x)?
+                let value = table.function(*function, x)?;
+                join.map_or(value, |join| join.values(value.into(), c.into()) as f32)
             }
         })
     }
@@ -377,11 +417,12 @@ impl<'a> Table<'a> {
     }
 }
 
-/// The sum of the elements or of the squares in each row. The input has one beat of each row
-/// before the next beat of the first row.
-fn sum(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
+/// Joins all elements of each row, or their squares. The input has one beat of each row before the
+/// next beat of the first row.
+fn join_rows(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     const REG_SUM_ROWS: u8 = 0x12;
-    const ELEMENTS: u32 = 1 << 28;
+    const ROW: u32 = 1 << 28;
+    const ELEMENTS: u32 = (1 << JOIN_CODE) - 1;
     const BEAT_ELEMENTS: usize = BEAT / 4;
     let squares = match regs.get(teng_core::FP_OP)? {
         0x4010 => false,
@@ -391,21 +432,28 @@ fn sum(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     if float(regs.get(teng_core::IN0_TYPE)?)? != Float::Fp32 {
         return Err("a TENG sum of values that are not fp32 is not known".into());
     }
+    let mode = regs.get(REG_JOIN)?;
+    if mode & ROW == 0 {
+        return Err(unknown("sum mode", mode));
+    }
+    let join = Join::new((mode & !ROW) >> JOIN_CODE)?;
     let rows = regs.get(REG_SUM_ROWS)? as usize;
-    let elements = (regs.get(REG_SUM)? & !ELEMENTS) as usize + 1;
+    let elements = (mode & ELEMENTS) as usize + 1;
     if input.len() != rows * elements * 4 || !(1..=BEAT_ELEMENTS).contains(&rows) {
         return Err(format!("TENG adds {rows} rows of {elements} elements"));
     }
-    let mut sums = vec![0.0f64; rows];
+    let mut sums = vec![None; rows];
     for (index, beat) in input.chunks_exact(BEAT).enumerate() {
         for value in Float::Fp32.read(beat) {
             let value = f64::from(value);
-            sums[index % rows] += if squares { value * value } else { value };
+            let value = if squares { value * value } else { value };
+            let sum = &mut sums[index % rows];
+            *sum = Some(sum.map_or(value, |sum| join.values(sum, value)));
         }
     }
     let float = float(regs.get(teng_core::OUT_TYPE)?)?;
     let mut out = Vec::new();
-    for sum in sums {
+    for sum in sums.into_iter().flatten() {
         float.write(sum, &mut out);
     }
     out.resize(BEAT, 0);

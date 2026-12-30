@@ -142,31 +142,44 @@ pub struct LookupJob {
 pub enum VectorOp {
     /// Port 0 times port 1.
     Multiply,
-    /// Port 0 plus port 2.
-    Add,
-    /// Port 0 times port 1, plus port 2.
-    MultiplyAdd,
+    /// Port 0 divided by port 1.
+    Divide,
+    /// Port 0 joined with port 2.
+    Join(Join),
+    /// Port 0 times port 1, joined with port 2.
+    MultiplyJoin(Join),
     SquareRoot,
     Reciprocal,
-    /// The sum of the elements or of the squares in each row. The view of the input gives one
-    /// beat of each row before the next beat of the first row.
-    Sum,
+    /// Joins all elements of each row. The view of the input gives one beat of each row before the
+    /// next beat of the first row.
+    JoinRow(Join),
+    /// The sum of the squares in each row.
     SumSquares,
+}
+
+/// How a unit makes one value from two. The values are the codes of the unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Add,
+    Subtract,
+    Minimum,
+    Maximum,
 }
 
 impl VectorOp {
     /// Ports of the inputs, in their order.
     pub fn ports(self) -> &'static [usize] {
         match self {
-            Self::Multiply => &[0, 1],
-            Self::Add => &[0, 2],
-            Self::MultiplyAdd => &[0, 1, 2],
-            Self::SquareRoot | Self::Reciprocal | Self::Sum | Self::SumSquares => &[0],
+            Self::Multiply | Self::Divide => &[0, 1],
+            Self::Join(_) => &[0, 2],
+            Self::MultiplyJoin(_) => &[0, 1, 2],
+            Self::SquareRoot | Self::Reciprocal | Self::JoinRow(_) | Self::SumSquares => &[0],
         }
     }
 
-    pub fn is_sum(self) -> bool {
-        matches!(self, Self::Sum | Self::SumSquares)
+    /// The operation gives one value for each row.
+    pub fn is_reduction(self) -> bool {
+        matches!(self, Self::JoinRow(_) | Self::SumSquares)
     }
 }
 
@@ -187,16 +200,20 @@ pub struct FunctionJob {
     pub input: (FloatType, Read),
     /// The unit multiplies the input by this first.
     pub factor: Option<(FloatType, Read)>,
+    /// The unit joins the value of the function with this.
+    pub bound: Option<(Join, (FloatType, Read))>,
     pub output: (FloatType, Write),
 }
 
 impl FunctionJob {
     /// The inputs with their ports. A factor uses port 0.
     pub fn inputs(&self) -> Vec<(usize, &(FloatType, Read))> {
-        match &self.factor {
+        let mut inputs = match &self.factor {
             Some(factor) => vec![(0, factor), (1, &self.input)],
             None => vec![(0, &self.input)],
-        }
+        };
+        inputs.extend(self.bound.iter().map(|(_, bound)| (2, bound)));
+        inputs
     }
 }
 

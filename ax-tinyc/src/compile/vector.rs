@@ -1,7 +1,7 @@
 //! Jobs of the FP part of the TENG units, and the stages that use them.
 
 use super::function::{Function, TABLE_BYTES};
-use super::kernel::{FunctionJob, VectorJob, VectorOp, View, BEAT_BYTES};
+use super::kernel::{FunctionJob, Join, VectorJob, VectorOp, View, BEAT_BYTES};
 use super::matmul::FloatType;
 use super::stream::Stream;
 use crate::regs::teng_core;
@@ -30,6 +30,8 @@ const EXP2: u32 = 0x41c0;
 const LOG2: u32 = 0x4240;
 /// Multiplies ports 0 and 1 before the function.
 const MULTIPLY: u32 = 0x2;
+/// Joins the value of the function with port 2.
+const JOIN_VALUE: u32 = 0x2010;
 /// The vendor compiler uses this value for tables with 24-bit points.
 const TABLE_MODE: u32 = 0x3b00;
 /// Fraction bits of the table input, and of the output as a negative number.
@@ -48,10 +50,10 @@ const UNUSED: [Range<u8>; 6] = [
     0x34..0x39,
     0x4a..0x4b,
 ];
-/// Bit 24 changes an addition to a subtraction. For a sum, the low bits are the number of elements
-/// minus 1.
-const REG_SUM: u8 = 0x2a;
-const SUM_ELEMENTS: u32 = 1 << 28;
+/// The code of a join. To join the elements of a row, the low bits are their number minus 1.
+const REG_JOIN: u8 = 0x2a;
+const JOIN_CODE: u32 = 24;
+const JOIN_ROW: u32 = 1 << 28;
 /// How a sum adds the FP32 elements of a beat. The first two registers depend on the rows.
 const REG_SUM_UNUSED: u8 = 0x11;
 const REG_SUM_ROWS: u8 = 0x12;
@@ -218,11 +220,11 @@ fn input<'a>(float: FloatType, view: &'a View, output: &PortData) -> Result<Port
 pub(super) fn vector_core(stream: &mut Stream, job: &VectorJob) -> Result<(), String> {
     let op = match job.op {
         VectorOp::Multiply => 0x4002,
-        VectorOp::Add => 0x4010,
-        VectorOp::MultiplyAdd => 0x4012,
+        VectorOp::Divide => 0x4008,
+        VectorOp::Join(_) | VectorOp::JoinRow(_) => 0x4010,
+        VectorOp::MultiplyJoin(_) => 0x4012,
         VectorOp::SquareRoot => 0x40c0,
         VectorOp::Reciprocal => 0x4140,
-        VectorOp::Sum => 0x4010,
         VectorOp::SumSquares => 0x4016,
     };
     let ports = job.op.ports();
@@ -232,15 +234,19 @@ pub(super) fn vector_core(stream: &mut Stream, job: &VectorJob) -> Result<(), St
     let output = data(job.output.0, &job.output.1.view);
     let mut inputs = [None; PORTS.len()];
     for (&port, (float, read)) in ports.iter().zip(&job.inputs) {
-        inputs[port] = Some(match job.op.is_sum() {
+        inputs[port] = Some(match job.op.is_reduction() {
             true => data(*float, &read.view),
             false => input(*float, &read.view, &output)?,
         });
     }
     match job.op {
-        op if op.is_sum() => sum_registers(stream, job, output.elements)?,
+        VectorOp::JoinRow(join) => row_registers(stream, job, join, output.elements)?,
+        VectorOp::SumSquares => row_registers(stream, job, Join::Add, output.elements)?,
+        VectorOp::Join(join) | VectorOp::MultiplyJoin(join) => {
+            stream.set(REG_JOIN, (join as u32) << JOIN_CODE)
+        }
         VectorOp::SquareRoot | VectorOp::Reciprocal => {
-            stream.set(REG_SUM, 0);
+            stream.set(REG_JOIN, 0);
             for (addr, value) in [
                 (teng_core::TABLE_MODE, 0),
                 (teng_core::TABLE_FRACTION_BITS, 0),
@@ -254,14 +260,19 @@ pub(super) fn vector_core(stream: &mut Stream, job: &VectorJob) -> Result<(), St
                 stream.set(addr, value);
             }
         }
-        _ => stream.set(REG_SUM, 0),
+        VectorOp::Multiply | VectorOp::Divide => stream.set(REG_JOIN, 0),
     }
-    let part = if job.op.is_sum() { FP | SUM } else { FP };
+    let part = if job.op.is_reduction() { FP | SUM } else { FP };
     run(stream, (part, op), &inputs, Some(output));
     Ok(())
 }
 
-fn sum_registers(stream: &mut Stream, job: &VectorJob, rows: u32) -> Result<(), String> {
+fn row_registers(
+    stream: &mut Stream,
+    job: &VectorJob,
+    join: Join,
+    rows: u32,
+) -> Result<(), String> {
     let mut floats = job.inputs.iter().map(|(float, _)| *float);
     if !floats.all(|float| float == FloatType::Fp32) || rows > BEAT_FP32 {
         return Err(format!(
@@ -270,7 +281,8 @@ fn sum_registers(stream: &mut Stream, job: &VectorJob, rows: u32) -> Result<(), 
     }
     let (_, first) = job.inputs.first().ok_or("a sum needs an input")?;
     let elements = first.view.beats() * BEAT_FP32 / rows;
-    stream.set(REG_SUM, SUM_ELEMENTS | (elements - 1));
+    let mode = JOIN_ROW | (join as u32) << JOIN_CODE;
+    stream.set(REG_JOIN, mode | (elements - 1));
     stream.set(REG_SUM_UNUSED, BEAT_FP32 - rows);
     stream.set(REG_SUM_ROWS, rows);
     for (addr, value) in SUM_ORDER {
@@ -292,6 +304,7 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
         Function::Log2 => (LOG2, FRACTION_MODE, LOG2_FRACTION_BITS),
     };
     let op = op | job.factor.as_ref().map_or(0, |_| MULTIPLY);
+    let op = op | job.bound.as_ref().map_or(0, |_| JOIN_VALUE);
     let table = PortData {
         element: U8,
         elements: job.table.view.line_bytes,
@@ -312,6 +325,9 @@ pub(super) fn function_core(stream: &mut Stream, job: &FunctionJob) -> Result<()
         (teng_core::TABLE_HIGH_VALUE, outside.high.1.to_bits()),
     ] {
         stream.set(addr, value);
+    }
+    if let Some((join, _)) = job.bound {
+        stream.set(REG_JOIN, (join as u32) << JOIN_CODE);
     }
     run(stream, (FP, op), &inputs, Some(output));
     Ok(())
