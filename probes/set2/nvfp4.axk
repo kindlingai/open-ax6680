@@ -1,0 +1,79 @@
+# Products with FP4 weights and an FP8 scale for each 16 weights. The kernel has the parameter
+# `batch`.
+
+# The device writes partial sums in blocks of 8 rows.
+let sum_rows = div_ceil(batch, 8) * 8
+
+# out[rows, outputs] = in[rows, inputs] * w[outputs, inputs], for `batch` rows. One load has
+# the weights of `joined` products of 128 outputs. The loads use `buffers` buffers in turn.
+def product(out, in, w, s, inputs, outputs, joined, buffers) {
+    let wide = 1024 * (inputs % 1024 == 0) + 512 * (inputs % 1024 != 0)
+    let passes = inputs / wide
+    buffer weights[buffers] fp4[128 * joined, inputs]
+    buffer weight_scales[buffers] fp8[128 * joined, inputs / 16]
+    buffer turned[buffers * joined * passes] fp8[wide / 16, 128]
+    buffer params[buffers * joined * passes] u8[512 + wide / 16 * 128]
+    buffer sums[buffers * joined] fp32[sum_rows, 128]
+    product_in(out, in, w, s, inputs, outputs, joined, buffers, 0, weights, weight_scales, turned, params, sums)
+}
+
+# The same product with buffers from the caller. Its first load uses buffer `first`.
+def product_in(out, in, w, s, inputs, outputs, joined, buffers, first, weights, weight_scales, turned, params, sums) {
+    let wide = 1024 * (inputs % 1024 == 0) + 512 * (inputs % 1024 != 0)
+    let passes = inputs / wide
+    let products = outputs / 128
+    for load_at in 0..div_ceil(products, joined) {
+        let buffer_at = (first + load_at) % buffers
+        let wb = weights[buffer_at]
+        let sb = weight_scales[buffer_at]
+        let here = min(joined, products - load_at * joined)
+        let rows = load_at * joined * 128..+here * 128
+        wb[..128 * here] = load w[rows] on sdma[1 - load_at % 2]
+        sb[..128 * here] = load s[rows] on sdma[1 - load_at % 2]
+        for j in 0..here {
+            let p = load_at * joined + j
+            let set = buffer_at * joined + j
+            for pass in 0..passes {
+                let at = set * passes + pass
+                for k in 0..wide / 512 {
+                    turned[at][32 * k..+32, :] = dau.transpose(sb[128 * j..+128, wide / 16 * pass + 32 * k..+32])
+                }
+                params[at][:] = dau.add_zeros(turned[at])
+                let xs = in[:, wide * pass..+wide]
+                let ws = wb[128 * j..+128, wide * pass..+wide]
+                if passes == 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == 0 {
+                    sums[set][:] = conv.nvfp4.first(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if pass > 0 && pass < passes - 1 {
+                    sums[set][:] = conv.nvfp4.middle(xs, ws, params[at]) on conv[3 - p % 4]
+                }
+                if passes > 1 && pass == passes - 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4.last(xs, ws, params[at], sums[set]) on conv[3 - p % 4]
+                }
+            }
+        }
+    }
+}
+
+# out[batch, size] = the sum of parts[cores, batch, size], with one part from each core.
+def sum_cores(out, parts, batch, size) {
+    buffer row[cores] bf16[batch, size]
+    for c in 0..cores {
+        row[c][:] = load parts[c] on sdma[1 - c % 2]
+    }
+    buffer sum[cores] bf16[batch, size]
+    for c in 1..cores {
+        if c == 1 {
+            sum[c][:] = teng.add(row[0], row[1]) on teng[0]
+        }
+        if c > 1 && c < cores - 1 {
+            sum[c][:] = teng.add(sum[c - 1], row[c]) on teng[0]
+        }
+        if c > 1 && c == cores - 1 {
+            out[:] = teng.add(sum[c - 1], row[c]) on teng[0]
+        }
+    }
+}

@@ -1,0 +1,14 @@
+# Copy `lines` lines of `width` BF16 values to this chip or to another one.
+kernel link_copy
+
+param lines = 1
+param width = 32
+param peer = 0 in 0..=255
+
+input data bf16[lines, width]
+output out bf16[lines, width]
+chip 0
+channel 0 {
+    out@peer = link.copy(data)
+    fence out@peer
+}

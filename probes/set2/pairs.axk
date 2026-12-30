@@ -1,0 +1,14 @@
+# Chips in pairs. In round `r`, a chip works with the one at the opposite position of its block of
+# `2 << r` chips. With 4 chips, the pairs are 0-1 and 2-3, and then 0-3 and 1-2, so the chips
+# need links only in a square. The kernel has `rank`, `rounds` and `channels`.
+
+# One signal for each channel and round. Only the other chip of the pair sets it.
+signal ready[channels * rounds]
+signal done[channels * rounds]
+
+# Wait until both chips are here. A chip clears its signal before the other chip can set it again.
+def meet(signals, index, peer) {
+    post signals[index]@peer = 1
+    await signals[index] >= 1
+    post signals[index] = 0
+}

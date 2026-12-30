@@ -1,0 +1,33 @@
+# y = the sum over all chips of x * w0, then z = the sum over all chips of y * w1, in one launch.
+kernel two_products
+
+param n_cores = 4 in [1, 4]
+param batch = 1 in 1..=1024
+param inputs = 1536 in 512..=1048576 step 512
+param middle = 6144 in 512..=1048576 step 512
+param outputs = 6144 in 256..=1048576 step 256
+param joined = 2 in [1, 2, 4, 8]
+param buffers = 16 in 1..=1024
+param sum_buffers = 4 in 1..=1024
+
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 1 in 1..=2
+
+cores n_cores
+input x bf16[batch, inputs]
+input w0 fp4[middle, inputs]
+input scales0 fp8[middle, inputs / 16]
+input w1 fp4[outputs, middle]
+input scales1 fp8[outputs, middle / 16]
+output y bf16[batch, middle]
+output z bf16[batch, outputs]
+chip rank
+include "matmul.axk"
+include "halving.axk"
+
+let parts = channels << rounds
+matmul(y, x, w0, scales0, batch, inputs, middle, joined, buffers, sum_buffers)
+all_reduce(bf16[parts, 1, batch * middle / parts] of y)
+matmul(z, y, w1, scales1, batch, middle, outputs, joined, buffers, sum_buffers)
+all_reduce(bf16[parts, 1, batch * outputs / parts] of z)
