@@ -1,0 +1,27 @@
+# out[s, k] = x * values[s, k], with one FP32 value at each offset in a beat, as in split_experts.
+kernel value_offset
+
+input x bf16[1, 128]
+input values fp32[8, 8]
+output y bf16[8, 8, 128]
+output long bf16[8, 8, 128]
+
+segment {
+    xs = load x
+    v = load values
+    buffer rows bf16[8, 8, 128]
+    for s in 0..8 {
+        for k in 0..8 {
+            rows[s, k..+1, :] = teng.mul(xs, v[s, k]) on teng[(s + k) % 4]
+        }
+    }
+    y[:] = store rows
+    # The same with a value for each row: v[s, k, 0], as the factors of a batch of 1.
+    buffer more bf16[8, 8, 128]
+    for s in 0..8 {
+        for k in 0..8 {
+            more[s, k..+1, :] = teng.mul(xs, v[s..+1, k..+1]) on teng[(s + k) % 4]
+        }
+    }
+    long[:] = store more
+}
