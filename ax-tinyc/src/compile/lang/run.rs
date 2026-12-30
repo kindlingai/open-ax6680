@@ -1,17 +1,17 @@
 //! Runs the statements of a kernel for each core, and collects its jobs.
 
-use super::channels::Channels;
+use super::channels::{shared_registers, Channels};
 use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
 use super::resident::{Bound, Commands, Selected, FILES};
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ElementType, Module};
-use crate::compile::channel::connect;
-use crate::compile::fused::{exchange, exchange_registers, shared_regions};
+use crate::compile::channel::link;
+use crate::compile::fused::{exchange, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
 use crate::compile::schedule::schedule;
 use crate::isa::EuId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
@@ -90,6 +90,8 @@ pub(super) struct Header {
     /// Names and numbers of elements.
     pub flags: Vec<(String, u32)>,
     pub commands: Option<Commands>,
+    /// Channels that the kernel uses, from channel 0.
+    pub channels: u8,
 }
 
 impl Source {
@@ -152,7 +154,7 @@ impl Source {
             ocm: OCM_START..OCM_END,
             inputs: header.inputs,
             outputs: header.outputs,
-            shared: shared_regions(exchange_registers(cores)),
+            shared: shared_regions(shared_registers(cores, header.channels)),
             constants: constant_bytes(&constants),
             fixed: Vec::new(),
             pointers: None,
@@ -161,6 +163,7 @@ impl Source {
         };
         let definitions = parse_definitions(definitions)?;
         let mut kernels = Vec::new();
+        let mut programs = BTreeMap::new();
         for core in 0..cores {
             // All cores use one table, so each core starts with the constants before it.
             let header = Header {
@@ -177,22 +180,22 @@ impl Source {
             );
             machine.commands = commands.as_ref();
             machine.block(&self.statements)?;
-            let channels = machine.channels.complete;
-            match (channels.is_empty(), machine.kernel.segments().is_empty()) {
-                (true, true) => return Err("the kernel has no segment and no channel".into()),
-                (true, false) => {}
-                (false, true) if cores == 1 => {
-                    connect(&mut module, channels)?;
-                    return Ok(module);
-                }
-                (false, _) => {
-                    return Err("a kernel with channels has one core and no segments".into())
-                }
+            let own = machine.channels.programs;
+            if own.is_empty() && machine.kernel.segments().is_empty() {
+                return Err("the kernel has no segment and no channel".into());
+            }
+            if core == 0 {
+                programs = own;
+            } else if programs != own {
+                return Err("the channels must be the same for all cores".into());
             }
             constants = machine.header.constants;
             kernels.push(machine.kernel);
         }
         module.constants = constant_bytes(&constants);
+        if !programs.is_empty() {
+            module.link = Some(link(programs));
+        }
         for kernel in &kernels {
             let core = schedule(&module, kernel)?;
             module.cores.push(core);
@@ -235,7 +238,7 @@ pub(super) struct Machine<'a> {
     pub files: &'a Files,
     /// None while the machine collects the header. Then segments do not run.
     pub module: Option<&'a Module>,
-    core: u32,
+    pub core: u32,
     pub header: Header,
     pub kernel: Kernel,
     /// Names, from the outermost block to the innermost block.
@@ -243,7 +246,7 @@ pub(super) struct Machine<'a> {
     in_segment: bool,
     /// The scope of the block that has the segment. None in a group that a segment runs.
     segment_scope: Option<usize>,
-    in_when: bool,
+    pub in_when: bool,
     /// Byte offsets of DRAM tensors that this segment has loaded.
     pub placed: HashMap<usize, Placed>,
     /// Jobs without `on` that each kind of unit has in this segment.
@@ -906,6 +909,9 @@ impl<'a> Machine<'a> {
         if self.kernel.repeat().is_some() || self.in_when {
             return Err("a kernel has only one repeat, and it is not in a when".into());
         }
+        if !self.kernel.channels().is_empty() {
+            return Err("a kernel with channels cannot have a repeat".into());
+        }
         self.kernel.set_repeat(Repeat { times, run });
         Ok(())
     }
@@ -1052,6 +1058,11 @@ impl<'a> Machine<'a> {
                     start_bits: 0,
                     dims: dense(shape.element, &sizes),
                 }))
+            }
+            ExprKind::Of(shape, tensor) => {
+                let sizes = self.shape(shape)?;
+                let tensor = self.eval(tensor)?.tensor()?;
+                tensor.reshape(shape.element, &sizes).map(Value::Tensor)
             }
             ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op)),
         }

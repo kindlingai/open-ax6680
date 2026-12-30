@@ -303,6 +303,14 @@ pub struct When {
     pub segments: Range<usize>,
 }
 
+/// Shared sync registers with which a core starts a channel and waits for it. The one that waits
+/// for a register sets it to 0 again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handshake {
+    pub start: u16,
+    pub complete: u16,
+}
+
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
@@ -313,6 +321,8 @@ pub struct Kernel {
     until: BTreeMap<usize, u32>,
     /// A range can be in another range, which is after it here.
     when: Vec<When>,
+    /// Channels that run after this number of segments.
+    channels: BTreeMap<usize, Vec<Handshake>>,
     stored: bool,
     tensors: usize,
     small_used: u32,
@@ -335,6 +345,16 @@ impl Kernel {
 
     pub fn when(&self) -> &[When] {
         &self.when
+    }
+
+    pub fn channels(&self) -> &BTreeMap<usize, Vec<Handshake>> {
+        &self.channels
+    }
+
+    /// Run a channel after the segments that the kernel has now, and before the next one.
+    pub fn run_channel(&mut self, handshake: Handshake) {
+        let at = self.segments.len();
+        self.channels.entry(at).or_default().push(handshake);
     }
 
     /// Whether the microcode is not compressed.

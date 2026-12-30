@@ -1,15 +1,10 @@
 //! Builds the program of one NeuLink channel from copies, sums and signals.
 
-use super::fused::shared_regions;
 use super::kernel::View;
-use super::schedule::{COMPUTE, IO};
-use crate::asm::{
-    AddressHalf, Channel, ChipAddress, Core, Link, LinkStatement, Module, Program, Statement,
-    CORE_SHARED_MEMORY,
-};
-use crate::isa::Inst;
-use crate::link::{LinkInst, LinkSync, CHANNELS};
+use crate::asm::{AddressHalf, Channel, ChipAddress, Link, LinkStatement};
+use crate::link::{LinkInst, LinkSync};
 use crate::regs::link as reg;
+use std::collections::BTreeMap;
 
 /// The runtime puts the base of the shared sync registers in this pair of registers. Kernels
 /// from Axera use the same pair.
@@ -71,6 +66,7 @@ enum Stream {
 }
 
 /// A program for a channel of `chip`.
+#[derive(PartialEq, Eq)]
 pub struct ChannelBuilder {
     chip: u8,
     /// Addresses in general registers. Address `n` is in registers `2n` and `2n + 1`.
@@ -212,14 +208,22 @@ impl ChannelBuilder {
         }));
     }
 
-    /// Wait for a core to set a shared register to 1, and set it to 0 for the next run.
-    pub fn wait_for_core(&mut self, reg: u16) {
-        self.shared(true, reg, 1);
-        self.shared(false, reg, 0);
+    /// Wait for all cores to set their shared registers to 1, and set them to 0 for the next use.
+    pub fn wait_for_cores(&mut self, registers: impl Iterator<Item = u16>) {
+        for register in registers {
+            self.shared(true, register, 1);
+            self.shared(false, register, 0);
+        }
     }
 
-    pub fn finish(mut self, id: u8) -> Channel {
-        self.shared(false, complete(id), 1);
+    /// Let the cores continue.
+    pub fn start_cores(&mut self, registers: impl Iterator<Item = u16>) {
+        for register in registers {
+            self.shared(false, register, 1);
+        }
+    }
+
+    pub fn finish(self, id: u8) -> Channel {
         let mut insts = Vec::new();
         for (index, address) in self.addresses.into_iter().enumerate() {
             for high in [false, true] {
@@ -242,44 +246,14 @@ impl ChannelBuilder {
     }
 }
 
-/// The shared register that a channel sets when it is complete. The registers before these start
-/// the channels.
-fn complete(id: u8) -> u16 {
-    CHANNELS as u16 + u16::from(id)
-}
-
-/// Add the channels to a module, and a core that starts them. The driver waits only for the core,
-/// so the core waits for the channels.
-pub fn connect(module: &mut Module, channels: Vec<Channel>) -> Result<(), String> {
-    /// First of the pair of registers for the base of the shared sync registers.
-    const BASE: u8 = 4;
-    let registers = channels.iter().map(|c| u32::from(complete(c.id)) + 1).max();
-    module.shared = shared_regions(registers.ok_or("the kernel has no channel")?);
-    let pointer = module.pointer(CORE_SHARED_MEMORY)?;
-    let mut insts = vec![Inst::ldm_dispatcher(BASE, 0, 0, 2 * pointer)];
-    for channel in &channels {
-        insts.push(Inst::sync(0, 1, channel.id.into(), BASE, 0, 0, false, 1));
+/// The programs of all channels of a kernel.
+pub fn link(channels: BTreeMap<u8, ChannelBuilder>) -> Link {
+    let mut finished = Vec::new();
+    for (id, builder) in channels {
+        finished.push(builder.finish(id));
     }
-    for channel in &channels {
-        for (wait, value) in [(1, 1), (0, 0)] {
-            let reg = complete(channel.id);
-            insts.push(Inst::sync(wait, 1, reg, BASE, 0, 0, false, value));
-        }
-    }
-    insts.extend([Inst::barrier(), Inst::exit()]);
-    let program = |vnpu, insts: Vec<Inst>| Program {
-        vnpu,
-        statements: insts.into_iter().map(Statement::from).collect(),
-    };
-    // The driver needs two programs and one interrupt for each core.
-    let interrupt = vec![Inst::barrier(), Inst::interrupt(), Inst::exit()];
-    module.cores = vec![Core {
-        code: Vec::new(),
-        programs: vec![program(COMPUTE, insts), program(IO, interrupt)],
-    }];
-    module.link = Some(Link {
+    Link {
         sync_base: SYNC_BASE,
-        channels,
-    });
-    Ok(())
+        channels: finished,
+    }
 }
