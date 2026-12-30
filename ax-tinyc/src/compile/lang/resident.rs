@@ -14,12 +14,9 @@ pub(super) const START: &str = "resident_start.axk";
 pub(super) const COMMAND: &str = "resident_command.axk";
 pub(super) const END: &str = "resident_end.axk";
 pub(super) const FILES: [(&str, &str); 3] = [
-    (START, include_str!("../../../kernels/resident_start.axk")),
-    (
-        COMMAND,
-        include_str!("../../../kernels/resident_command.axk"),
-    ),
-    (END, include_str!("../../../kernels/resident_end.axk")),
+    (START, include_str!("resident_start.axk")),
+    (COMMAND, include_str!("resident_command.axk")),
+    (END, include_str!("resident_end.axk")),
 ];
 
 /// Elements for the start, the flag to continue, and the number from the host.

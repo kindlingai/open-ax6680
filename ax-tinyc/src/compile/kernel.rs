@@ -178,17 +178,6 @@ pub struct VectorJob {
     pub output: (FloatType, Write),
 }
 
-impl VectorJob {
-    pub fn bf16(op: VectorOp, inputs: Vec<Read>, output: Write) -> Self {
-        let inputs = inputs.into_iter().map(|read| (FloatType::Bf16, read));
-        Self {
-            op,
-            inputs: inputs.collect(),
-            output: (FloatType::Bf16, output),
-        }
-    }
-}
-
 /// Replaces each element with the value of a function.
 #[derive(Clone, Debug)]
 pub struct FunctionJob {

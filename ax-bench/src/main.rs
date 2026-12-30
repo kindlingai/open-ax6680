@@ -252,14 +252,10 @@ mod tests {
 
     /// The bf16 results of these cases go through a second product with group scales. There, the
     /// order of the additions in the device has an effect on the last bit.
-    const NOT_EQUAL: [&str; 7] = [
+    const NOT_EQUAL: [&str; 3] = [
         "fused_g128_gate_up_down",
         "experts_nvfp4_1c_3",
         "experts_nvfp4_4c_9",
-        "experts_nvfp4_4c_8_1",
-        "experts_g128_4c_8_1",
-        "axk_experts_nvfp4_1c_3",
-        "axk_experts_nvfp4_4c_9",
     ];
 
     #[test]

@@ -1,24 +1,13 @@
 //! Joins matmuls in one kernel. Each stage is a segment of the kernel, so its microcode and its
 //! tensors replace those of the stage before it.
 
-use super::function::Function;
 use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
-use super::matmul::{Input, Keep, MatMul, Places, SDMA_UNITS};
+use super::matmul::{Input, MatMul, Places, SDMA_UNITS};
 use super::schedule::schedule;
-use super::vector::function_table;
 use crate::asm::{
-    pointer_names, Argument, ArgumentPointers, ElementType, Module, SharedRegion,
-    CORE_SHARED_MEMORY, PARAMS,
+    pointer_names, Argument, ArgumentPointers, Module, SharedRegion, CORE_SHARED_MEMORY, PARAMS,
 };
 use std::collections::{HashMap, HashSet};
-
-/// A calculation on the results of a matmul, in the same segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activation {
-    /// SiLU of the first half of the outputs, times the second half. The weights of the first
-    /// half are the gate, and those of the second half are the other factor.
-    SiluGate,
-}
 
 /// A matmul and the names of its data. Stages with the same input name share the input.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,44 +18,7 @@ pub struct Stage {
     pub weights: String,
     /// The group scales, if the format of the matmul has them.
     pub scales: Option<String>,
-    pub activation: Option<Activation>,
     pub output: String,
-}
-
-impl Stage {
-    /// Data that the stage reads from the constants of the kernel.
-    fn constants(&self) -> Vec<u8> {
-        let mut constants = self.matmul.constants();
-        if let Some(Activation::SiluGate) = self.activation {
-            constants.extend(function_table(Function::Silu));
-        }
-        constants
-    }
-
-    fn output_argument(&self) -> Result<Argument, String> {
-        let mut output = self.matmul.output_argument(&self.output);
-        if let Some(Activation::SiluGate) = self.activation {
-            if output.element != ElementType::BF16 {
-                return Err(format!(
-                    "the activation of {} needs BF16 results",
-                    self.output
-                ));
-            }
-            // Each core has the results for only a part of the outputs.
-            if self.matmul.cores != 1 {
-                return Err(format!("the activation of {} needs one core", self.output));
-            }
-            output.shape[1] /= 2;
-        }
-        Ok(output)
-    }
-
-    /// Bytes of OCM for each row that the activation uses.
-    fn activation_row(&self, output: &Argument) -> u32 {
-        // One tensor for SiLU of the gate, and one for the product.
-        let tensors = self.activation.map_or(0, |Activation::SiluGate| 2);
-        tensors * output.bytes() as u32 / self.matmul.batch
-    }
 }
 
 /// Matmuls that run one after the other in one launch.
@@ -184,7 +136,7 @@ impl Fused {
             if let Some(scales) = scales {
                 add_argument(&mut module.inputs, scales)?;
             }
-            let output = stage.output_argument()?;
+            let output = matmul.output_argument(&stage.output);
             let stored = self.outputs.contains(&stage.output);
             let used = self.is_used_after(&stage.output, index);
             if used && cores > 1 && !stored {
@@ -202,7 +154,7 @@ impl Fused {
             if produced.insert(&stage.output, output).is_some() {
                 return Err(format!("two stages write {}", stage.output));
             }
-            let data = stage.constants();
+            let data = matmul.constants();
             let next = module.constants.len() as u32;
             let start = *constants.entry(data.clone()).or_insert(next);
             if start == next {
@@ -245,8 +197,7 @@ impl Fused {
         let mut exchanges = 0;
         for (index, stage) in self.stages.iter().enumerate() {
             kernel.next_segment();
-            let extra = stage.activation_row(&stage.output_argument()?);
-            let tiles = stage.matmul.row_tiles(kernel.free_bytes(), extra)?;
+            let tiles = stage.matmul.row_tiles(kernel.free_bytes())?;
             let mut after = None;
             if unsynced.contains(stage.input.as_str()) {
                 exchanges += 1;
@@ -278,15 +229,12 @@ impl Fused {
                         .then(|| module.pointer(PARAMS))
                         .transpose()?,
                     constants_at: constants[index],
-                    activation: stage.activation,
-                    keep: (cores == 1 && used_after(&stage.output)).then_some(Keep::Kernel),
+                    keep: cores == 1 && used_after(&stage.output),
                     output: stored
                         .then(|| pointers(module, &stage.output))
                         .transpose()?,
-                    weight_bytes: u32::MAX,
-                    load_bytes: 0,
                 };
-                if !stored && places.keep.is_none() {
+                if !stored && !places.keep {
                     return Err(format!(
                         "{} must be an output of the kernel, because its batch does not fit in OCM",
                         stage.output

@@ -163,7 +163,8 @@ struct Job {
 impl Job {
     /// Read the registers. All of them must have the values of a known job.
     fn new(regs: &Regs, bank: &Bank, compute: u32) -> Result<Self, String> {
-        const SIZES: u32 = 0xffff;
+        /// The blocks of input channels and of output channels.
+        const SIZES: u32 = 0x1_ffff;
         const BATCH: u32 = 12;
         const ROWS_M1: u32 = 0x3ff;
         const ARRAY_ROWS: u32 = 8;
@@ -178,7 +179,7 @@ impl Job {
         let fields = FORMATS.iter().find(|f| f.load_shape == shape & !SIZES);
         let fields = fields.ok_or_else(|| format!("the CONV load {shape:#x} is not known"))?;
         let in_blocks = (shape & 0x1fff) + 1;
-        let out_blocks = (shape >> 13 & 7) + 1;
+        let out_blocks = (shape >> 13 & 0xf) + 1;
         expect("parameter load", bank.params_flags, fields.load_params)?;
 
         let batch = regs.get(conv_core::BATCH)?;
@@ -191,7 +192,7 @@ impl Job {
         expect("mode", regs.get(conv_core::MODE)?, mode)?;
         expect("scale", regs.get(REG_SCALE)?, 1.0f32.to_bits())?;
         expect("CRC", regs.get(conv_core::CRC)?, 0)?;
-        let buffer = regs.get(conv_core::BUFFER)? & SIZES;
+        let buffer = regs.get(conv_core::BUFFER)? & 0xffff;
         expect("buffer", buffer, fields.buffer)?;
 
         let pass = regs.get(conv_core::PASS)?;

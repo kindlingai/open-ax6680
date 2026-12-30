@@ -1,12 +1,9 @@
 //! Jobs of the FP part of the TENG units, and the stages that use them.
 
 use super::function::{Function, TABLE_BYTES};
-use super::kernel::{
-    FunctionJob, Job, Kernel, Read, Tensor, VectorJob, VectorOp, View, Write, BEAT_BYTES,
-};
-use super::matmul::{load_constant, pick, place, FloatType, Keep, Rows, SDMA_UNITS, TENG_UNITS};
+use super::kernel::{FunctionJob, VectorJob, VectorOp, View, BEAT_BYTES};
+use super::matmul::FloatType;
 use super::stream::Stream;
-use crate::asm::ArgumentPointers;
 use crate::regs::teng_core;
 use std::ops::Range;
 
@@ -325,100 +322,4 @@ pub(super) fn function_table(function: Function) -> Vec<u8> {
     let mut table = function.table();
     table.resize(TABLE_BYTES.next_multiple_of(BEAT_BYTES) as usize, 0);
     table
-}
-
-/// Multiplies SiLU of the first half of each row by the second half.
-pub(super) struct SiluGate {
-    pub input: Tensor,
-    /// One BF16 element. The kernel multiplies all input elements by it first.
-    pub scale: Option<Read>,
-    pub rows: Rows,
-    /// Elements in a row of the result.
-    pub width: u32,
-    pub table: Read,
-    /// The first TENG unit to use.
-    pub unit: u32,
-    pub keep: Option<Keep>,
-    pub output: Option<ArgumentPointers>,
-}
-
-impl SiluGate {
-    /// Add the jobs to the open segment. Returns the results if later segments use them.
-    pub fn lower(&self, kernel: &mut Kernel) -> Result<Option<Tensor>, String> {
-        let mut input = self.input;
-        let batch = self.rows.count;
-        let row = self.width * BF16_BYTES;
-        let bytes = batch * row;
-        let scaled = match self.scale {
-            Some(_) => Some(kernel.tensor(2 * bytes)?),
-            None => None,
-        };
-        let gates = kernel.tensor(bytes)?;
-        let results = match self.keep {
-            Some(Keep::Kernel) => kernel.kept_tensor(bytes)?,
-            Some(Keep::Segment) | None => kernel.tensor(bytes)?,
-        };
-        let part_rows = batch.div_ceil(TENG_UNITS.len() as u32);
-        for part in 0..batch.div_ceil(part_rows) {
-            let unit = pick(&TENG_UNITS, self.unit + part);
-            let first = part * part_rows;
-            let rows = part_rows.min(batch - first);
-            let view = |start, stride| View::rows(start + first * stride, row, stride, rows);
-            if let (Some(scale), Some(scaled)) = (&self.scale, scaled) {
-                let all = |address| View::rows(address + first * 2 * row, 2 * row, 2 * row, rows);
-                let from = read(self.input, all(self.input.address));
-                let output = write(scaled, all(scaled.address));
-                let factors = vec![from, scale.clone()];
-                let multiply = VectorJob::bf16(VectorOp::Multiply, factors, output);
-                kernel.push(unit, Job::Vector(multiply));
-                input = scaled;
-            }
-            let gate = view(gates.address, row);
-            let function = FunctionJob {
-                function: Function::Silu,
-                table: self.table.clone(),
-                input: (FloatType::Bf16, read(input, view(input.address, 2 * row))),
-                factor: None,
-                output: (FloatType::Bf16, write(gates, gate.clone())),
-            };
-            kernel.push(unit, Job::Function(function));
-            let factor = view(input.address + row, 2 * row);
-            let output = write(results, view(results.address, row));
-            let factors = vec![read(gates, gate), read(input, factor)];
-            let multiply = VectorJob::bf16(VectorOp::Multiply, factors, output);
-            kernel.push(unit, Job::Vector(multiply));
-        }
-        if let Some(output) = self.output {
-            let output = place(kernel, SDMA_UNITS[0], output)?;
-            let store = Job::Store {
-                from: read(results, View::line(results.address, bytes)),
-                to: output.address(),
-                offset: Some(output.offset.id),
-                target: View::line(self.rows.first * row, bytes),
-            };
-            kernel.push(SDMA_UNITS[0], store);
-        }
-        Ok(self.keep.map(|_| results))
-    }
-}
-
-/// Load the table from its position in the constants.
-pub(super) fn load_silu_table(
-    kernel: &mut Kernel,
-    constants: u32,
-    at: u32,
-) -> Result<Read, String> {
-    let mut table = load_constant(kernel, Some(constants), at, &function_table(Function::Silu))?;
-    table.view.line_bytes = TABLE_BYTES;
-    Ok(table)
-}
-
-pub(super) fn read(tensor: Tensor, view: View) -> Read {
-    let tensor = tensor.id;
-    Read { tensor, view }
-}
-
-pub(super) fn write(tensor: Tensor, view: View) -> Write {
-    let tensor = tensor.id;
-    Write { tensor, view }
 }

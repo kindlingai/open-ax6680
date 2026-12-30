@@ -1,12 +1,11 @@
 //! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with 4-bit weights to
 //! the jobs of each core. The weights can be codes of a table.
 
-use super::fused::{Activation, Fused, Stage};
+use super::fused::{Fused, Stage};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
     TensorId, View, Write, BEAT_BYTES, POINTER_BYTES,
 };
-use super::vector::{load_silu_table, SiluGate};
 use crate::asm::{Argument, ArgumentPointers, ElementType, Module};
 use crate::axmodel::crc32_mpeg2;
 use crate::isa::EuId;
@@ -176,21 +175,9 @@ pub(super) struct Places {
     pub constants: Option<u32>,
     /// Start of the data of this matmul in the constants.
     pub constants_at: u32,
-    pub activation: Option<Activation>,
-    /// Later jobs use the results in OCM.
-    pub keep: Option<Keep>,
+    /// Later segments use the results in OCM.
+    pub keep: bool,
     pub output: Option<ArgumentPointers>,
-    /// Bytes of OCM for the weights that the units use and load.
-    pub weight_bytes: u32,
-    /// One load gets the weights of as many products as fit in these bytes, but at least one.
-    pub load_bytes: u32,
-}
-
-/// How long the results of a matmul stay in OCM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Keep {
-    Segment,
-    Kernel,
 }
 
 /// The activations and the results of a matmul in OCM.
@@ -327,7 +314,6 @@ impl MatMul {
             input: "a".into(),
             weights: "w".into(),
             scales: self.format.scales().map(|_| "scales".into()),
-            activation: None,
             output: "out".into(),
         };
         let fused = Fused {
@@ -433,10 +419,9 @@ impl MatMul {
     }
 
     /// Divide the batch into parts that fit in `free` bytes of OCM together with the weights.
-    /// `extra_row` is the OCM that later jobs of the segment need for each row.
-    pub(super) fn row_tiles(&self, free: u32, extra_row: u32) -> Result<Vec<Rows>, String> {
+    pub(super) fn row_tiles(&self, free: u32) -> Result<Vec<Rows>, String> {
         let output_row = self.outputs / self.cores * self.output_bytes();
-        let row = self.input_row_bytes() + output_row + extra_row;
+        let row = self.input_row_bytes() + output_row;
         let data = |rows: u32| {
             let rows_bytes = (rows * row).next_multiple_of(BEAT_BYTES);
             rows_bytes + self.partials() * partial_bytes(rows)
@@ -524,16 +509,8 @@ impl MatMul {
         let tile_bytes = TILE_OUTPUTS * output_bytes;
         let job_bytes = JOB_OUTPUTS * output_bytes;
         let mut result_stride = tile_bytes;
-        // An activation reads the results from one tensor.
-        let keep = places
-            .activation
-            .map_or(places.keep, |_| Some(Keep::Segment));
-        if let Some(keep) = keep {
-            let bytes = batch * self.outputs * output_bytes;
-            let all = match keep {
-                Keep::Segment => kernel.tensor(bytes)?,
-                Keep::Kernel => kernel.kept_tensor(bytes)?,
-            };
+        if places.keep {
+            let all = kernel.kept_tensor(batch * self.outputs * output_bytes)?;
             for tile in 0..tiles {
                 let address = all.address + (first_tile + tile) * tile_bytes;
                 results.push(Tensor { address, ..all });
@@ -550,24 +527,17 @@ impl MatMul {
         for _ in 0..self.partials() {
             partials.push(kernel.tensor(partial_bytes)?);
         }
-        let weight_bytes = places.weight_bytes.min(kernel.free_bytes());
-        let joined = self.joined_products(products, places.load_bytes);
-        let banks = self.banks(kernel, products, joined, weight_bytes)?;
+        let banks = self.banks(kernel, products)?;
 
         for product in 0..products {
             let bank = &banks[product as usize % banks.len()];
             let index = 2 * first_tile + product;
-            let starts_load = product % joined == 0;
-            if starts_load {
-                self.load_weights(kernel, weights, (index, joined), bank);
-            }
+            self.load_weights(kernel, weights, index, bank);
             if let (Some(table), Some(codes)) = (&table, bank.codes) {
                 self.look_up(kernel, table, codes, bank.weights, index);
             }
             if let (Some(scales), Some(tensors)) = (scales, &bank.scales) {
-                if starts_load {
-                    self.load_scales(kernel, scales, (index, joined), tensors.loaded);
-                }
+                self.load_scales(kernel, scales, index, tensors.loaded);
                 self.arrange_scales(kernel, index, tensors);
             }
             let result = results[product as usize / 2];
@@ -634,22 +604,6 @@ impl MatMul {
             }
         }
 
-        if let (Some(Activation::SiluGate), Some(data)) = (places.activation, kept) {
-            let constants = places.constants.ok_or("the kernel has no constants")?;
-            let table_at = places.constants_at + self.constants().len() as u32;
-            let gate = SiluGate {
-                input: data,
-                scale: None,
-                rows,
-                width: self.outputs / 2,
-                table: load_silu_table(kernel, constants, table_at)?,
-                unit: 0,
-                keep: places.keep,
-                output: places.output,
-            };
-            let output = gate.lower(kernel)?;
-            return Ok(InOcm { input, output });
-        }
         let in_ocm = InOcm {
             input,
             output: kept,
@@ -717,61 +671,12 @@ impl MatMul {
         JOB_OUTPUTS * self.format.scales().map_or(0, row)
     }
 
-    /// Products that have their weights in one load.
-    fn joined_products(&self, products: u32, load_bytes: u32) -> u32 {
-        let mut joined = 1;
-        while products.is_multiple_of(2 * joined) && 2 * joined * self.product_bytes() <= load_bytes
-        {
-            joined *= 2;
-        }
-        joined
-    }
-
     /// Tensors for the weights of `products`, or of as many as fit. Later products use them
-    /// again. Each group of `joined` banks has one tensor for each load.
-    fn banks(
-        &self,
-        kernel: &mut Kernel,
-        products: u32,
-        joined: u32,
-        free: u32,
-    ) -> Result<Vec<Bank>, String> {
-        let bank_sizes = self.bank_sizes();
-        // The tensors that loads write are next to each other in a group.
-        let scales_at = 1 + usize::from(self.codes.is_some());
-        let is_loaded = |index| match index {
-            0 => self.codes.is_none(),
-            1 if self.codes.is_some() => true,
-            _ => index == scales_at,
-        };
-        let mut sizes = Vec::new();
-        for (index, &size) in bank_sizes.iter().enumerate() {
-            match is_loaded(index) {
-                true => sizes.push(size * joined),
-                false => sizes.extend((0..joined).map(|_| size)),
-            }
-        }
-        let mut groups = Vec::new();
-        for group in kernel.groups_that_fit(&sizes, products / joined, free)? {
-            let mut tensors = group.into_iter();
-            let mut members = vec![Vec::new(); joined as usize];
-            for (index, &size) in bank_sizes.iter().enumerate() {
-                let mut shared = None;
-                for (member, position) in members.iter_mut().zip(0..) {
-                    let tensor: Tensor = match (is_loaded(index), shared) {
-                        (true, Some(tensor)) => tensor,
-                        _ => tensors.next().ok_or("a group has too few tensors")?,
-                    };
-                    shared = Some(tensor);
-                    let offset = if is_loaded(index) { position * size } else { 0 };
-                    let address = tensor.address + offset;
-                    member.push(Tensor { address, ..tensor });
-                }
-            }
-            groups.extend(members);
-        }
+    /// again.
+    fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>, String> {
+        let free = kernel.free_bytes();
         let mut banks = Vec::new();
-        for group in groups {
+        for group in kernel.groups_that_fit(&self.bank_sizes(), products, free)? {
             let mut tensors = group.into_iter();
             let mut next = || tensors.next().ok_or("a bank has too few tensors");
             let weights = next()?;
@@ -802,26 +707,20 @@ impl MatMul {
         Ok(banks)
     }
 
-    /// Load the group scales of `count` products.
-    fn load_scales(
-        &self,
-        kernel: &mut Kernel,
-        from: Placed,
-        (index, count): (u32, u32),
-        loaded: Tensor,
-    ) {
+    /// Load the group scales of a product.
+    fn load_scales(&self, kernel: &mut Kernel, from: Placed, index: u32, loaded: Tensor) {
         let bytes = self.product_scale_bytes();
         let load = Job::Load {
             from: from.address(),
             offset: Some(from.offset.id),
             after: None,
-            source: View::line(index * bytes, count * bytes),
+            source: View::line(index * bytes, bytes),
             to: Write {
                 tensor: loaded.id,
-                view: View::line(loaded.address, count * bytes),
+                view: View::line(loaded.address, bytes),
             },
         };
-        kernel.push(pick(&SDMA_UNITS, index / count), load);
+        kernel.push(pick(&SDMA_UNITS, index), load);
     }
 
     /// Put the group scales of each pass of one product in the order of the CONV units.
@@ -938,21 +837,14 @@ impl MatMul {
         Ok(input)
     }
 
-    /// Load the weights of `count` products, or their codes.
-    fn load_weights(
-        &self,
-        kernel: &mut Kernel,
-        weights: Placed,
-        (index, count): (u32, u32),
-        bank: &Bank,
-    ) {
+    /// Load the weights of a product, or their codes.
+    fn load_weights(&self, kernel: &mut Kernel, weights: Placed, index: u32, bank: &Bank) {
         let row = self.argument_row_bytes();
         let start = index * self.product_bytes();
-        let rows = count * JOB_OUTPUTS;
         let (source, to) = match bank.codes {
             Some(codes) => {
-                let view = View::rows(codes.address, row, self.code_stride(), rows);
-                let source = View::rows(start, row, row, rows);
+                let view = View::rows(codes.address, row, self.code_stride(), JOB_OUTPUTS);
+                let source = View::rows(start, row, row, JOB_OUTPUTS);
                 (
                     source,
                     Write {
@@ -962,9 +854,9 @@ impl MatMul {
                 )
             }
             None => {
-                let view = View::line(bank.weights.address, rows * row);
+                let view = View::line(bank.weights.address, JOB_OUTPUTS * row);
                 let tensor = bank.weights.id;
-                (View::line(start, rows * row), Write { tensor, view })
+                (View::line(start, JOB_OUTPUTS * row), Write { tensor, view })
             }
         };
         let load = Job::Load {
@@ -974,7 +866,7 @@ impl MatMul {
             source,
             to,
         };
-        kernel.push(pick(&SDMA_UNITS, index / count), load);
+        kernel.push(pick(&SDMA_UNITS, index), load);
     }
 
     /// Replace the codes of one product with weights. Two TENG units share the rows.
