@@ -20,7 +20,7 @@ type Function = (&'static str, &'static str, fn(f64) -> f64);
 
 #[test]
 fn vector_functions_agree_with_f64() {
-    const FUNCTIONS: [Function; 8] = [
+    const FUNCTIONS: [Function; 13] = [
         ("bf16", "silu(silu_table, a)", |x| x / (1.0 + (-x).exp())),
         ("bf16", "sigmoid(sigmoid_table, a)", |x| {
             1.0 / (1.0 + (-x).exp())
@@ -31,6 +31,13 @@ fn vector_functions_agree_with_f64() {
         ("fp32", "reciprocal(exact)", f64::recip),
         ("bf16", "mul_add(a, a, a)", |x| x * x + x),
         ("bf16", "add(a, half)", |x| x + 0.5),
+        ("bf16", "mul_sub(a, a, half)", |x| x * x - 0.5),
+        ("bf16", "min(a, half)", |x| x.min(0.5)),
+        ("bf16", "mul_max(a, a, half)", |x| (x * x).max(0.5)),
+        ("fp32", "div(exact, two)", |x| x / 2.0),
+        ("bf16", "silu_min(silu_table, a, half)", |x| {
+            (x / (1.0 + (-x).exp())).min(0.5)
+        }),
     ];
     let mut source = String::from(
         "kernel k
@@ -43,6 +50,7 @@ const one32 = teng.fp32(1.0)
 const two32 = teng.fp32(2.0)
 const half16 = teng.value(0.5)
 output sum fp32[4, 1]
+output largest fp32[4, 1]
 ",
     );
     let names: Vec<_> = (0..FUNCTIONS.len()).map(|i| format!("y{i}")).collect();
@@ -63,6 +71,9 @@ output sum fp32[4, 1]
     buffer total fp32[4, 1]
     total[:] = teng.sum(exact)
     sum[:] = store total
+    buffer most fp32[4, 1]
+    most[:] = teng.row_max(exact)
+    largest[:] = store most
 ";
     for (name, (results, call, _)) in names.iter().zip(FUNCTIONS) {
         source += &format!(
@@ -91,7 +102,37 @@ output sum fp32[4, 1]
         .chunks_exact(COLUMNS)
         .map(|row| row.iter().sum())
         .collect();
-    assert_eq!(run(&source, &x, &["sum"])[0], sums);
+    let largest: Vec<f32> = x
+        .chunks_exact(COLUMNS)
+        .map(|row| row[COLUMNS - 1])
+        .collect();
+    assert_eq!(run(&source, &x, &["sum", "largest"]), [sums, largest]);
+}
+
+/// The unit gives infinity for a result that is not a number, and zero for a subnormal value.
+#[test]
+fn vector_functions_have_no_nan_and_no_subnormal_values() {
+    let source = "kernel k
+input x bf16[4, 64]
+output differences fp32[4, 64]
+output bounded fp32[4, 64]
+const zero32 = teng.fp32(0.0)
+segment {
+    a = load x
+    zero = load zero32
+    buffer d fp32[4, 64]
+    buffer b fp32[4, 64]
+    d[:] = teng.sub(a, a)
+    b[:] = teng.max(a, zero)
+    differences[:] = store d
+    bounded[:] = store b
+}
+";
+    let mut x = vec![1.0; ROWS * COLUMNS];
+    x[..3].copy_from_slice(&[f32::INFINITY, f32::NEG_INFINITY, 1e-39]);
+    let results = run(source, &x, &["differences", "bounded"]);
+    assert_eq!(results[0][..4], [f32::INFINITY, f32::INFINITY, 0.0, 0.0]);
+    assert_eq!(results[1][..4], [f32::INFINITY, 0.0, 0.0, 1.0]);
 }
 
 #[test]
