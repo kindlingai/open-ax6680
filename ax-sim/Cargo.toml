@@ -5,17 +5,16 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 edition = "2021"
-description = "Functional and latency simulator for AX8860P (Neutron v7) kernels, with the C functions of the vendor runtime"
+description = "Functional and latency simulator for AX8860P (Neutron v7) kernels, with a server for programs that use the vendor runtime"
 
 [lib]
 name = "ax_sim"
 path = "src/lib.rs"
-# The shared library has the functions of the vendor runtime.
-crate-type = ["lib", "cdylib"]
 
 [[bin]]
 name = "ax-sim"
 path = "src/main.rs"
 
 [dependencies]
+open-ax8860-client.workspace = true
 open-ax8860-tinyc.workspace = true

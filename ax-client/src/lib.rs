@@ -1,20 +1,25 @@
-//! The C functions of the vendor runtime, with the simulator in place of the device.
+//! The C functions of the vendor runtime, for kernels that run in a simulator server.
 //!
 //! One shared library has the functions of `libax_sys.so`, `libax_engine.so` and
-//! `libax_interpreter.so`. `ax-sim install` makes links with these names. A process that opens
-//! the links gets one copy of the library, so all functions use the same memory and chip.
+//! `libax_interpreter.so`. The memory of the kernels is in this process, and `ax-sim serve` runs
+//! the kernels. `AX_SIM_SERVER` has the host name and port of the server.
+//!
+//! Each process has a chip of its own in the server.
 //!
 //! The error codes of the vendor are not known. All errors give `ERROR`, and the reason goes to
 //! stderr.
 
-mod engine;
-mod install;
-mod interpreter;
-mod sys;
+pub mod engine;
+pub mod interpreter;
+mod memory;
+pub mod protocol;
+mod server;
+pub mod sys;
 
-pub use install::install;
+pub use memory::{Memory, ADDRESS_UNIT};
 
-use crate::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+use protocol::{Loaded, Region, Request};
+use server::Server;
 use std::ffi::{c_int, c_void};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -22,8 +27,7 @@ const OK: c_int = 0;
 const ERROR: c_int = -1;
 
 static MEMORY: Memory = Memory::new();
-/// The chip runs one kernel at a time.
-static CHIP: Mutex<Option<Chip>> = Mutex::new(None);
+static SERVER: Server = Server::new();
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -33,16 +37,36 @@ fn report(function: &str, result: Result<(), String>) -> c_int {
     match result {
         Ok(()) => OK,
         Err(error) => {
-            eprintln!("ax-sim: {function}: {error}");
+            eprintln!("ax-client: {function}: {error}");
             ERROR
         }
     }
 }
 
-fn run(kernel: &Kernel, arguments: &[u64]) -> Result<(), String> {
-    let mut chip = lock(&CHIP);
-    let result = chip.get_or_insert_default().run(kernel, arguments);
-    result.map_err(|e| format!("{}: {e}", kernel.name()))
+/// A kernel in the server.
+struct Kernel(Loaded);
+
+impl Kernel {
+    fn load(request: &Request) -> Result<Self, String> {
+        SERVER.load(request, &MEMORY).map(Self)
+    }
+
+    /// The tensors in the order of the arguments of a run.
+    fn regions(&self) -> impl Iterator<Item = &Region> {
+        self.0.inputs.iter().chain(&self.0.outputs)
+    }
+
+    fn run(&self, arguments: Vec<u64>) -> Result<(), String> {
+        SERVER.run(self.0.kernel, arguments, &MEMORY)
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if let Err(error) = SERVER.unload(self.0.kernel, &MEMORY) {
+            eprintln!("ax-client: release of a kernel: {error}");
+        }
+    }
 }
 
 /// Write a result of a C function.
@@ -97,7 +121,8 @@ fn before(init: &str) -> String {
 }
 
 /// Check a buffer from a caller. Gives its physical address.
-fn buffer(name: &str, address: u64, size: u64, needed: u64) -> Result<u64, String> {
+fn buffer(region: &Region, address: u64, size: u64) -> Result<u64, String> {
+    let (name, needed) = (&region.name, region.bytes);
     if size < needed {
         return Err(format!("{name} has {size} bytes, not {needed}"));
     }
@@ -106,5 +131,6 @@ fn buffer(name: &str, address: u64, size: u64, needed: u64) -> Result<u64, Strin
             "the physical address {address:#x} of {name} is 0 or not a multiple of {ADDRESS_UNIT}"
         ));
     }
-    Ok(address)
+    let found = MEMORY.check(address, needed);
+    found.map(|()| address).map_err(|e| format!("{name}: {e}"))
 }

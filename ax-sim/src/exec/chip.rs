@@ -2,13 +2,14 @@
 
 use super::conv::Conv;
 use super::dau;
-use super::memory::{Memory, ADDRESS_UNIT};
+use super::dram::{AddressSpace, Dram, KERNEL_MEMORY};
 use super::teng::Teng;
 use super::transfer::{ocm_range, Fifo, Transfer, BEAT};
 use crate::timing::unit::{
     core_job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD, REG_START, UNITS,
 };
 use crate::timing::Costs;
+use ax_client::{Memory, ADDRESS_UNIT};
 use ax_tinyc::asm::{read_image, CoreImage, Image, Region, CORE_SHARED_MEMORY};
 use ax_tinyc::axmodel::{crc32_mpeg2, find_dot_neu_span};
 use ax_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
@@ -26,31 +27,23 @@ const SHARED_BASE: u32 = 0x40;
 const SHARED_BASE_GPR: usize = 3;
 
 /// A kernel in DRAM.
-pub struct Kernel<'m> {
-    memory: &'m Memory,
+pub struct Kernel {
+    /// The constants and the shared memory.
+    memory: Memory,
     image: Image,
     programs: Vec<Vec<Vec<Decoded>>>,
     /// Physical addresses of the constants and of the shared memory.
     owned: Vec<(String, u64)>,
 }
 
-impl Drop for Kernel<'_> {
-    fn drop(&mut self) {
-        for (_, address) in &self.owned {
-            // The kernel allocated the block, so there is no error.
-            let _ = self.memory.free(*address);
-        }
-    }
-}
-
-impl<'m> Kernel<'m> {
-    pub fn from_axmodel(memory: &'m Memory, axmodel: &[u8]) -> Result<Self, String> {
+impl Kernel {
+    pub fn from_axmodel(axmodel: &[u8]) -> Result<Self, String> {
         let span = find_dot_neu_span(axmodel)?;
-        Self::new(memory, &axmodel[span.offset..span.offset + span.len])
+        Self::new(&axmodel[span.offset..span.offset + span.len])
     }
 
     /// Load the `neu` FlatBuffer of a kernel.
-    pub fn new(memory: &'m Memory, neu: &[u8]) -> Result<Self, String> {
+    pub fn new(neu: &[u8]) -> Result<Self, String> {
         let image = read_image(neu)?;
         let mut programs = Vec::new();
         for core in &image.cores {
@@ -62,20 +55,20 @@ impl<'m> Kernel<'m> {
             programs.push(decoded);
         }
         let mut kernel = Self {
-            memory,
+            memory: Memory::starting_at(KERNEL_MEMORY),
             image,
             programs,
             owned: Vec::new(),
         };
         for constant in &kernel.image.constants {
             let bytes = constant.bytes.len() as u64;
-            let (address, _) = memory.alloc(bytes, ADDRESS_UNIT, false)?;
+            let (address, _) = kernel.memory.alloc(bytes, ADDRESS_UNIT, false)?;
             kernel.owned.push((constant.name.clone(), address));
-            memory.write(address, &constant.bytes)?;
+            kernel.memory.write(address, &constant.bytes)?;
         }
         for region in &kernel.image.shared {
             if region.name != CORE_SHARED_MEMORY {
-                let (address, _) = memory.alloc(region.bytes, ADDRESS_UNIT, false)?;
+                let (address, _) = kernel.memory.alloc(region.bytes, ADDRESS_UNIT, false)?;
                 kernel.owned.push((region.name.clone(), address));
             }
         }
@@ -128,8 +121,13 @@ pub struct Chip {
 
 impl Chip {
     /// Run a kernel to its end. `arguments` has the physical address of each input, then of each
-    /// output.
-    pub fn run(&mut self, kernel: &Kernel, arguments: &[u64]) -> Result<(), String> {
+    /// output, in `tensors`.
+    pub fn run(
+        &mut self,
+        kernel: &Kernel,
+        arguments: &[u64],
+        tensors: &mut dyn Dram,
+    ) -> Result<(), String> {
         let regions = || kernel.inputs().iter().chain(kernel.outputs());
         if regions().count() != arguments.len() {
             return Err(format!(
@@ -142,7 +140,7 @@ impl Chip {
             if address == 0 || !address.is_multiple_of(ADDRESS_UNIT) {
                 return Err(format!("{} is at {address:#x}", region.name));
             }
-            let found = kernel.memory.check(address, region.bytes);
+            let found = tensors.check(address, region.bytes);
             found.map_err(|e| format!("{}: {e}", region.name))?;
         }
         let mut cores = Vec::new();
@@ -158,10 +156,14 @@ impl Chip {
                 programs: programs.iter().map(|p| Dispatcher::new(p)).collect(),
             });
         }
+        let mut memory = AddressSpace {
+            kernel: &kernel.memory,
+            tensors,
+        };
         loop {
             let mut progress = false;
             for (index, core) in cores.iter_mut().enumerate() {
-                let step = core.step(&mut self.shared, kernel.memory);
+                let step = core.step(&mut self.shared, &mut memory);
                 progress |= step.map_err(|e| format!("core {index} {e}"))?;
             }
             if cores.iter().all(Core::is_done) {
@@ -188,11 +190,11 @@ struct Core<'a> {
 }
 
 /// What a stream can use outside of its unit.
-struct Outside<'a> {
+struct Outside<'a, 'm> {
     ocm: &'a mut [u8],
     sync: &'a mut SyncRegisters,
     shared: &'a mut SyncRegisters,
-    memory: &'a Memory,
+    memory: &'a mut AddressSpace<'m>,
 }
 
 impl Core<'_> {
@@ -200,7 +202,11 @@ impl Core<'_> {
         self.programs.iter().all(|p| p.state == State::Exited)
     }
 
-    fn step(&mut self, shared: &mut SyncRegisters, memory: &Memory) -> Result<bool, String> {
+    fn step(
+        &mut self,
+        shared: &mut SyncRegisters,
+        memory: &mut AddressSpace,
+    ) -> Result<bool, String> {
         let stopped = |p: &Dispatcher| matches!(p.state, State::Barrier | State::Exited);
         let mut progress = false;
         if self.programs.iter().all(stopped) {
