@@ -1,0 +1,30 @@
+# Products with MXFP8 weights. The scales have the order [outputs / 128, inputs / 16, 128], with
+# one E8M0 scale for 16 inputs of one output. The kernel has the parameter `batch`.
+let sum_rows = div_ceil(batch, 8) * 8
+# The largest number of inputs of one job.
+let most = 768
+
+# out[rows, 128] = in[rows, inputs] * w[128, inputs], after the loads of the weights.
+def product_of_128(out, in, w, s, inputs, unit) {
+    let passes = div_ceil(inputs, most)
+    buffer sums fp32[sum_rows, 128]
+    for pass in 0..passes {
+        let from = most * pass
+        let size = min(most, inputs - from)
+        params = dau.add_zeros(s[from / 16..+size / 16, :])
+        let xs = in[:, from..+size]
+        let ws = w[:, from..+size]
+        if passes == 1 {
+            out[:] = conv.mxfp8(xs, ws, params) on conv[unit]
+        }
+        if passes > 1 && pass == 0 {
+            sums[:] = conv.mxfp8.first(xs, ws, params) on conv[unit]
+        }
+        if pass > 0 && pass < passes - 1 {
+            sums[:] = conv.mxfp8.middle(xs, ws, params) on conv[unit]
+        }
+        if passes > 1 && pass == passes - 1 {
+            out[:] = conv.mxfp8.last(xs, ws, params, sums) on conv[unit]
+        }
+    }
+}
