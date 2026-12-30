@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/kindlingai/open-ax8860/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* the Ring builder, ChannelBuilder and the command ax-tinyc ring are gone. The kernels all_gather_ring.axk and all_reduce_ring.axk replace them.
+
+### Features
+
+* move data between chips in the kernel language ([#55](https://github.com/kindlingai/open-ax8860/issues/55)) ([7cea510](https://github.com/kindlingai/open-ax8860/commit/7cea5100eed73d797ec76bb9afcb0a2fb25444f5))
+
 ## [0.5.0](https://github.com/kindlingai/open-ax8860/compare/v0.4.0...v0.5.0) (2026-12-30)
 
 
