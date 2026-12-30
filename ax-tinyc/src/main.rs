@@ -69,14 +69,8 @@ fn format(text: &str) -> Result<Format, String> {
                 .parse()
                 .map_err(|_| format!("not a number: {value}"))?,
         }),
-        "g128" => Ok(Format::Group128 {
-            values,
-            results: results()?,
-        }),
-        "g16" => Ok(Format::Group16 {
-            values,
-            results: results()?,
-        }),
+        "g128" => Ok(Format::group128(values, results()?)),
+        "g16" => Ok(Format::group16(values, results()?)),
         "nvfp4" => Ok(Format::Nvfp4 {
             results: results()?,
         }),

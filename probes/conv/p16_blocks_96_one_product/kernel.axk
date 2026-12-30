@@ -1,0 +1,17 @@
+kernel p16_blocks_96_one_product
+input a bf16[104, 1536]
+input w s4[128, 1536]
+input params u8[1, 2048]
+output out fp32[1, 104, 128]
+segment {
+    x = load a
+    weights = load w
+    ps = load params
+    buffer y[1] fp32[104, 128]
+    for p in 0..1 {
+        y[p][:] = conv.g128_fp8(x, weights[128 * p..+128], ps[p]) on conv[0]
+    }
+    for p in 0..1 {
+        out[p] = store y[p]
+    }
+}

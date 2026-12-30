@@ -9,30 +9,6 @@ const REG_DATA_LEN: u8 = 0x6;
 const REG_SWAPS: u8 = 0x9;
 const SWAPS: usize = 8;
 
-/// A transpose that the compiler uses for group scales.
-struct Transpose {
-    swaps: [u32; SWAPS],
-    element: usize,
-    /// Groups in a row of the input, and rows that the unit transposes together.
-    groups: usize,
-    outputs: usize,
-}
-
-const TRANSPOSES: [Transpose; 2] = [
-    Transpose {
-        swaps: [0x1b1, 0x1a0, 0, 0, 0, 0, 0, 0],
-        element: 4,
-        groups: 4,
-        outputs: 8,
-    },
-    Transpose {
-        swaps: [0x1c7, 0x1b3, 0x1a1, 0x190, 0, 0, 0, 0],
-        element: 1,
-        groups: 32,
-        outputs: 16,
-    },
-];
-
 pub fn run(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     const PACK: u32 = 0;
     const TRANSPOSE: u32 = 1;
@@ -53,9 +29,11 @@ pub fn run(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
             for (index, swap) in (0..).zip(&mut swaps) {
                 *swap = regs.get(REG_SWAPS + index)?;
             }
-            let known = TRANSPOSES.iter().find(|t| t.swaps == swaps);
-            let known = known.ok_or_else(|| format!("the DAU swaps {swaps:x?} are not known"))?;
-            known.run(input)
+            let mut data = input.to_vec();
+            for swap in swaps.into_iter().filter(|&swap| swap != 0) {
+                data = separate(swap, &data)?;
+            }
+            Ok(data)
         }
         ADD_ZEROS => {
             let zeros = regs.get(REG_ZEROS_LEN)? as usize / 2;
@@ -70,22 +48,25 @@ pub fn run(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-impl Transpose {
-    /// Each output beat has the scales of the same groups for all rows of a block.
-    fn run(&self, input: &[u8]) -> Result<Vec<u8>, String> {
-        let block = self.outputs * self.groups * self.element;
-        if !input.len().is_multiple_of(block) {
-            return Err(format!("DAU transposes {} bytes", input.len()));
-        }
-        let mut out = Vec::with_capacity(input.len());
-        for block in input.chunks_exact(block) {
-            for group in 0..self.groups {
-                for output in 0..self.outputs {
-                    let at = (output * self.groups + group) * self.element;
-                    out.extend_from_slice(&block[at..at + self.element]);
-                }
+/// One step of a transpose. In each block, the elements with an even position go before the elements
+/// with an odd position.
+fn separate(swap: u32, input: &[u8]) -> Result<Vec<u8>, String> {
+    const ENABLED: u32 = 0x180;
+    let element = 1 << (swap >> 4 & 7);
+    let block = 2 * BEAT * ((swap & 0xf) as usize + 1);
+    if swap & !0x7f != ENABLED || element > BEAT / 2 {
+        return Err(format!("the DAU swap {swap:#x} is not known"));
+    }
+    if !input.len().is_multiple_of(block) {
+        return Err(format!("DAU transposes {} bytes", input.len()));
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for block in input.chunks_exact(block) {
+        for first in [0, element] {
+            for pair in block[first..].chunks(2 * element) {
+                out.extend_from_slice(&pair[..element]);
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }

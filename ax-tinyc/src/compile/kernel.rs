@@ -2,6 +2,7 @@
 
 use super::function::Function;
 use super::matmul::{FloatType, Format};
+use crate::asm::ElementType;
 use crate::isa::EuId;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -204,8 +205,8 @@ impl FunctionJob {
 pub enum Arrange {
     /// Joins short lines into full beats.
     Pack,
-    /// Changes `[outputs][groups]` scales to `[groups][outputs]`.
-    Transpose(Format),
+    /// Changes `[outputs][groups]` scales of this type to the order of the CONV units.
+    Transpose(ElementType),
     /// Writes 512 zero bytes before the data.
     AddZeros,
 }

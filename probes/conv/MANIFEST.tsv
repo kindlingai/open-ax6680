@@ -1,0 +1,24 @@
+order	probe	prediction	inputs	outputs	products	parameter bytes	note
+1	p01_control_nvfp4	pass	512	128	3	4608	control: NVFP4, 512 inputs, scales in the order of the unit
+2	p02_s8_g128_fp8	pass	1536	128	3	2048	S8 activations, S4 weights, an FP8 scale for each 128: output of our compiler
+3	p03_s8_g64_fp8	pass	1536	128	3	3584	the same with groups of 64
+4	p04_nvfp4_12800	pass	1536	128	3	12800	NVFP4 with 12800 bytes of parameters and 48 blocks, scales in the order of the unit
+5	p05_params_4608	pass	512	128	3	4608	32 blocks, 4608 bytes of parameters
+6	p06_params_8704	pass	512	128	3	8704	32 blocks, 8704 bytes of parameters
+7	p07_params_10752	unknown	320	128	3	10752	20 blocks, 10752 bytes of parameters
+8	p08_params_12800	unknown	384	128	3	12800	24 blocks, 12800 bytes of parameters
+9	p09_params_16896	unknown	512	128	3	16896	32 blocks, 16896 bytes of parameters
+10	p10_params_25088	unknown	768	128	3	25088	48 blocks, 25088 bytes of parameters
+11	p11_blocks_32	pass	512	128	3	1024	table weights, 32 input blocks, 1024 bytes of parameters
+12	p12_blocks_48	pass	768	128	3	1280	table weights, 48 input blocks (384 pairs of blocks)
+13	p13_blocks_56	fail	896	128	3	1408	table weights, 56 input blocks (448 pairs)
+14	p14_blocks_64	fail	1024	128	3	1536	table weights, 64 input blocks (512 pairs)
+15	p15_blocks_96	fail	1536	128	3	2048	table weights, 96 input blocks (768 pairs)
+16	p16_blocks_96_one_product	unknown	1536	128	1	2048	96 input blocks, but only one product: can one product use both banks
+17	p17_half_blocks_32	unknown	512	64	3	512	64 outputs, 32 input blocks (128 pairs)
+18	p18_half_blocks_96	unknown	1536	64	3	1024	64 outputs, 96 input blocks (384 pairs): passes if the limit is on pairs, and fails if it is on input blocks
+19	p19_s8_blocks_52	fail	1664	128	3	2176	S8 activations, 52 input blocks of 32 (416 pairs)
+20	p20_mxfp4	pass	512	128	3	2560	MXFP4: weight type 12, groups of 32, E8M0 scales, scales of all outputs together
+21	p21_mxfp4_1536	unknown	1536	128	3	6656	MXFP4 with 48 input blocks
+22	p22_s8_g32_fp8	unknown	512	128	3	2560	S8 activations, S4 weights, groups of 32
+23	p23_s8_g16_fp8	unknown	512	128	3	4608	S8 activations, S4 weights, groups of 16: do the scales have the NVFP4 order

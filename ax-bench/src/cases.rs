@@ -10,10 +10,7 @@ pub struct Case {
     pub outputs: &'static [u32],
 }
 
-const G128: Format = Format::Group128 {
-    values: DEFAULT_S4_LUT_FP8_E4M3,
-    results: FloatType::Bf16,
-};
+const G128: Format = Format::group128(DEFAULT_S4_LUT_FP8_E4M3, FloatType::Bf16);
 const NVFP4: Format = Format::Nvfp4 {
     results: FloatType::Bf16,
 };

@@ -85,10 +85,10 @@ fn a_matmul_uses_a_table_and_a_scale_for_each_16_inputs() {
         batch: 3,
         inputs: 2048,
         outputs: 1024,
-        format: Format::Group16 {
-            values: pack_lut_fp8_e4m3(&VALUES).expect("a table"),
-            results: FloatType::Fp32,
-        },
+        format: Format::group16(
+            pack_lut_fp8_e4m3(&VALUES).expect("a table"),
+            FloatType::Fp32,
+        ),
         codes: None,
     };
     example(3, 2048, 1024).check(&matmul.module().expect("a module"));
@@ -102,10 +102,10 @@ fn a_matmul_can_use_its_weight_buffers_again() {
         batch: 1,
         inputs: 1024,
         outputs: 16384,
-        format: Format::Group16 {
-            values: pack_lut_fp8_e4m3(&VALUES).expect("a table"),
-            results: FloatType::Fp32,
-        },
+        format: Format::group16(
+            pack_lut_fp8_e4m3(&VALUES).expect("a table"),
+            FloatType::Fp32,
+        ),
         codes: None,
     };
     example(1, 1024, 16384).check(&matmul.module().expect("a module"));
@@ -113,9 +113,9 @@ fn a_matmul_can_use_its_weight_buffers_again() {
 
 const PRODUCT: &str = "kernel product
 param table = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
-input a bf16[2, 1536]
-input w s4[128, 1536]
-input scales fp8[96, 128]
+input a bf16[2, 768]
+input w s4[128, 768]
+input scales fp8[48, 128]
 output out fp32[2, 128]
 segment {
     x = load a
@@ -131,7 +131,7 @@ segment {
 fn a_source_can_have_the_table_as_a_parameter() {
     let source = Source::parse(PRODUCT).expect("a source");
     let module = source.module(&[&format!("table={VALUES:?}")]);
-    example(2, 1536, 128).check(&module.expect("a module"));
+    example(2, 768, 128).check(&module.expect("a module"));
 }
 
 #[test]

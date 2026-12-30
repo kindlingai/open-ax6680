@@ -1,0 +1,17 @@
+kernel p22_s8_g32_fp8
+input a s8[24, 512]
+input w s4[384, 512]
+input params u8[3, 2560]
+output out fp32[3, 24, 128]
+segment {
+    x = load a
+    weights = load w
+    ps = load params
+    buffer y[3] fp32[24, 128]
+    for p in 0..3 {
+        y[p][:] = conv.s8_g32_fp8(x, weights[128 * p..+128], ps[p]) on conv[0]
+    }
+    for p in 0..3 {
+        out[p] = store y[p]
+    }
+}
