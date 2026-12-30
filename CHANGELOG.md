@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/kindlingai/open-ax8860/compare/v0.3.0...v0.3.1) (2026-12-30)
+
+
+### Features
+
+* add 4-bit weights with custom values and a scale for each 16 ([#49](https://github.com/kindlingai/open-ax8860/issues/49)) ([1365a45](https://github.com/kindlingai/open-ax8860/commit/1365a4578d9ec181c2c0de819182240029da6fe6))
+* run kernels without a device through the functions of the vendor runtime ([#47](https://github.com/kindlingai/open-ax8860/issues/47)) ([8ed254a](https://github.com/kindlingai/open-ax8860/commit/8ed254a92fa18327ba1e5cd9e1a5e0318872bb4a))
+
 ## [0.3.0](https://github.com/kindlingai/open-ax8860/compare/v0.2.2...v0.3.0) (2026-12-30)
 
 
