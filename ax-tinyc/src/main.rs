@@ -27,7 +27,8 @@ codes -8 to 7, such as g16:bf16:-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7. Each mu
 FP8_E4M3 value.
 
 An addresses file has a line <name>@<chip> <address> for each address in the NeuLink programs.
-The address of a signal of the same chip is the index of its sync register.";
+For data, the value is the physical address divided by 32. For a signal of another chip, it is the
+physical address. For a signal of the same chip, it is the index of the sync register.";
 
 fn code_table(path: &str) -> Result<CodeTable, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;

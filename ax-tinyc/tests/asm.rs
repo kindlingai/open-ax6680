@@ -53,6 +53,10 @@ L1:
     jump.dec r63, offset(L1)
 L2:
     exit
+
+.program 0
+    irq
+    exit
 ";
 
 #[test]
