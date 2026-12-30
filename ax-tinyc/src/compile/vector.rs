@@ -78,8 +78,9 @@ const REPEAT_ROW: u32 = 1 << 31;
 const REPEAT_BF16: u32 = 0x1a00_0000;
 /// Repeats two copies of one FP32 element.
 const REPEAT_FP32: u32 = 0x1b00_0000;
-/// FP32 elements in one beat.
+/// Elements in one beat.
 const BEAT_FP32: u32 = BEAT_BYTES / FP32_BYTES;
+const BEAT_BF16: u32 = BEAT_BYTES / BF16_BYTES;
 
 struct PortRegisters {
     beats: u8,
@@ -202,11 +203,12 @@ fn input<'a>(float: FloatType, view: &'a View, output: &PortData) -> Result<Port
     if whole.elements != 1 || (view.lines() != 1 && repeat != 1) {
         return Err("an input of a vector job has a different size from the output".into());
     }
+    // The unit repeats a value until it has full beats.
     let (element, elements) = match float {
-        FloatType::Bf16 => (BF16, output.elements),
+        FloatType::Bf16 => (BF16, output.elements.next_multiple_of(BEAT_BF16)),
         FloatType::Fp32 => {
             let pairs = output.elements.div_ceil(2);
-            (REPEATED_FP32, pairs.max(BEAT_FP32))
+            (REPEATED_FP32, pairs.next_multiple_of(BEAT_FP32))
         }
     };
     Ok(PortData {

@@ -109,6 +109,36 @@ output largest fp32[4, 1]
     assert_eq!(run(&source, &x, &["sum", "largest"]), [sums, largest]);
 }
 
+/// The unit needs full beats of a value that it repeats.
+#[test]
+fn one_value_applies_to_a_row_of_any_number_of_beats() {
+    let source = "kernel k
+input x bf16[4, 64]
+output long fp32[4, 24]
+output short fp32[4, 24]
+const two32 = teng.fp32(2.0)
+const two16 = teng.value(2.0)
+segment {
+    a = load x
+    two = load two32
+    also = load two16
+    buffer exact fp32[4, 24]
+    buffer l fp32[4, 24]
+    buffer s fp32[4, 24]
+    exact[:] = teng.mul(a[:, ..24], two)
+    l[:] = teng.mul(exact, two)
+    s[:] = teng.mul(exact, also)
+    long[:] = store l
+    short[:] = store s
+}
+";
+    let x: Vec<f32> = (0..ROWS * COLUMNS).map(|i| (i % 100) as f32).collect();
+    let rows = x.chunks_exact(COLUMNS).flat_map(|row| &row[..24]);
+    let expected: Vec<f32> = rows.map(|x| 4.0 * x).collect();
+    let results = run(source, &x, &["long", "short"]);
+    assert_eq!(results, [expected.clone(), expected]);
+}
+
 /// The unit gives infinity for a result that is not a number, and zero for a subnormal value.
 #[test]
 fn vector_functions_have_no_nan_and_no_subnormal_values() {
