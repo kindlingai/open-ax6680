@@ -49,12 +49,13 @@ impl<T> Dram<T> {
         self.updated = now;
     }
 
-    pub fn add(&mut self, now: f64, owner: T, bytes: f64) {
+    /// `cost` is the time of the transfer, in bytes at the full rate.
+    pub fn add(&mut self, now: f64, owner: T, bytes: f64, cost: f64) {
         self.advance(now);
         self.bytes_moved += bytes;
         self.flows.push(Flow {
             owner,
-            bytes_left: bytes,
+            bytes_left: cost,
         });
     }
 
@@ -90,8 +91,8 @@ mod tests {
     #[test]
     fn transfers_share_the_rate_and_speed_up_when_one_completes() {
         let mut dram = Dram::new(40.0);
-        dram.add(0.0, 'a', 200.0);
-        dram.add(0.0, 'b', 520.0);
+        dram.add(0.0, 'a', 200.0, 200.0);
+        dram.add(0.0, 'b', 520.0, 520.0);
         assert_eq!(dram.next_done(), Some(10.0));
         assert_eq!(dram.take_done(10.0), ['a']);
         // 'b' has 320 bytes left and now moves at the port rate of 32.

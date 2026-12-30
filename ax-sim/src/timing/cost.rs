@@ -5,8 +5,9 @@ pub const BEAT_BYTES: u64 = 32;
 
 /// Constants of the timing model, in cycles.
 ///
-/// The values are a least-squares fit to kernel times measured on an AX8860P, except `inst` and
-/// `selected_row`. The value of `selected_row` is from the times for 32 and 512 rows.
+/// The values are a least-squares fit to kernel times measured on an AX8860P, except `inst`,
+/// `selected_row` and the costs of a DRAM line. The value of `selected_row` is from the times for
+/// 32 and 512 rows. The costs of a line are from loads with lines of 64 bytes to 640 KiB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Costs {
     /// One dispatcher or stream instruction.
@@ -21,6 +22,10 @@ pub struct Costs {
     pub dram_latency: f64,
     /// DRAM rate that all cores share, in bytes for each cycle.
     pub dram_bytes: f64,
+    /// Bytes of DRAM time that each line of a load uses in addition to its data.
+    pub dram_line_gap: f64,
+    /// Least DRAM time of one line of a load, in bytes.
+    pub dram_line_least: f64,
     /// Time to load or store one row that a list selects, if this is longer than its data needs.
     pub selected_row: f64,
     /// Time to launch a kernel on one core and see its completion.
@@ -39,6 +44,8 @@ impl Costs {
         idma_bytes: 4.4,
         dram_latency: 84.0,
         dram_bytes: 209.4,
+        dram_line_gap: 28.0,
+        dram_line_least: 126.0,
         selected_row: 290.0,
         launch_first_core: 106_300.0,
         launch_next_core: 4_000.0,
@@ -52,7 +59,7 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 10] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 12] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
@@ -60,11 +67,19 @@ impl Costs {
             ("idma_bytes", &mut self.idma_bytes),
             ("dram_latency", &mut self.dram_latency),
             ("dram_bytes", &mut self.dram_bytes),
+            ("dram_line_gap", &mut self.dram_line_gap),
+            ("dram_line_least", &mut self.dram_line_least),
             ("selected_row", &mut self.selected_row),
             ("launch_first_core", &mut self.launch_first_core),
             ("launch_next_core", &mut self.launch_next_core),
             ("launch_buffer", &mut self.launch_buffer),
         ]
+    }
+
+    /// DRAM time of a load, in bytes at the DRAM rate.
+    pub fn dram_load(&self, lines: u64, line_bytes: u64) -> f64 {
+        let line = line_bytes as f64 + self.dram_line_gap;
+        lines as f64 * line.max(self.dram_line_least)
     }
 
     pub fn set(&mut self, name: &str, value: f64) -> Result<(), String> {
@@ -75,5 +90,20 @@ impl Costs {
             }
         }
         Err(format!("unknown cost: {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_lines_use_more_dram_time() {
+        // Measured times of the same data in lines of 64, 128, 256 and 655,360 bytes.
+        let block = 104.0;
+        for (line, time) in [(64, 204.0), (128, 130.0), (256, 114.0), (655_360, block)] {
+            let cost = Costs::AX8860P.dram_load(1, line) / line as f64;
+            assert!((cost * block / time - 1.0).abs() < 0.03, "{line}: {cost}");
+        }
     }
 }
