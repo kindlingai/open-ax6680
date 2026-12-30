@@ -113,10 +113,11 @@ impl Slice {
         }
     }
 
-    /// The same data with another shape.
+    /// The same data with another shape. The element can be different, but not the number of bits.
     pub fn reshape(self, element: Element, shape: &[u32]) -> Result<Self, String> {
         self.line()?;
-        if element != self.element || shape.iter().product::<u32>() != self.elements() {
+        let bits = |element: Element, count: u32| u64::from(element.bits()) * u64::from(count);
+        if bits(element, shape.iter().product()) != bits(self.element, self.elements()) {
             return Err(format!(
                 "{}{shape:?} is not all data of {}{:?}",
                 element.name(),
@@ -124,8 +125,17 @@ impl Slice {
                 self.shape()
             ));
         }
-        let dims = dense(element, shape);
-        Ok(Self { dims, ..self })
+        if !self.start_bits.is_multiple_of(element.bits().into()) {
+            return Err(format!(
+                "the data does not start at a full {} element",
+                element.name()
+            ));
+        }
+        Ok(Self {
+            element,
+            dims: dense(element, shape),
+            ..self
+        })
     }
 
     /// The place of data with this address. An address is two s32 elements in OCM, with the low

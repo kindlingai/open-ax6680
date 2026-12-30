@@ -17,6 +17,9 @@ param total = 8192 in 1..=1048576
 # Slices of experts of each chip, for one input row and for `batch` rows.
 param slices = 36 in 4..=65536 step 4
 param batch_slices = 96 in 4..=65536 step 4
+# Slices of the shared expert with MXFP8 weights. With 0, its slices are NVFP4 ones.
+param shared_slices = 0 in 0..=6
+param up_buffers = 4 in 1..=64
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=255
 param channels = 2 in 1..=2
@@ -29,8 +32,8 @@ resident {
     run attention_rows = "selected_attention.axk" (n_cores = n_cores, heads = heads, width = width, batch = batch, window = window, selected = selected, total = total)
     run outputs = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = 1, rounds = rounds, rank = rank, channels = channels)
     run output_rows = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = batch, rounds = rounds, rank = rank, channels = channels)
-    run experts = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = 1, slices = slices, rounds = rounds, rank = rank, channels = channels)
-    run expert_rows = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = batch, slices = batch_slices, rounds = rounds, rank = rank, channels = channels)
+    run experts = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = 1, slices = slices, shared = shared_slices, up_buffers = up_buffers, rounds = rounds, rank = rank, channels = channels)
+    run expert_rows = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = batch, slices = batch_slices, shared = shared_slices, up_buffers = up_buffers, rounds = rounds, rank = rank, channels = channels)
     run hyper = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = 1)
     run hyper_rows = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = batch)
     run inputs = "attention_in.axk" (n_cores = n_cores, inputs = hidden, rank_of_query = rank_of_query, heads = heads, width = width, epsilon = epsilon, batch = 1)

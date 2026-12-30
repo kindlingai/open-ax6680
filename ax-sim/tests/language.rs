@@ -343,3 +343,18 @@ fn a_segment_can_have_many_transfers() {
     let error = build("1024").expect_err("no space for the microcode");
     assert!(error.contains("program_bytes sets the size"), "{error}");
 }
+
+#[test]
+fn a_buffer_can_have_data_of_different_types() {
+    let build = |view: &str| {
+        let source = format!(
+            "kernel k\ninput x fp8[8, 64]\noutput y fp8[8, 64]\nsegment {{\n    \
+             buffer a fp4[8, 128]\n    let b = {view}\n    b[:] = load x\n    y[:] = store b\n}}\n"
+        );
+        let module = Source::parse(&source)?.module(&[])?;
+        write_axmodel(&module).map(|_| ())
+    };
+    build("fp8[8, 64] of a").expect("the same number of bits");
+    let error = build("fp8[8, 128] of a").expect_err("two times the data");
+    assert!(error.contains("is not all data of"), "{error}");
+}

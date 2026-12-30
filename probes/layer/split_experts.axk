@@ -15,6 +15,10 @@ param batch = 1 in 1..=1024
 param slices = 32 in 1..=65536
 param hidden = 5120 in 1024..=1048576 step 1024
 param limit = 10.0
+# Slices of this chip that have MXFP8 weights. All rows use them, with the factor 1.
+param shared = 0 in 0..=6
+# Products of 128 outputs of the shared `down` that have their weights in one load.
+param shared_joined = 5 in [1, 2, 5, 10]
 # Buffers for the weights of `gate` and `up` of one slice.
 param up_buffers = 4 in 1..=64
 # Products of 128 outputs of `down` that have their weights in one load.
@@ -34,10 +38,11 @@ let mine = slices / cores
 let passes = hidden / 1024
 let products = hidden / 128
 # Slices in one job of `down`.
-let most = 8
-let groups = div_ceil(mine, most)
-let sum_rows = div_ceil(batch, 8) * 8
+let most_slices = 8
+let groups = div_ceil(mine, most_slices)
 let parts = channels << rounds
+assert shared == 0 || joined * 128 >= hidden / 4, "a buffer of down must have the space for 128 rows of the shared gate"
+assert shared == 0 || products % (cores * shared_joined) == 0, "each core must have the same shared products"
 assert products % joined == 0, "joined must divide the products"
 assert batch * hidden % (parts * 16) == 0, "the chips cannot divide the output into full beats"
 
@@ -52,12 +57,28 @@ for s in 0..slices {
     input down[s] fp4[hidden, 128]
     input down_scales[s] u8[products, 4 * 128 * 2]
 }
+if shared > 0 {
+    # 128 outputs of `gate` or of `up` for each slice.
+    input shared_gate fp8[shared * 128, hidden]
+    input shared_gate_scales u8[shared, hidden / 16, 128]
+    input shared_up fp8[shared * 128, hidden]
+    input shared_up_scales u8[shared, hidden / 16, 128]
+    input shared_down fp8[hidden, shared * 128]
+    input shared_down_scales u8[products, shared * 8, 128]
+    # Data between two segments.
+    output shared_parts bf16[2 * shared, batch, 128]
+}
 output y bf16[batch, hidden]
 output core_sums bf16[cores, batch, hidden]
 if rounds > 0 {
     chip rank
     include "halving.axk"
 }
+
+include "mxfp8.axk"
+
+let own_products = products / cores
+let first_product = core * own_products
 
 const silu = teng.silu_table()
 const high16 = teng.value(limit)
@@ -74,16 +95,37 @@ segment {
     buffer w[buffers] fp4[256, hidden]
     buffer ws[buffers] u8[2, passes, 32 * 128 * 2]
     let sets = products / joined
-    buffer d[sets] fp4[joined * 128, most * 128]
-    buffer ds[sets] u8[joined, most, 4 * 128 * 2]
-    buffer inner[groups] bf16[batch, most * 128]
+    buffer d[sets] fp4[joined * 128, most_slices * 128]
+    buffer ds[sets] u8[joined, most_slices, 4 * 128 * 2]
+    buffer inner[groups] bf16[batch, most_slices * 128]
     buffer sums[(groups > 1) * products + (groups == 1)] fp32[sum_rows, 128]
     buffer out bf16[batch, hidden]
-    buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
+    buffer params[param_buffers] u8[512 + most_slices * 4 * 128 * 2]
+    let shared_count = (shared > 0) * div_ceil(2 * shared - core, cores)
+    buffer shared_part[shared_count + 1] bf16[batch, 128]
+    if shared > 0 {
+        # The products of the shared `gate`, then those of `up`. The cores take turns.
+        for i in 0..shared_count {
+            let p = i * cores + core
+            # The buffers of `down` are free until the first group is complete.
+            let at = i % sets
+            let sw = fp8[128, hidden] of d[at][..hidden / 4, :]
+            let ss = u8[hidden / 16, 128] of ds[at][..hidden / 1024, :, :]
+            if p < shared {
+                sw[:] = load shared_gate[128 * p..+128, :] on sdma[i % 2]
+                ss[:] = load shared_gate_scales[p] on sdma[i % 2]
+            }
+            if p >= shared {
+                sw[:] = load shared_up[128 * (p - shared)..+128, :] on sdma[i % 2]
+                ss[:] = load shared_up_scales[p - shared] on sdma[i % 2]
+            }
+            product_of_128(shared_part[i], xs, sw, ss, hidden, i % 4)
+        }
+    }
     for g in 0..groups {
-        let here = min(most, mine - g * most)
+        let here = min(most_slices, mine - g * most_slices)
         for i in 0..here {
-            let slice = g * most + i
+            let slice = g * most_slices + i
             let at = slice % buffers
             w[at][:] = load gate_up[core * mine + slice] on sdma[slice % 2]
             ws[at][:] = load gate_up_scales[core * mine + slice] on sdma[slice % 2]
@@ -119,7 +161,7 @@ segment {
         }
         for set in 0..sets {
             for i in 0..here {
-                let slice = core * mine + g * most + i
+                let slice = core * mine + g * most_slices + i
                 d[set][:, 128 * i..+128] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
                 ds[set][:, i, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
             }
@@ -145,7 +187,21 @@ segment {
             }
         }
     }
-    core_sums[core] = store out
+    core_sums[core] = store out on sdma[1]
+    # The stores are here because a unit does its jobs in order, and a store waits for its data.
+    for i in 0..shared_count {
+        shared_parts[i * cores + core] = store shared_part[i] on sdma[1]
+    }
+    if shared > 0 {
+        # The weights of the shared `down` for the next segment.
+        keep buffer shared_w fp8[hidden / cores, shared * 128]
+        keep buffer shared_s u8[own_products, shared * 8, 128]
+        for l in 0..own_products / shared_joined {
+            let p = l * shared_joined
+            shared_w[128 * p..+128 * shared_joined, :] = load shared_down[128 * (first_product + p)..+128 * shared_joined, :] on sdma[l % 2]
+        }
+        shared_s[:] = load shared_down_scales[first_product..+own_products, :, :] on sdma[0]
+    }
 }
 segment {
     if cores > 1 {
@@ -165,10 +221,35 @@ segment {
             sum[c][:] = teng.add(sum[c - 1], part[c]) on teng[0]
         }
     }
-    if cores > 1 {
-        y[:, own] = store sum[cores - 1]
+    if shared > 0 {
+        table = load silu
+        high = load high16
+        low = load low16
+        buffer both[2] bf16[batch, shared * 128]
+        for p in 0..2 * shared {
+            both[p / shared][:, 128 * (p % shared)..+128] = load shared_parts[p] on sdma[p % 2]
+        }
+        gated = teng.silu_min(table, both[0], high) on teng[2]
+        above = teng.max(both[1], low) on teng[3]
+        clamped = teng.min(above, high) on teng[3]
+        inner = teng.mul(gated, clamped) on teng[2]
+        buffer all bf16[batch, hidden / cores]
+        buffer total bf16[batch, hidden / cores]
+        for p in 0..own_products {
+            product_of_128(all[:, 128 * p..+128], inner, shared_w[128 * p..+128, :], shared_s[p, :, :], shared * 128, p % 4)
+        }
+        if cores > 1 {
+            total[:] = teng.add(sum[cores - 1], all) on teng[0]
+        } else {
+            total[:] = teng.add(part[0], all) on teng[0]
+        }
+        y[:, own] = store total
     } else {
-        y[:, own] = store part[0]
+        if cores > 1 {
+            y[:, own] = store sum[cores - 1]
+        } else {
+            y[:, own] = store part[0]
+        }
     }
 }
 if rounds > 0 {
