@@ -1,6 +1,6 @@
-use ax_sim::link::Fabric;
-use ax_tinyc::asm::{self, LinkStatement, Module};
-use ax_tinyc::compile::Source;
+use ax_sim::link::{Chips, Fabric};
+use ax_tinyc::asm::{self, ChipAddress, LinkStatement, Module};
+use ax_tinyc::compile::{Commands, Source};
 use ax_tinyc::isa::{Decoded, SyncOp};
 use ax_tinyc::link::LinkInst;
 
@@ -303,6 +303,226 @@ fn a_product_and_the_sum_of_all_chips_run_in_one_launch() {
         for seed in 0..5 {
             let result = run(&mut fabric, chips, seed, "out", &want);
             result.unwrap_or_else(|e| panic!("{rounds} {cores} {seed}: {e}"));
+        }
+    }
+}
+
+/// The host selects a sum of all chips, a product of the results without a channel, or both.
+const STEPS: &str = "kernel steps
+param n_cores = 4 in [1, 4]
+param rank = 0
+param rounds = 1
+cores n_cores
+resident {
+    run total = \"total.axk\" (n_cores = n_cores, rank = rank, rounds = rounds)
+    run double = \"double.axk\" (n_cores = n_cores)
+    run again = \"total.axk\" (n_cores = n_cores, rank = rank, rounds = rounds)
+}
+";
+const TOTAL: &str = "kernel total
+param n_cores = 4 in [1, 4]
+param rank = 0
+param rounds = 1
+let channels = 2
+cores n_cores
+input x bf16[4, 64]
+output y bf16[4, 64]
+chip rank
+include \"halving.axk\"
+segment {
+    let own = core * (4 / cores)..+4 / cores
+    a = load x[own, :]
+    y[own, :] = store a
+}
+let chips = 1 << rounds
+all_reduce(bf16[2 * chips, 1, 128 / chips] of y)
+";
+const DOUBLE: &str = "kernel double
+param n_cores = 4 in [1, 4]
+cores n_cores
+output y bf16[4, 64]
+segment {
+    let own = core * (4 / cores)..+4 / cores
+    a = load y[own, :]
+    b = teng.add(a, a)
+    y[own, :] = store b
+}
+";
+
+/// The host of one chip. It gives commands to the kernel and checks each result.
+struct Steps {
+    chip: usize,
+    chips: usize,
+    step: usize,
+    waits: bool,
+}
+
+const STEP_COUNT: usize = 6;
+const ELEMENTS: usize = 4 * 64;
+
+impl Steps {
+    /// The commands of a step. All chips have the same ones.
+    fn selected(&self) -> [bool; 3] {
+        let bits = [1, 0b110, 0b011, 0b010, 0b111, 0b100][self.step];
+        [0, 1, 2].map(|command| bits >> command & 1 == 1)
+    }
+
+    /// Each chip uses its two copies of the data in turn, and the chips use different ones.
+    fn copy(&self, chip: usize) -> usize {
+        (self.step + chip) % 2
+    }
+
+    fn value(&self, chip: usize, element: usize) -> usize {
+        element % 5 + chip + self.step
+    }
+
+    fn work(&mut self, commands: &Commands, chips: &mut Chips) -> Result<(), String> {
+        if self.step == STEP_COUNT {
+            return Ok(());
+        }
+        let y = format!("y{}", self.copy(self.chip));
+        if self.waits {
+            let done = chips.buffer(self.chip, "done").ok_or("no done")?;
+            if done
+                .chunks_exact(4 * commands.words as usize)
+                .any(|row| row[8] != self.step as u8 + 1)
+            {
+                return Ok(());
+            }
+            let sum = |element| {
+                (0..self.chips)
+                    .map(|c| self.value(c, element))
+                    .sum::<usize>()
+            };
+            let got = chips.buffer(self.chip, &y).ok_or("no y")?;
+            let want: Vec<u8> = (0..ELEMENTS)
+                .flat_map(|element| {
+                    bf16(match self.selected() {
+                        [_, _, true] | [true, false, _] => sum(element),
+                        [true, true, _] => 2 * sum(element),
+                        _ => 2,
+                    })
+                })
+                .collect();
+            if *got != want {
+                return Err(format!(
+                    "step {} of chip {} is incorrect",
+                    self.step, self.chip
+                ));
+            }
+            self.waits = false;
+            self.step += 1;
+            return Ok(());
+        }
+        let x = format!("x{}", self.copy(self.chip));
+        let data = (0..ELEMENTS).flat_map(|element| bf16(self.value(self.chip, element)));
+        *chips.buffer(self.chip, &x).ok_or("no x")? = data.collect();
+        *chips.buffer(self.chip, &y).ok_or("no y")? = bf16(1).repeat(ELEMENTS);
+        let mut words = vec![0; commands.words as usize];
+        words[1] = u32::from(self.step + 1 < STEP_COUNT);
+        words[2] = self.step as u32 + 1;
+        for (command, selected) in commands.commands.iter().zip(self.selected()) {
+            let address = |chips: &Chips, name: String, chip: u8| {
+                let of = ChipAddress { name, chip };
+                chips.address(self.chip, &of).ok_or("no address")
+            };
+            let mut rows = Vec::new();
+            for tensor in command.inputs.iter().chain(&command.outputs) {
+                let name = format!("{}{}", tensor.name, self.copy(self.chip));
+                rows.extend(address(chips, name, self.chip as u8)?.to_le_bytes());
+            }
+            for remote in &command.remote {
+                let name = format!("{}{}", remote.name, self.copy(remote.chip.into()));
+                rows.extend(address(chips, name, remote.chip)?.to_le_bytes());
+            }
+            let table = format!("table {}", command.name);
+            chips.buffer(self.chip, &table).ok_or("no table")?[..rows.len()].copy_from_slice(&rows);
+            let row = address(chips, table, self.chip as u8)?;
+            words[command.table as usize] = row as u32;
+            words[command.table as usize + 1] = (row >> 32) as u32;
+            for &word in command.select.iter().filter(|_| selected) {
+                words[word as usize] = 1;
+            }
+        }
+        words[0] = 1;
+        let words = words.into_iter().flat_map(u32::to_le_bytes);
+        *chips.buffer(self.chip, "command").ok_or("no command")? = words.collect();
+        self.waits = true;
+        Ok(())
+    }
+}
+
+fn check_steps(modules: &[Module], commands: &[Commands], seed: u64) -> Result<(), String> {
+    /// The hosts wait this number of times for a kernel that does not stop.
+    const MOST_WAITS: usize = 200_000;
+    let mut fabric = Fabric::new(modules)?;
+    let chips = fabric.chips();
+    for name in ["x0", "x1", "y0", "y1"] {
+        chips.add_buffer(name, 2 * ELEMENTS);
+    }
+    for command in &commands[0].commands {
+        chips.add_buffer(
+            &format!("table {}", command.name),
+            8 * command.rows as usize,
+        );
+    }
+    let mut hosts = Vec::new();
+    for chip in 0..modules.len() {
+        hosts.push(Steps {
+            chip,
+            chips: modules.len(),
+            step: 0,
+            waits: false,
+        });
+    }
+    let mut work = |chips: &mut Chips| {
+        let hosts = hosts.iter_mut().zip(commands);
+        hosts
+            .map(|(host, commands)| host.work(commands, chips))
+            .collect::<Result<(), _>>()
+    };
+    let mut waits = 0;
+    let mut host = |chips: &mut Chips| {
+        waits += 1;
+        if waits > MOST_WAITS {
+            return Err("the kernels do not stop".into());
+        }
+        work(chips)
+    };
+    fabric.run_with_host(1, &mut random(seed), &mut host)?;
+    // The last results are complete when the kernels stop.
+    work(fabric.chips())?;
+    match hosts.iter().all(|h| h.step == STEP_COUNT) {
+        true => Ok(()),
+        false => Err("a kernel stopped before its last command".into()),
+    }
+}
+
+#[test]
+fn commands_use_channels() {
+    let read = |name: &str| match name {
+        "total.axk" => Ok(TOTAL.into()),
+        "double.axk" => Ok(DOUBLE.into()),
+        _ => read(name),
+    };
+    let source = Source::with_files(STEPS, &read).expect("a source");
+    for (cores, rounds) in [(1, 1), (4, 1), (1, 2), (4, 2)] {
+        let chips = 1 << rounds;
+        let machine = [format!("n_cores={cores}"), format!("rounds={rounds}")];
+        let machine = [machine[0].as_str(), &machine[1]];
+        let modules = on_chips(&source, chips, &machine);
+        let mut commands = Vec::new();
+        for rank in 0..chips {
+            let rank = format!("rank={rank}");
+            commands.push(
+                source
+                    .commands(&[machine[0], machine[1], &rank])
+                    .expect("commands"),
+            );
+        }
+        for seed in 0..50 {
+            let result = check_steps(&modules, &commands, seed);
+            result.unwrap_or_else(|e| panic!("{cores} {rounds} {seed}: {e}"));
         }
     }
 }

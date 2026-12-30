@@ -5,12 +5,16 @@
 
 use crate::exec::{Dram, Kernel, Launch, SyncRegisters, SHARED_BASE};
 use ax_client::protocol::Range;
+use ax_client::ADDRESS_UNIT;
 use ax_tinyc::asm::{write_axmodel, ChipAddress, Link, Module, CORE_SHARED_MEMORY};
 use ax_tinyc::link::{LinkInst, LinkSync, GPRS};
 use ax_tinyc::regs::link as reg;
 
 /// Selects one of a number of choices. The result must be less than the number.
 pub type Choose<'a> = &'a mut dyn FnMut(usize) -> usize;
+
+/// Work of the hosts while the kernels run.
+pub type Host<'a> = &'a mut dyn FnMut(&mut Chips) -> Result<(), String>;
 
 const MEMORY: u64 = 1 << 63;
 const REMOTE_SIGNAL: u64 = 1 << 62;
@@ -23,8 +27,12 @@ const SHARED_REGISTER_BYTES: u64 = 2;
 /// A write arrives in one of this number of steps. A job has fewer instructions, so a later job
 /// can start before the write arrives.
 const ARRIVAL_ODDS: usize = 256;
+/// The hosts do work in one of this number of steps.
+const HOST_ODDS: usize = 256;
+/// The name of the byte offset of all tensors.
+const OFFSET: &str = "";
 
-/// The inputs and outputs of the kernel of a chip, and then their byte offset.
+/// The inputs and outputs of the kernel of a chip, their byte offset, and then the other data.
 struct Buffers(Vec<Vec<u8>>);
 
 struct Chip {
@@ -35,8 +43,8 @@ struct Chip {
     shared_count: u64,
 }
 
-/// Memory and signals. All chips have the same buffers and signals.
-struct State {
+/// Memory and signals of connected chips. All chips have the same buffers and signals.
+pub struct Chips {
     buffers: Vec<String>,
     signals: Vec<String>,
     chips: Vec<Chip>,
@@ -44,7 +52,7 @@ struct State {
 
 /// Chips that run one kernel each.
 pub struct Fabric {
-    state: State,
+    state: Chips,
     kernels: Vec<Kernel>,
     links: Vec<Link>,
 }
@@ -83,6 +91,15 @@ fn add_bf16(source: &[u8], addend: &[u8]) -> Vec<u8> {
     let mut sums = Vec::new();
     for (a, b) in source.chunks_exact(2).zip(addend.chunks_exact(2)) {
         sums.extend(f32_to_bf16(bf16_to_f32(a) + bf16_to_f32(b)));
+    }
+    sums
+}
+
+fn add_fp32(source: &[u8], addend: &[u8]) -> Vec<u8> {
+    let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let mut sums = Vec::new();
+    for (a, b) in source.chunks_exact(4).zip(addend.chunks_exact(4)) {
+        sums.extend((value(a) + value(b)).to_le_bytes());
     }
     sums
 }
@@ -150,7 +167,7 @@ impl Fabric {
     pub fn new(modules: &[Module]) -> Result<Self, String> {
         let first = modules.first().ok_or("there are no chips")?;
         let names = first.inputs.iter().chain(&first.outputs);
-        let mut state = State {
+        let mut state = Chips {
             buffers: names.map(|a| a.name.clone()).collect(),
             signals: Vec::new(),
             chips: Vec::new(),
@@ -160,6 +177,8 @@ impl Fabric {
             let link = module.link.clone();
             links.push(link.ok_or("a module has no NeuLink program")?);
         }
+        let count = state.buffers.len();
+        state.buffers.push(OFFSET.into());
         for statement in links
             .iter()
             .flat_map(|l| &l.channels)
@@ -176,7 +195,7 @@ impl Fabric {
         let mut kernels = Vec::new();
         for module in modules {
             let arguments = || module.inputs.iter().chain(&module.outputs);
-            if !arguments().map(|a| &a.name).eq(&state.buffers) {
+            if !arguments().map(|a| &a.name).eq(&state.buffers[..count]) {
                 return Err("the chips have different buffers".into());
             }
             let shared = module.shared.iter().find(|r| r.name == CORE_SHARED_MEMORY);
@@ -185,7 +204,6 @@ impl Fabric {
             for argument in arguments() {
                 buffers.push(vec![0; argument.bytes() as usize]);
             }
-            // The byte offset of all tensors.
             buffers.push(vec![0; size_of::<u64>()]);
             state.chips.push(Chip {
                 buffers: Buffers(buffers),
@@ -207,13 +225,21 @@ impl Fabric {
         })
     }
 
+    pub fn chips(&mut self) -> &mut Chips {
+        &mut self.state
+    }
+
     pub fn buffer(&mut self, chip: usize, name: &str) -> Option<&mut Vec<u8>> {
-        let index = self.state.buffers.iter().position(|b| b == name)?;
-        self.state.chips.get_mut(chip)?.buffers.0.get_mut(index)
+        self.state.buffer(chip, name)
     }
 
     /// Run the kernels `runs` times. A chip starts again when its own programs are complete.
     pub fn run(&mut self, runs: u32, choose: Choose) -> Result<(), String> {
+        self.run_with_host(runs, choose, &mut |_| Ok(()))
+    }
+
+    /// Run the kernels while the hosts use the memory of the chips.
+    pub fn run_with_host(&mut self, runs: u32, choose: Choose, host: Host) -> Result<(), String> {
         let state = &mut self.state;
         let mut threads = Vec::new();
         for (chip, link) in self.links.iter().enumerate() {
@@ -254,6 +280,9 @@ impl Fabric {
             if left.iter().all(|&l| l == 0) {
                 break;
             }
+            if choose(HOST_ODDS) == 0 {
+                host(state)?;
+            }
             // Try the channels and the cores of the chips, from a random one. A write can also
             // arrive.
             let count = threads.len() + launches.len();
@@ -288,25 +317,43 @@ impl Fabric {
     }
 }
 
-impl State {
+impl Chips {
+    pub fn buffer(&mut self, chip: usize, name: &str) -> Option<&mut Vec<u8>> {
+        let index = self.buffers.iter().position(|b| b == name)?;
+        self.chips.get_mut(chip)?.buffers.0.get_mut(index)
+    }
+
+    /// Add memory that is not an input or an output of the kernels.
+    pub fn add_buffer(&mut self, name: &str, bytes: usize) {
+        self.buffers.push(name.into());
+        for chip in &mut self.chips {
+            chip.buffers.0.push(vec![0; bytes]);
+        }
+    }
+
     /// Start the cores of a chip.
     fn launch<'a>(&mut self, chip: usize, kernel: &'a Kernel) -> Result<Launch<'a>, String> {
         let mut arguments = Vec::new();
         for region in kernel.inputs().iter().chain(kernel.outputs()) {
             let buffer = self.buffers.iter().position(|b| *b == region.name);
             // The other regions are the offsets of the tensors.
-            let buffer = buffer.unwrap_or(self.buffers.len());
+            let offset = || self.buffers.iter().position(|b| b == OFFSET);
+            let buffer = buffer.or_else(offset).ok_or("no buffer has the offset")?;
             arguments.push((buffer as u64 + 1) << BUFFER_SHIFT);
         }
         Launch::new(kernel, &arguments, &mut self.chips[chip].buffers)
     }
 
-    /// The address that a program of `chip` uses. The address of a signal of the same chip is
-    /// the index of its sync register.
-    fn address(&self, chip: usize, of: &ChipAddress) -> Option<u64> {
+    /// The address that a program of `chip` uses. For data of the same chip, it is the physical
+    /// address in address units, and for a signal, it is the index of the sync register.
+    pub fn address(&self, chip: usize, of: &ChipAddress) -> Option<u64> {
         let owner = u64::from(of.chip) << CHIP_SHIFT;
         if let Some(index) = self.buffers.iter().position(|b| *b == of.name) {
-            return Some(MEMORY | owner | (index as u64) << BUFFER_SHIFT);
+            let local = ((index as u64 + 1) << BUFFER_SHIFT) / ADDRESS_UNIT;
+            return match usize::from(of.chip) == chip {
+                true => Some(local),
+                false => Some(MEMORY | owner | local),
+            };
         }
         let index = self.signals.iter().position(|s| *s == of.name)? as u64;
         if usize::from(of.chip) == chip {
@@ -315,15 +362,22 @@ impl State {
         Some(REMOTE_SIGNAL | owner | index * SIGNAL_BYTES)
     }
 
-    /// Chip and buffer at the base address of a stream.
-    fn memory(&self, base: u64) -> Result<(usize, usize), String> {
-        let chip = (base & !MEMORY) >> CHIP_SHIFT;
-        let buffer = base >> BUFFER_SHIFT & 0xff;
-        let known = chip < self.chips.len() as u64 && buffer < self.buffers.len() as u64;
-        if base & MEMORY == 0 || base as u32 != 0 || !known {
-            return Err(format!("no chip has memory at {base:#x}"));
+    /// Chip and buffer at the base address of a stream of a program of `chip`.
+    fn memory(&self, chip: usize, base: u64) -> Result<(usize, usize), String> {
+        let (chip, local) = match base & MEMORY {
+            0 => (chip, base),
+            _ => (
+                ((base & !MEMORY) >> CHIP_SHIFT) as usize,
+                base & ((1 << CHIP_SHIFT) - 1),
+            ),
+        };
+        let first = (1 << BUFFER_SHIFT) / ADDRESS_UNIT;
+        let buffer = (local / first).checked_sub(1).map(|b| b as usize);
+        let buffer = buffer.filter(|&b| b < self.buffers.len() && local % first == 0);
+        match buffer {
+            Some(buffer) if chip < self.chips.len() => Ok((chip, buffer)),
+            _ => Err(format!("no chip has memory at {base:#x}")),
         }
-        Ok((chip as usize, buffer as usize))
     }
 
     fn sync_register(&mut self, thread: &Thread, sync: LinkSync) -> Result<&mut u16, String> {
@@ -350,11 +404,12 @@ impl State {
         chip.signals.get_mut(index as usize).ok_or_else(unknown)
     }
 
-    fn read(&self, (base, line, offsets): &(u64, usize, Vec<usize>)) -> Result<Vec<u8>, String> {
-        let (chip, buffer) = self.memory(*base)?;
+    fn read(&self, thread: &Thread, first: u8) -> Result<Vec<u8>, String> {
+        let (base, line, offsets) = thread.lines(first);
+        let (chip, buffer) = self.memory(thread.chip, base)?;
         let memory = &self.chips[chip].buffers.0[buffer];
         let mut data = Vec::new();
-        for &at in offsets {
+        for at in offsets {
             let line = memory.get(at..at + line);
             data.extend(line.ok_or("a transfer reads after the end of its buffer")?);
         }
@@ -362,18 +417,19 @@ impl State {
     }
 
     fn job(&self, index: usize, thread: &Thread) -> Result<Write, String> {
-        let source = self.read(&thread.lines(reg::SOURCE_LINE_BYTES_M1))?;
+        let source = self.read(thread, reg::SOURCE_LINE_BYTES_M1)?;
         let parts = thread.regs[usize::from(reg::START)];
         let data = match (parts, thread.regs[usize::from(reg::OP)]) {
             (5, 0) => source,
-            (7, 2) => add_bf16(
-                &source,
-                &self.read(&thread.lines(reg::ADDEND_LINE_BYTES_M1))?,
-            ),
+            (7, op @ (1 | 2)) => {
+                let addend = self.read(thread, reg::ADDEND_LINE_BYTES_M1)?;
+                let add = if op == 1 { add_fp32 } else { add_bf16 };
+                add(&source, &addend)
+            }
             (parts, op) => return Err(format!("unknown job: start {parts}, operation {op}")),
         };
         let (base, line, offsets) = thread.lines(reg::TARGET_LINE_BYTES_M1);
-        let (chip, buffer) = self.memory(base)?;
+        let (chip, buffer) = self.memory(thread.chip, base)?;
         if data.len() != line * offsets.len() {
             return Err("the streams of a transfer have different sizes".into());
         }
@@ -407,6 +463,25 @@ impl State {
     ) -> Result<bool, String> {
         match thread.insts[thread.at] {
             LinkInst::Nop | LinkInst::Interrupt => {}
+            LinkInst::Word(word) => return Err(format!("{word:#x} has no known function")),
+            LinkInst::AddImm { gpr, value } => {
+                let gpr = &mut thread.gprs[usize::from(gpr)];
+                *gpr = gpr.wrapping_add(value);
+            }
+            LinkInst::BranchZ { gpr, distance } => {
+                if thread.gprs[usize::from(gpr)] == 0 {
+                    thread.at = (thread.at / 2 + distance as usize) * 2;
+                    return Ok(true);
+                }
+            }
+            LinkInst::Jump { forward, distance } => {
+                let pair = match forward {
+                    true => thread.at / 2 + distance as usize,
+                    false => thread.at / 2 - distance as usize,
+                };
+                thread.at = 2 * pair;
+                return Ok(true);
+            }
             LinkInst::Exit => return Ok(false),
             LinkInst::Set { gpr, value } => thread.gprs[usize::from(gpr)] = value,
             LinkInst::Ldi { addr, value } => {
@@ -432,14 +507,31 @@ impl State {
                 };
                 writes.push(write);
             }
-            LinkInst::Load { base, .. } => {
-                let memory = self.memory(thread.pair(base))?;
+            LinkInst::Load {
+                gpr,
+                count_m1,
+                base,
+                offset,
+            } => {
+                let memory = self.memory(thread.chip, thread.pair(base))?;
                 for write in std::mem::take(writes) {
                     if write.thread == index && (write.chip, write.buffer) == memory {
                         self.store(write);
                     } else {
                         writes.push(write);
                     }
+                }
+                let buffer = &self.chips[memory.0].buffers.0[memory.1];
+                let words = buffer.chunks_exact(4).skip(offset as usize);
+                let count = usize::from(count_m1) + 1;
+                if words.len() < count {
+                    return Err("a load reads after the end of its buffer".into());
+                }
+                for (gpr, word) in thread.gprs[usize::from(gpr)..]
+                    .iter_mut()
+                    .zip(words.take(count))
+                {
+                    *gpr = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                 }
             }
             LinkInst::Sync(sync) => {

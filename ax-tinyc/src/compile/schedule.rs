@@ -773,12 +773,12 @@ impl ProgramCode<'_> {
                     wait, group, register, SHARED_GPR, 0, 0, false, value,
                 ))
             };
-            for channel in channels {
-                statements.push(sync(0, channel.start, 1));
+            for start in channels.iter().filter_map(|c| c.start) {
+                statements.push(sync(0, start, 1));
             }
-            for channel in channels {
-                statements.push(sync(1, channel.complete, 1));
-                statements.push(sync(0, channel.complete, 0));
+            for complete in channels.iter().filter_map(|c| c.complete) {
+                statements.push(sync(1, complete, 1));
+                statements.push(sync(0, complete, 0));
             }
         }
         statements.push(Inst::barrier().into());

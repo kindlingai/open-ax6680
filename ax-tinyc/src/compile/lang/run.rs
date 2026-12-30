@@ -4,7 +4,7 @@ use super::channels::{shared_registers, Channels};
 use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
 use super::resident::{Bound, Commands, Selected, FILES};
 use super::value::{dense, Place, Slice, Value};
-use crate::asm::{Argument, ElementType, Module};
+use crate::asm::{Argument, ChipAddress, ElementType, Module};
 use crate::compile::channel::link;
 use crate::compile::fused::{exchange, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
@@ -92,6 +92,8 @@ pub(super) struct Header {
     pub commands: Option<Commands>,
     /// Channels that the kernel uses, from channel 0.
     pub channels: u8,
+    /// Data of other chips that the channels use.
+    pub remote: Vec<ChipAddress>,
 }
 
 impl Source {
@@ -147,14 +149,18 @@ impl Source {
     pub fn module(&self, definitions: &[&str]) -> Result<Module> {
         let header = self.header(definitions)?;
         let cores = header.cores.unwrap_or(1);
-        let commands = header.commands;
+        let commands = header.commands.clone();
         let mut constants = header.constants;
         let mut module = Module {
             name: self.name.clone(),
             ocm: OCM_START..OCM_END,
             inputs: header.inputs,
             outputs: header.outputs,
-            shared: shared_regions(shared_registers(cores, header.channels)),
+            shared: shared_regions(shared_registers(
+                cores,
+                header.channels,
+                header.commands.is_some(),
+            )),
             constants: constant_bytes(&constants),
             fixed: Vec::new(),
             pointers: None,
@@ -246,7 +252,8 @@ pub(super) struct Machine<'a> {
     in_segment: bool,
     /// The scope of the block that has the segment. None in a group that a segment runs.
     segment_scope: Option<usize>,
-    pub in_when: bool,
+    /// Open `when` blocks.
+    pub whens: u32,
     /// Byte offsets of DRAM tensors that this segment has loaded.
     pub placed: HashMap<usize, Placed>,
     /// Jobs without `on` that each kind of unit has in this segment.
@@ -372,7 +379,7 @@ impl<'a> Machine<'a> {
             scopes: vec![HashMap::new()],
             in_segment: false,
             segment_scope: None,
-            in_when: false,
+            whens: 0,
             placed: HashMap::new(),
             turns: HashMap::new(),
             groups: HashMap::new(),
@@ -882,14 +889,24 @@ impl<'a> Machine<'a> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
-        let outer = std::mem::replace(&mut self.in_when, true);
+        let positions = self.channels.positions();
+        self.whens += 1;
         let result = self.inner(body);
-        self.in_when = outer;
+        self.whens -= 1;
         result?;
+        // The segments of the block must include its last channel.
+        if self
+            .kernel
+            .channels()
+            .contains_key(&self.kernel.segments().len())
+        {
+            self.kernel.next_segment();
+        }
         if self.kernel.segments().len() == first {
             return Err("a when needs one segment or more".into());
         }
         let word = word(self)?;
+        self.channels.run_if(&positions, &word)?;
         let word = self.word(&word, self.exchanges > exchanges)?;
         self.kernel.set_when(word, first);
         Ok(())
@@ -906,10 +923,10 @@ impl<'a> Machine<'a> {
         // If a core stops alone, the other cores wait for it without end.
         let flag = self.eval(flag)?.tensor()?;
         let run = self.word(&flag, self.exchanges > 0)?;
-        if self.kernel.repeat().is_some() || self.in_when {
+        if self.kernel.repeat().is_some() || self.whens > 0 {
             return Err("a kernel has only one repeat, and it is not in a when".into());
         }
-        if !self.kernel.channels().is_empty() {
+        if !self.kernel.channels().is_empty() && !self.channels.is_loop() {
             return Err("a kernel with channels cannot have a repeat".into());
         }
         self.kernel.set_repeat(Repeat { times, run });
