@@ -5,11 +5,11 @@ use super::kernel::{
     Pass, Read, Repeat, TensorId, VectorJob, View, When, Write,
 };
 use super::kernel::{OCM_START, POINTER_BYTES};
-use super::matmul::{FloatType, Format};
+use super::matmul::{Format, Group, ScaleType, Weights};
 use super::stream::Stream;
 use super::vector::{function_core, vector_core};
 use crate::asm::{
-    pointer_names, Code, Copy, Core, Module, Program, Statement, StreamCode, Symbol,
+    pointer_names, Code, Copy, Core, ElementType, Module, Program, Statement, StreamCode, Symbol,
     CORE_SHARED_MEMORY, LINE_BYTES,
 };
 use crate::isa::{AddType, EuId, Inst, SyncOp};
@@ -352,13 +352,11 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
     }
     let mode = match job.arrange {
         Arrange::Pack => dau::PACK,
-        Arrange::Transpose(format) => {
-            let swaps: &[u32] = match format {
-                Format::Group128 { .. } => &[0x1b1, 0x1a0],
-                Format::Nvfp4 { .. } => &[0x1c7, 0x1b3, 0x1a1, 0x190],
-                Format::S8 { .. } | Format::Group16 { .. } | Format::Bf16 { .. } => {
-                    return Err("products of this format do not transpose group scales".into())
-                }
+        Arrange::Transpose(element) => {
+            let swaps: &[u32] = match element {
+                ElementType::FP32 => &[0x1b1, 0x1a0],
+                ElementType::FP8_E4M3 => &[0x1c7, 0x1b3, 0x1a1, 0x190],
+                other => return Err(format!("a transpose of {other:?} is not known")),
             };
             for index in 0..dau::SWAPS {
                 let swap = swaps.get(index).map_or(0, |&swap| swap);
@@ -483,8 +481,8 @@ mod conv {
     /// Enables of the read ports: input and weights, and partial sums.
     pub const PORTS: u32 = 5;
     pub const SUMS_PORT: u32 = 2;
-    /// Writes FP32 and not BF16 data.
-    pub const FP32_OUTPUT: u32 = 0x0200_0000;
+    /// Loads the parameters of a product: the zero offsets and the scales.
+    pub const LOAD_PARAMS: u32 = 0x102;
     /// Position of the number of output blocks minus one in the mode.
     pub const OUTPUT_BLOCKS: u32 = 26;
     /// Pass bits: do not add to earlier sums, add the sums of the port, and do not scale.
@@ -501,115 +499,136 @@ mod conv {
     /// Always 1.0 as a 32-bit float.
     pub const REG_SCALE: u8 = 0x14;
 
-    /// Register fields that depend on the number format.
-    pub struct Fields {
-        pub load_shape: u32,
-        pub load_params: u32,
-        pub batch: u32,
-        pub compute: u32,
-        /// Compute field for partial sums.
-        pub partial: u32,
-        pub buffer: u32,
-        /// Input channels and output channels in one block.
-        pub input_block: u32,
-        pub output_block: u32,
-        pub weight_lut: [u32; 8],
+    /// Codes of number formats in the registers.
+    #[derive(Clone, Copy)]
+    pub struct Codes {
+        pub input: u32,
+        pub weights: u32,
+        /// Weights for each scale. With 0, an output has one scale.
+        pub group: u32,
+        pub scale: u32,
+        /// A bit that the type of the weights sets. Its function is not known.
+        pub multiply: u32,
+        pub results: u32,
+    }
+
+    /// Results of a product that writes partial sums.
+    pub const PARTIAL_RESULTS: u32 = 6;
+
+    impl Codes {
+        pub fn load_shape(&self) -> u32 {
+            self.weights << 20 | self.input << 25 | self.group << 28
+        }
+
+        pub fn load_params(&self) -> u32 {
+            LOAD_PARAMS | self.scale << 10
+        }
+
+        pub fn batch(&self) -> u32 {
+            self.group << 28
+        }
+
+        pub fn compute(&self, results: u32) -> u32 {
+            let types = self.input << 16 | self.weights << 19 | results << 24 | self.scale << 27;
+            types | self.multiply << 31
+        }
+
+        /// The value for positions outside of the input.
+        pub fn padding(&self) -> u32 {
+            match self.input {
+                0 => 0x80,
+                _ => 0,
+            }
+        }
     }
 }
 
-fn conv_fields(format: &Format) -> conv::Fields {
-    let result = |results| match results {
-        FloatType::Bf16 => 0,
-        FloatType::Fp32 => conv::FP32_OUTPUT,
+fn conv_codes(format: &Format) -> conv::Codes {
+    let (weights, group, scale, multiply) = match *format {
+        Format::S8 { .. } => (0, 0, 0, 1),
+        Format::Groups {
+            weights,
+            group,
+            scale,
+            ..
+        } => {
+            let (code, multiply) = match weights {
+                Weights::S4 => (0, 1),
+                Weights::Table(_) => (8, 1),
+                Weights::Fp8 => (4, 1),
+                Weights::Mxfp4 => (12, 0),
+                Weights::Mxfp8 => (15, 0),
+            };
+            let scale = match scale {
+                ScaleType::Fp32 => 0,
+                ScaleType::Bf16 => 2,
+                ScaleType::Fp8 => 3,
+                ScaleType::E8m0 => 5,
+            };
+            // The units have a scale for each 16 of these weights, but use the code of 32.
+            let group = match weights {
+                Weights::Mxfp8 => Group::Of32,
+                _ => group,
+            };
+            (code, group as u32, scale, multiply)
+        }
+        Format::Bf16 { .. } => (6, 0, 0, 0),
+        Format::Nvfp4 { .. } => (18, Group::Of16 as u32, 3, 1),
     };
-    match *format {
-        Format::S8 { .. } => conv::Fields {
-            load_shape: 0,
-            load_params: 0x102,
-            batch: 0,
-            compute: 0x8000_0000,
-            partial: 0x8600_0000,
-            buffer: 0x80,
-            input_block: 32,
-            output_block: 16,
-            weight_lut: [0; 8],
+    conv::Codes {
+        input: match format.input() {
+            ElementType::S8 => 0,
+            _ => 6,
         },
-        Format::Group128 { values, results } => conv::Fields {
-            load_shape: 0x4c80_0000,
-            load_params: 0x102,
-            batch: 0x4000_0000,
-            compute: 0x8446_0000 | result(results),
-            partial: 0x8646_0000,
-            buffer: 0,
-            input_block: 16,
-            output_block: 16,
-            weight_lut: values,
-        },
-        Format::Group16 { values, results } => conv::Fields {
-            load_shape: 0x1c80_0000,
-            load_params: 0xd02,
-            batch: 0x1000_0000,
-            compute: 0x9c46_0000 | result(results),
-            partial: 0x9e46_0000,
-            buffer: 0,
-            input_block: 16,
-            output_block: 16,
-            weight_lut: values,
-        },
-        Format::Bf16 { results } => conv::Fields {
-            load_shape: 0x0c60_0000,
-            load_params: 0x102,
-            batch: 0,
-            compute: 0x0436_0000 | result(results),
-            partial: 0x0636_0000,
-            buffer: 0,
-            input_block: 16,
-            output_block: 8,
-            weight_lut: [0; 8],
-        },
-        Format::Nvfp4 { results } => conv::Fields {
-            load_shape: 0x1d20_0000,
-            load_params: 0xd02,
-            batch: 0x1000_0000,
-            compute: 0x9c96_0000 | result(results),
-            partial: 0x9e96_0000,
-            buffer: 0,
-            input_block: 32,
-            output_block: 16,
-            weight_lut: [0; 8],
+        weights,
+        group,
+        scale,
+        multiply,
+        results: match format.output() {
+            ElementType::S8 => 0,
+            ElementType::FP32 => conv::PARTIAL_RESULTS,
+            _ => 4,
         },
     }
 }
 
 fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
-    let fields = conv_fields(&job.format);
-    let in_blocks = job.input_channels / fields.input_block;
-    let out_blocks = job.output_channels / fields.output_block;
+    let codes = conv_codes(&job.format);
+    let (input_block, output_block) = job.format.block();
+    let in_blocks = job.input_channels / input_block;
+    let out_blocks = job.output_channels / output_block;
+    let table = match job.format {
+        Format::Groups {
+            weights: Weights::Table(values),
+            ..
+        } => values,
+        _ => [0; 8],
+    };
     let batch = (job.batch - 1) << conv::BATCH;
     // The array computes a short batch again until its rows are full.
     let array_rows = job.batch.min(conv::ARRAY_ROWS).next_power_of_two();
     let repeat = (conv::ARRAY_ROWS / array_rows).ilog2();
     let mode =
         (repeat << conv::REPEAT) | ((out_blocks - 1) << conv::OUTPUT_BLOCKS) | (8 * in_blocks - 8);
-    let (pass, compute) = match job.pass {
-        Pass::Whole => (conv::NO_SUMS, fields.compute),
-        Pass::First => (conv::NO_SUMS | conv::PARTIAL, fields.partial),
-        Pass::Middle => (conv::PARTIAL, fields.partial),
-        Pass::Last { .. } => (conv::ADD_SUMS, fields.compute),
+    let (pass, results) = match job.pass {
+        Pass::Whole => (conv::NO_SUMS, codes.results),
+        Pass::First => (conv::NO_SUMS | conv::PARTIAL, conv::PARTIAL_RESULTS),
+        Pass::Middle => (conv::PARTIAL, conv::PARTIAL_RESULTS),
+        Pass::Last { .. } => (conv::ADD_SUMS, codes.results),
     };
     let rows = conv::BUFFER_BYTES / job.input.view.line_bytes;
-    let compute = compute | (bank << conv::COMPUTE_BANK);
+    let compute = codes.compute(results) | (bank << conv::COMPUTE_BANK);
 
     stream.set(
         conv_regs::LOAD_SHAPE,
-        fields.load_shape | ((out_blocks - 1) << 13) | (in_blocks - 1),
+        codes.load_shape() | ((out_blocks - 1) << 13) | (in_blocks - 1),
     );
     stream.set(
         conv_regs::LOAD_FLAGS,
         conv::LOAD_WEIGHTS | (bank << conv::LOAD_BANK),
     );
     stream.set(conv_regs::LOAD_BEATS_M1, job.weights.view.beats() - 1);
-    for (addr, value) in (conv_regs::WEIGHT_LUT0..).zip(fields.weight_lut) {
+    for (addr, value) in (conv_regs::WEIGHT_LUT0..).zip(table) {
         stream.set(addr, value);
     }
     stream.start(conv::START_LOAD);
@@ -617,7 +636,7 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     stream.wait_idle();
     stream.set(
         conv_regs::LOAD_FLAGS,
-        fields.load_params | (bank << conv::LOAD_BANK),
+        codes.load_params() | (bank << conv::LOAD_BANK),
     );
     stream.set(conv_regs::LOAD_BEATS_M1, job.params.view.beats() - 1);
     stream.start(conv::START_LOAD);
@@ -631,13 +650,13 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     }
     for (addr, value) in [
         (conv_regs::PORTS, ports),
-        (conv_regs::BATCH, fields.batch | batch),
+        (conv_regs::BATCH, codes.batch() | batch),
         (conv_regs::COMPUTE, compute),
         (conv_regs::MODE, mode),
         (conv_regs::PASS, pass | batch),
         (
             conv_regs::BUFFER,
-            (rows << conv::BUFFER_ROWS) | fields.buffer,
+            (rows << conv::BUFFER_ROWS) | codes.padding(),
         ),
         (conv::REG_SCALE, 1.0f32.to_bits()),
         (conv_regs::IN_BEATS_M1, job.input.view.beats() - 1),

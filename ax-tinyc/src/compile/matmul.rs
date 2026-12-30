@@ -36,22 +36,85 @@ pub enum Format {
     /// S8 activations and results, and S4 weights. The scale is the activation scale times the
     /// weight scale, divided by the output scale.
     S8 { scale: f32 },
-    /// BF16 activations, and an FP32 scale for each 128 weights of an output. A weight selects
-    /// one of 16 FP8 values. `DEFAULT_S4_LUT_FP8_E4M3` has the values of S4 weights.
-    Group128 {
-        values: [u32; 8],
-        results: FloatType,
-    },
-    /// The same weights, and an FP8 scale for each 16 weights of an output. The scales are in the
-    /// order of the CONV units: `[outputs / 128, inputs / 16, 128]`.
-    Group16 {
-        values: [u32; 8],
+    /// Weights with a scale for each group of weights of an output.
+    Groups {
+        weights: Weights,
+        group: Group,
+        scale: ScaleType,
+        order: ScaleOrder,
         results: FloatType,
     },
     /// BF16 activations, FP4 weights, and an FP8 scale for each 16 weights of an output.
     Nvfp4 { results: FloatType },
     /// BF16 activations and weights.
     Bf16 { results: FloatType },
+}
+
+/// Weights with group scales, and the activations that they are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weights {
+    /// BF16 activations. A weight selects one of 16 FP8 values. `DEFAULT_S4_LUT_FP8_E4M3` has the
+    /// values of S4 weights.
+    Table([u32; 8]),
+    /// S8 activations and S4 weights.
+    S4,
+    /// BF16 activations and FP4 weights. The scales are powers of two.
+    Mxfp4,
+    /// BF16 activations and FP8 weights.
+    Fp8,
+    /// The same, but the scales are powers of two.
+    Mxfp8,
+}
+
+/// Weights of an output that one scale is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Of16 = 1,
+    Of32,
+    Of64,
+    Of128,
+}
+
+impl Group {
+    pub fn inputs(self) -> u32 {
+        8 << self as u32
+    }
+
+    pub fn of(inputs: u32) -> Option<Self> {
+        [Self::Of16, Self::Of32, Self::Of64, Self::Of128]
+            .into_iter()
+            .find(|group| group.inputs() == inputs)
+    }
+}
+
+/// Type of a group scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleType {
+    Fp32,
+    Bf16,
+    Fp8,
+    /// Only an exponent, with a bias of 127.
+    E8m0,
+}
+
+impl ScaleType {
+    pub fn element(self) -> ElementType {
+        match self {
+            Self::Fp32 => ElementType::FP32,
+            Self::Bf16 => ElementType::BF16,
+            Self::Fp8 => ElementType::FP8_E4M3,
+            Self::E8m0 => ElementType::FP8_E8M0,
+        }
+    }
+}
+
+/// Order of the group scales in the scale argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleOrder {
+    /// `[outputs, groups]`. The kernel changes the order.
+    Outputs,
+    /// The order of the CONV units: `[outputs / 128, groups, 128]`.
+    Units,
 }
 
 /// Group scales of an output.
@@ -63,41 +126,133 @@ struct Scales {
 }
 
 impl Format {
-    fn input(&self) -> ElementType {
+    /// BF16 activations, weights from a table, and an FP32 scale for each 128 weights.
+    pub const fn group128(values: [u32; 8], results: FloatType) -> Self {
+        Self::Groups {
+            weights: Weights::Table(values),
+            group: Group::Of128,
+            scale: ScaleType::Fp32,
+            order: ScaleOrder::Outputs,
+            results,
+        }
+    }
+
+    /// The same weights, and an FP8 scale for each 16 weights.
+    pub const fn group16(values: [u32; 8], results: FloatType) -> Self {
+        Self::Groups {
+            weights: Weights::Table(values),
+            group: Group::Of16,
+            scale: ScaleType::Fp8,
+            order: ScaleOrder::Units,
+            results,
+        }
+    }
+
+    /// The format for a name such as `nvfp4`, `mxfp4`, `g16_fp32` or `s8_g128_fp8`. The scales have
+    /// the order of the CONV units, but not for `nvfp4`. `values` is for weights from a table.
+    pub fn named(name: &str, values: [u32; 8], results: FloatType) -> Option<Self> {
+        let (weights, group, scale) = match name {
+            "nvfp4" => return Some(Self::Nvfp4 { results }),
+            "g16" => return Some(Self::group16(values, results)),
+            "mxfp4" => (Weights::Mxfp4, Group::Of32, ScaleType::E8m0),
+            "mxfp8" => (Weights::Mxfp8, Group::Of16, ScaleType::E8m0),
+            _ => {
+                let (weights, groups) = match name.split_once('_')? {
+                    ("s8", groups) => (Weights::S4, groups),
+                    ("fp8", groups) => (Weights::Fp8, groups),
+                    _ => (Weights::Table(values), name),
+                };
+                let (group, scale) = groups.strip_prefix('g')?.split_once('_')?;
+                let scale = match scale {
+                    "fp32" => ScaleType::Fp32,
+                    "bf16" => ScaleType::Bf16,
+                    "fp8" => ScaleType::Fp8,
+                    _ => return None,
+                };
+                (weights, Group::of(group.parse().ok()?)?, scale)
+            }
+        };
+        let format = Self::Groups {
+            weights,
+            group,
+            scale,
+            order: ScaleOrder::Units,
+            results,
+        };
+        format.is_known().then_some(format)
+    }
+
+    /// The CONV units are known to calculate products with these scales.
+    fn is_known(&self) -> bool {
+        let Self::Groups {
+            weights,
+            group,
+            scale,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        let scales: &[ScaleType] = match (weights, group) {
+            (Weights::Table(_), Group::Of16) => &[ScaleType::Fp32, ScaleType::Bf16, ScaleType::Fp8],
+            (Weights::Table(_) | Weights::S4, Group::Of128) | (Weights::Fp8, Group::Of32) => {
+                &[ScaleType::Fp32, ScaleType::Fp8]
+            }
+            (Weights::Table(_), Group::Of32) | (Weights::S4, Group::Of32 | Group::Of64) => {
+                &[ScaleType::Fp8]
+            }
+            (Weights::Fp8, Group::Of128) => &[ScaleType::Fp32],
+            (Weights::Mxfp4, Group::Of32) | (Weights::Mxfp8, Group::Of16) => &[ScaleType::E8m0],
+            _ => &[],
+        };
+        scales.contains(scale)
+    }
+
+    pub(super) fn input(&self) -> ElementType {
         match self {
-            Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { .. }
-            | Self::Group16 { .. }
-            | Self::Nvfp4 { .. }
-            | Self::Bf16 { .. } => ElementType::BF16,
+            Self::S8 { .. }
+            | Self::Groups {
+                weights: Weights::S4,
+                ..
+            } => ElementType::S8,
+            Self::Groups { .. } | Self::Nvfp4 { .. } | Self::Bf16 { .. } => ElementType::BF16,
         }
     }
 
     pub(super) fn output(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { results, .. }
-            | Self::Group16 { results, .. }
-            | Self::Nvfp4 { results }
-            | Self::Bf16 { results } => match results {
-                FloatType::Bf16 => ElementType::BF16,
-                FloatType::Fp32 => ElementType::FP32,
-            },
+            Self::Groups { results, .. } | Self::Nvfp4 { results } | Self::Bf16 { results } => {
+                match results {
+                    FloatType::Bf16 => ElementType::BF16,
+                    FloatType::Fp32 => ElementType::FP32,
+                }
+            }
         }
     }
 
     fn scales(&self) -> Option<Scales> {
         let (element, group) = match self {
             Self::S8 { .. } | Self::Bf16 { .. } => return None,
-            Self::Group128 { .. } => (ElementType::FP32, 128),
-            Self::Group16 { .. } | Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, 16),
+            Self::Groups { group, scale, .. } => (scale.element(), group.inputs()),
+            Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, Group::Of16.inputs()),
         };
         Some(Scales { element, group })
     }
 
+    /// The input channels of a product are a multiple of this: full weight lines and full groups.
+    pub(super) fn input_step(&self) -> u32 {
+        let line = self.line_inputs();
+        self.scales().map_or(line, |scales| line.max(scales.group))
+    }
+
     /// The scale argument has a row for each output, and not the order of the CONV units.
     fn transposes_scales(&self) -> bool {
-        matches!(self, Self::Group128 { .. } | Self::Nvfp4 { .. })
+        match self {
+            Self::S8 { .. } | Self::Bf16 { .. } => false,
+            Self::Groups { order, .. } => *order == ScaleOrder::Outputs,
+            Self::Nvfp4 { .. } => true,
+        }
     }
 
     /// Bytes of the scales for `inputs` channels of one output, in the parameters of a product.
@@ -106,6 +261,55 @@ impl Format {
             Some(scales) => MatMul::scale_row_bytes(scales, inputs),
             None => size_of::<f32>() as u32,
         }
+    }
+
+    /// Input channels of one weight line.
+    pub(super) fn line_inputs(&self) -> u32 {
+        let bits = match self {
+            Self::Groups {
+                weights: Weights::Fp8 | Weights::Mxfp8,
+                ..
+            } => 8,
+            Self::Bf16 { .. } => 16,
+            Self::S8 { .. } | Self::Groups { .. } | Self::Nvfp4 { .. } => 4,
+        };
+        BEAT_BYTES * 8 / bits
+    }
+
+    /// Input channels and output channels in one block of the array.
+    pub(super) fn block(&self) -> (u32, u32) {
+        match self {
+            Self::S8 { .. }
+            | Self::Nvfp4 { .. }
+            | Self::Groups {
+                weights: Weights::S4 | Weights::Mxfp4,
+                ..
+            } => (32, 16),
+            // For a table, the unit keeps the FP8 value of each weight.
+            Self::Groups {
+                weights: Weights::Table(_) | Weights::Fp8 | Weights::Mxfp8,
+                ..
+            } => (16, 16),
+            Self::Bf16 { .. } => (16, 8),
+        }
+    }
+
+    /// Input channels that one CONV bank holds the weights and the parameters of, for
+    /// `JOB_OUTPUTS` outputs.
+    pub(super) fn bank_inputs(&self) -> u32 {
+        /// Pairs of an input block and an output block that one half of the weight memory holds. A
+        /// product can use both halves only if the unit has no other product.
+        const BANK_BLOCKS: u32 = 384;
+        /// Size of the parameter buffer: the offsets and the scales.
+        const PARAMS_BUFFER_BYTES: u32 = 16 << 10;
+        let (inputs, outputs) = self.block();
+        let weights = BANK_BLOCKS * outputs / JOB_OUTPUTS * inputs;
+        if self.scales().is_none() {
+            return weights;
+        }
+        let step = self.input_step();
+        let scale_bytes = PARAMS_BUFFER_BYTES / JOB_OUTPUTS - size_of::<f32>() as u32;
+        weights.min(scale_bytes / self.scale_bytes(step) * step)
     }
 }
 
@@ -130,9 +334,7 @@ pub struct MatMul {
 pub(super) const JOB_OUTPUTS: u32 = 128;
 /// Output channels that one store writes: the results of two CONV units.
 const TILE_OUTPUTS: u32 = 2 * JOB_OUTPUTS;
-/// Input channels that one CONV weight bank holds.
-const BANK_INPUTS: u32 = 1536;
-/// Input channels of one weight line.
+/// Input channels of one line of 4-bit weights.
 pub(super) const LINE_INPUTS: u32 = 64;
 /// The CONV registers are known for passes of this many input channels or more.
 pub(super) const MIN_PASS_INPUTS: u32 = 512;
@@ -239,9 +441,14 @@ impl MatMul {
                 self.cores
             ));
         }
+        if self.format.line_inputs() != LINE_INPUTS {
+            return Err("a matmul needs 4-bit weights".into());
+        }
+        if !self.format.is_known() {
+            return Err("the CONV units are not known to support these scales".into());
+        }
         if self.has_scales() {
-            let group = self.format.scales().map_or(0, |scales| scales.group);
-            let step = group.max(LINE_INPUTS);
+            let step = self.format.input_step();
             if self.inputs == 0 || !self.inputs.is_multiple_of(step) {
                 return Err(format!("inputs must be a multiple of {step}"));
             }
@@ -256,6 +463,17 @@ impl MatMul {
         }
         if self.batch == 0 {
             return Err("batch must be 1 or more".into());
+        }
+        if let Format::Groups {
+            group,
+            scale,
+            order: ScaleOrder::Outputs,
+            ..
+        } = self.format
+        {
+            if (group, scale) != (Group::Of128, ScaleType::Fp32) {
+                return Err("scales of this type must be in the order of the CONV units".into());
+            }
         }
         if let Format::S8 { scale } = self.format {
             if !scale.is_finite() || scale <= 0.0 {
@@ -382,7 +600,7 @@ impl MatMul {
         if self.has_scales() {
             let most = match self.format.transposes_scales() {
                 true => GROUP_PASS_INPUTS,
-                false => BANK_INPUTS,
+                false => self.format.bank_inputs(),
             };
             let starts = (0..self.inputs).step_by(most as usize);
             return starts
@@ -393,7 +611,7 @@ impl MatMul {
         let mut start = 0;
         while start < self.inputs {
             let left = self.inputs - start;
-            let mut width = left.min(BANK_INPUTS);
+            let mut width = left.min(self.format.bank_inputs());
             // Leave sufficient channels for the last pass.
             if left > width && left - width < MIN_PASS_INPUTS {
                 width = left - MIN_PASS_INPUTS;
@@ -489,10 +707,7 @@ impl MatMul {
                 let params = Self::params(scale);
                 Some(load_constant(kernel, constants, constants_at, &params)?)
             }
-            Format::Group128 { .. }
-            | Format::Group16 { .. }
-            | Format::Nvfp4 { .. }
-            | Format::Bf16 { .. } => None,
+            Format::Groups { .. } | Format::Nvfp4 { .. } | Format::Bf16 { .. } => None,
         };
         let weights = place(kernel, SDMA_UNITS[0], places.weights)?;
         let scales = match places.scales {
@@ -582,7 +797,7 @@ impl MatMul {
                         view: weight_order(
                             bank.weights.address + start / 2,
                             self.weight_row_bytes(),
-                            width,
+                            width / LINE_INPUTS,
                         ),
                     },
                     params,
@@ -786,7 +1001,7 @@ impl MatMul {
                     },
                 ],
             };
-            arrange(Arrange::Transpose(self.format), data, (to, transposed));
+            arrange(Arrange::Transpose(scales.element), data, (to, transposed));
             let data = (to, View::line(to.address, used));
             arrange(Arrange::AddZeros, data, params);
         }
@@ -904,7 +1119,7 @@ impl MatMul {
 
 /// The array takes one line of input channels for 16 output channels at a time. `row` is the
 /// distance between output channels in bytes.
-pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
+pub(super) fn weight_order(address: u32, row: u32, lines: u32) -> View {
     const GROUP: u32 = 16;
     const LINE: u32 = BEAT_BYTES;
     View {
@@ -917,7 +1132,7 @@ pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
             },
             Loop {
                 stride: LINE,
-                count: inputs / LINE_INPUTS,
+                count: lines,
             },
             Loop {
                 stride: row * GROUP,
@@ -928,13 +1143,12 @@ pub(super) fn weight_order(address: u32, row: u32, inputs: u32) -> View {
 }
 
 /// The order for BF16 weights: 8 output channels at a time.
-pub(super) fn wide_weight_order(address: u32, row: u32, inputs: u32) -> View {
+pub(super) fn wide_weight_order(address: u32, row: u32, lines: u32) -> View {
     const GROUP: u32 = 8;
-    let line_inputs = BEAT_BYTES / size_of::<u16>() as u32;
     let level = |stride, count| Loop { stride, count };
     let mut loops = vec![
         level(row, GROUP),
-        level(BEAT_BYTES, inputs / line_inputs),
+        level(BEAT_BYTES, lines),
         level(row * GROUP, JOB_OUTPUTS / GROUP),
     ];
     // The unit does not permit an outer loop after a loop with one iteration.
