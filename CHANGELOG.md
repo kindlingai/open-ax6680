@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.1](https://github.com/kindlingai/open-ax8860/compare/v0.6.0...v0.6.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* start each program at a full line ([#59](https://github.com/kindlingai/open-ax8860/issues/59)) ([82c42d5](https://github.com/kindlingai/open-ax8860/commit/82c42d55034afef1ad049bd1039d5108402ec817))
+* write NeuLink kernels that the driver accepts ([#57](https://github.com/kindlingai/open-ax8860/issues/57)) ([e381be7](https://github.com/kindlingai/open-ax8860/commit/e381be7c38cdf3179f53fe08854f03c2d2a0cc7d))
+
 ## [0.6.0](https://github.com/kindlingai/open-ax8860/compare/v0.5.0...v0.6.0) (2026-12-30)
 
 
