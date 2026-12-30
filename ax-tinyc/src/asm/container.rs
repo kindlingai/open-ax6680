@@ -159,7 +159,7 @@ fn link_table(fbb: &mut FlatBufferBuilder, module: &Module, link: &LinkCode) -> 
     }
     let regions = tables(fbb, &regions);
     let mut info = Vec::new();
-    for unused in 0..3 {
+    for unused in 0..2 {
         info.push((unused, tables(fbb, &[])));
     }
     info.push((3, regions));
@@ -169,7 +169,7 @@ fn link_table(fbb: &mut FlatBufferBuilder, module: &Module, link: &LinkCode) -> 
     let mut programs = Vec::new();
     for &(channel, offset, bytes) in &link.programs {
         let fields = [
-            (0, Field::U8(channel)),
+            (0, Field::U32(u32::from(channel))),
             (1, Field::U32(bytes)),
             (2, Field::U32(offset)),
         ];
