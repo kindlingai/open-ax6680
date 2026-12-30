@@ -22,17 +22,32 @@ pub enum Place {
     Constant(usize),
     /// Data in DRAM. Its pointer is in a tensor, at this OCM address.
     At(TensorId, u32),
-    /// Rows of an input or output that a list in OCM selects.
+    /// Rows of data in DRAM that a list in OCM selects.
     Selected(Selection),
     Ocm(TensorId),
+}
+
+/// The DRAM tensor of a selection. The values are the same as in `Place`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsOf {
+    Dram(usize),
+    At(TensorId, u32),
+}
+
+impl RowsOf {
+    pub fn place(self) -> Place {
+        match self {
+            Self::Dram(argument) => Place::Dram(argument),
+            Self::At(tensor, pointer_at) => Place::At(tensor, pointer_at),
+        }
+    }
 }
 
 /// The first dimension of the slice is the list of `order`. Its stride is from one row of the
 /// DRAM tensor to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
-    /// Index of the input or output.
-    pub argument: usize,
+    pub rows_of: RowsOf,
     pub order: TensorId,
     pub order_at: u32,
     pub count: u32,
@@ -125,8 +140,10 @@ impl Slice {
 
     /// The rows of this DRAM tensor with the numbers in `order`. The first dimension has them.
     pub fn select(mut self, order: &Slice, total: u32) -> Result<Self, String> {
-        let Place::Dram(argument) = self.place else {
-            return Err("a list can select rows only from an input or output".into());
+        let rows_of = match self.place {
+            Place::Dram(argument) => RowsOf::Dram(argument),
+            Place::At(tensor, pointer_at) => RowsOf::At(tensor, pointer_at),
+            _ => return Err("a list can select rows only from data in DRAM".into()),
         };
         let list = order.line()?;
         if order.element != S32 || !list.address.is_multiple_of(BEAT_BYTES) {
@@ -136,7 +153,7 @@ impl Slice {
             return Err("the number of selected rows must be a multiple of 8".into());
         }
         let selection = Selection {
-            argument,
+            rows_of,
             order: order.ocm()?,
             order_at: list.address,
             count: order.elements(),
@@ -153,6 +170,18 @@ impl Slice {
             ));
         }
         Ok(self)
+    }
+
+    /// The slice, with the place of the DRAM tensor that it selects rows of.
+    pub fn whole(&self) -> Self {
+        let place = match self.place {
+            Place::Selected(selection) => selection.rows_of.place(),
+            other => other,
+        };
+        Self {
+            place,
+            ..self.clone()
+        }
     }
 
     /// The address of row 0, the bytes of a row, and the bytes from one row to the next.

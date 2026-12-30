@@ -258,9 +258,8 @@ impl Machine<'_> {
         keep: bool,
     ) -> Result<Slice> {
         let module = self.module.ok_or("a load must be in a segment")?;
-        let argument = match from.place {
+        let argument = match from.whole().place {
             Place::Dram(argument) => Some(argument),
-            Place::Selected(selection) => Some(selection.argument),
             Place::At(..) => None,
             Place::Constant(index) => {
                 let whole = self.constant_type(index);
@@ -278,7 +277,7 @@ impl Machine<'_> {
                 });
             }
             Place::OnChip(..) => return Err("only a channel can use another chip".into()),
-            Place::Ocm(_) => return Err("the data is in OCM already".into()),
+            Place::Selected(_) | Place::Ocm(_) => return Err("the data is in OCM already".into()),
         };
         let is_output = argument.is_some_and(|a| a >= module.inputs.len());
         if argument.is_some_and(|a| self.stored.contains(&a)) {
@@ -315,9 +314,8 @@ impl Machine<'_> {
 
     fn store(&mut self, call: &Call, from: &Slice, target: Slice) -> Result<Slice> {
         let module = self.module.ok_or("a store must be in a segment")?;
-        let argument = match target.place {
+        let argument = match target.whole().place {
             Place::Dram(argument) if argument >= module.inputs.len() => Some(argument),
-            Place::Selected(s) if s.argument >= module.inputs.len() => Some(s.argument),
             Place::At(..) => None,
             _ => return Err("the target of a store must be a part of an output".into()),
         };
@@ -342,7 +340,7 @@ impl Machine<'_> {
     }
 
     fn selected_rows(&mut self, slice: &Slice, selection: Selection) -> Result<SelectedRows> {
-        let placed = self.placed(selection.argument)?;
+        let (base, offset) = self.dram_address(&slice.whole())?;
         let (first, row_bytes, stride) = slice.selected_row()?;
         let order = View {
             address: selection.order_at,
@@ -354,8 +352,8 @@ impl Machine<'_> {
                 tensor: selection.order,
                 view: order,
             },
-            base: placed.address(),
-            offset: placed.offset.id,
+            base,
+            offset,
             first,
             row_bytes,
             stride,

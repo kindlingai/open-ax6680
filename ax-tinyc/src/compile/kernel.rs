@@ -243,7 +243,7 @@ pub struct ArrangeJob {
 pub struct SelectedRows {
     pub order: Read,
     pub base: DramAddress,
-    /// The tensor that holds the loaded byte offset of `base`.
+    /// The tensor that `base` depends on.
     pub offset: TensorId,
     /// Address of row 0. It adds to `base`.
     pub first: u32,

@@ -341,11 +341,14 @@ const DOUBLE: &str = "kernel double
 param n_cores = 4 in [1, 4]
 cores n_cores
 output y bf16[4, 64]
+# The rows of each core, if there are 4 cores or 1 core.
+const lists = sdma.words(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 2, 3, 0, 1, 2, 3)
 segment {
     let own = core * (4 / cores)..+4 / cores
-    a = load y[own, :]
+    all = load lists
+    a = load y[all[core * 8 + (cores == 1) * 32..+8], :]
     b = teng.add(a, a)
-    y[own, :] = store b
+    y[own, :] = store b[..4 / cores, :]
 }
 ";
 
