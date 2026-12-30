@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.3.0](https://github.com/kindlingai/open-ax8860/compare/v0.2.2...v0.3.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* the elements of a command of qwen4_resident.axk have new positions. Use `Source::commands` or `ax-tinyc commands` to find them.
+* the elements of a command of qwen4_resident.axk have new positions. Use `Source::commands` or `ax-tinyc commands` to find them.
+* the elements of a command of qwen4_resident.axk have new positions. Use `Source::commands` or `ax-tinyc commands` to find them.
+* the elements of a command of qwen4_resident.axk have new positions. Use `Source::commands` or `ax-tinyc commands` to find them.
+* the elements of a command of qwen4_resident.axk have new positions. Use `Source::commands` or `ax-tinyc commands` to find them.
+
+### Features
+
+* add products of bf16 weights and a kernel for recurrent state ([#37](https://github.com/kindlingai/open-ax8860/issues/37)) ([66dcf2a](https://github.com/kindlingai/open-ax8860/commit/66dcf2a6b289d06d00f18846a993ac8e4a0de5bc))
+* add resident blocks that run ordinary kernels on command ([#36](https://github.com/kindlingai/open-ax8860/issues/36)) ([28bd8d7](https://github.com/kindlingai/open-ax8860/commit/28bd8d77141c781c530658d94091bbdb3c484060))
+* add teng.lookup to the kernel language ([#46](https://github.com/kindlingai/open-ax8860/issues/46)) ([f230d4b](https://github.com/kindlingai/open-ax8860/commit/f230d4b0f78326fea79f3bb10ff050db6d458963))
+* add the convolution of linear attention and chains of commands ([#41](https://github.com/kindlingai/open-ax8860/issues/41)) ([bae593c](https://github.com/kindlingai/open-ax8860/commit/bae593c5c55294de1d7f829dfdddde11e005f9ea))
+* calculate full attention on the NPU ([#43](https://github.com/kindlingai/open-ax8860/issues/43)) ([06f8a40](https://github.com/kindlingai/open-ax8860/commit/06f8a4057397b0c2de0c305da3f8af9afe2b0e3b))
+* do the hyper-connection step and the gated block in the resident kernel ([#35](https://github.com/kindlingai/open-ax8860/issues/35)) ([df54275](https://github.com/kindlingai/open-ax8860/commit/df5427503443a8b269cb73c29a7f9e15a2851054))
+* run more than 8 rows and more than 127 experts ([#39](https://github.com/kindlingai/open-ax8860/issues/39)) ([edb79bf](https://github.com/kindlingai/open-ax8860/commit/edb79bf73ecbc8c307cbeab68652e1722fcd1b56))
+* solve linear attention for a batch of rows on the NPU ([#42](https://github.com/kindlingai/open-ax8860/issues/42)) ([2c685dd](https://github.com/kindlingai/open-ax8860/commit/2c685dde701aa3d7f244a67a969970915959bc5e))
+* **tinyc:** calculate 8 rows in the resident Qwen4 kernel ([#31](https://github.com/kindlingai/open-ax8860/issues/31)) ([1a6af7a](https://github.com/kindlingai/open-ax8860/commit/1a6af7aba1ca30ba4ac4653f31d34b638a91c0e9))
+* **tinyc:** let a when be in another when ([#32](https://github.com/kindlingai/open-ax8860/issues/32)) ([ae81b5f](https://github.com/kindlingai/open-ax8860/commit/ae81b5f1ff1aae1b0d65ebfa2a92e0385554575b))
+
+
+### Bug Fixes
+
+* stop kernels from hanging in nested blocks and with many arguments ([#40](https://github.com/kindlingai/open-ax8860/issues/40)) ([9e608a6](https://github.com/kindlingai/open-ax8860/commit/9e608a65bcfaf0839a7ef015a136cc7a81f7cd26))
+
+
+### Performance
+
+* add the results of experts on the chip ([#38](https://github.com/kindlingai/open-ax8860/issues/38)) ([82da445](https://github.com/kindlingai/open-ax8860/commit/82da445b59f32afeced0fcdd55318562e619e41c))
+* **tinyc:** do not write unit registers that have no effect ([#34](https://github.com/kindlingai/open-ax8860/issues/34)) ([b8c9357](https://github.com/kindlingai/open-ax8860/commit/b8c9357b2a79889fa8149fa1ffb0dbc579e19ebc))
+* use fewer segments for the experts ([#45](https://github.com/kindlingai/open-ax8860/issues/45)) ([ad80ed3](https://github.com/kindlingai/open-ax8860/commit/ad80ed3ad56ff144a2bf63deeda104e319114216))
+* use wider passes and larger attention segments ([#44](https://github.com/kindlingai/open-ax8860/issues/44)) ([ecf4bc0](https://github.com/kindlingai/open-ax8860/commit/ecf4bc077b8954be05f1ec47f4d64766e16a25fc))
+
 ## [0.2.2](https://github.com/kindlingai/open-ax8860/compare/v0.2.1...v0.2.2) (2026-12-29)
 
 
