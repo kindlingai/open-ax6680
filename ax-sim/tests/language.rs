@@ -326,3 +326,20 @@ fn a_list_of_rows_must_be_in_ocm_and_have_full_beats() {
         assert!(result.contains(error), "{line}: {result}");
     }
 }
+
+/// The microcode of the transfers can use the space that the compute microcode does not need.
+#[test]
+fn a_segment_can_have_many_transfers() {
+    let build = |bytes: &str| {
+        let source = format!(
+            "kernel k\nprogram_bytes {bytes}\ninput x bf16[4096, 64]\noutput y bf16[4096, 64]\n\
+             segment {{\n for i in 0..512 {{\n  a = load x[8 * i..+3, :]\n  \
+             b = teng.add(a, a)\n  y[8 * i..+3, :] = store b\n }}\n}}"
+        );
+        let module = Source::parse(&source)?.module(&[])?;
+        write_axmodel(&module).map(|_| ())
+    };
+    build("400 * 1024").expect("more than the default space");
+    let error = build("1024").expect_err("no space for the microcode");
+    assert!(error.contains("program_bytes sets the size"), "{error}");
+}
