@@ -1,0 +1,77 @@
+//! A kernel in the numeric simulator, with memory for each of its tensors.
+use ax_sim::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+use ax_tinyc::asm::{write_axmodel, Module};
+
+pub struct Simulator {
+    memory: Memory,
+    kernel: Kernel,
+    arguments: Vec<u64>,
+}
+
+impl Simulator {
+    pub fn new(module: &Module) -> Self {
+        let axmodel = write_axmodel(module).expect("a kernel");
+        let kernel = Kernel::from_axmodel(&axmodel).expect("an image");
+        let memory = Memory::new();
+        let regions = kernel.inputs().iter().chain(kernel.outputs());
+        let block = |bytes| memory.alloc(bytes, ADDRESS_UNIT, false).expect("memory").0;
+        let arguments = regions.map(|region| block(region.bytes)).collect();
+        Self {
+            memory,
+            kernel,
+            arguments,
+        }
+    }
+
+    pub fn alloc(&mut self, bytes: u64) -> u64 {
+        let block = self.memory.alloc(bytes, ADDRESS_UNIT, false);
+        block.expect("memory").0
+    }
+
+    pub fn write(&mut self, address: u64, data: &[u8]) {
+        self.memory.write(address, data).expect("a buffer");
+    }
+
+    pub fn read(&self, address: u64, bytes: usize) -> Vec<u8> {
+        let mut out = vec![0; bytes];
+        self.memory.read(address, &mut out).expect("a buffer");
+        out
+    }
+
+    /// The address and the size of a tensor.
+    fn tensor(&self, name: &str) -> (u64, usize) {
+        let mut regions = self.kernel.inputs().iter().chain(self.kernel.outputs());
+        let index = regions.position(|region| region.name == name);
+        let index = index.expect(name);
+        let regions = self.kernel.inputs().iter().chain(self.kernel.outputs());
+        let sizes: Vec<_> = regions.map(|region| region.bytes as usize).collect();
+        (self.arguments[index], sizes[index])
+    }
+
+    pub fn set(&mut self, name: &str, data: &[u8]) {
+        let (address, bytes) = self.tensor(name);
+        assert_eq!(bytes, data.len(), "{name}");
+        self.write(address, data);
+    }
+
+    pub fn fp32(&self, name: &str) -> Vec<f32> {
+        let (address, bytes) = self.tensor(name);
+        let data = self.read(address, bytes);
+        let words = data.chunks_exact(4);
+        words
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    pub fn run(&mut self) {
+        Chip::default()
+            .run(&self.kernel, &self.arguments, &mut self.memory)
+            .expect("a run");
+    }
+}
+
+/// The values must be exact in bf16.
+pub fn bf16(values: &[f32]) -> Vec<u8> {
+    let bytes = values.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+    bytes.collect()
+}

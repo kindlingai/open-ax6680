@@ -9,7 +9,6 @@ use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
 use crate::compile::schedule::schedule;
 use crate::isa::EuId;
-use crate::kernels::LIBRARY;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -92,13 +91,9 @@ pub(super) struct Header {
 }
 
 impl Source {
-    /// Parse a kernel. It can include only the files in `kernels::LIBRARY`.
+    /// Parse a kernel that does not use other files.
     pub fn parse(source: &str) -> Result<Self> {
-        Self::with_files(source, &|name| {
-            let file = LIBRARY.iter().find(|(file, _)| *file == name);
-            let (_, text) = file.ok_or_else(|| format!("no file has the name {name}"))?;
-            Ok(text.to_string())
-        })
+        Self::with_files(source, &|name| Err(format!("no file has the name {name}")))
     }
 
     /// Read a kernel. The files that it includes are in the same directory.
@@ -110,7 +105,8 @@ impl Source {
         Self::with_files(&read(path)?, &|name| read(&directory.join(name)))
     }
 
-    fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
+    /// Parse a kernel. `read` gives the text of each file that the kernel includes or runs.
+    pub fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
         let (name, statements) = parse(source, true)?;
         let mut files = Files::new();
         for (name, text) in FILES {

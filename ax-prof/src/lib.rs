@@ -4,7 +4,7 @@
 pub mod svg;
 
 use ax_tinyc::{
-    axmodel::{core_programs, extract_weight_lut_writes, find_core_streams},
+    axmodel::{core_programs, find_core_streams},
     isa::Opcode,
 };
 use std::collections::BTreeMap;
@@ -121,8 +121,8 @@ pub fn parse_top_detail(input: &str) -> Vec<TaskSample> {
         let Ok(queue) = cols[5].parse::<u32>() else {
             continue;
         };
-        // MaixStation truncates the 21-char model-name column flush against status
-        // (e.g. "dec_loop40_longctx_vaCOMPLETED") with no whitespace separator.
+        // The driver truncates the 21-char model-name column flush against status
+        // (e.g. "kernel_with_long_nameCOMPLETED") with no whitespace separator.
         let (model_name, status, fin_idx) = if cols.len() >= 10 {
             (cols[6].to_string(), cols[7].to_string(), 8)
         } else {
@@ -204,10 +204,13 @@ pub fn summarize_profile(samples: &[TaskSample]) -> ProfileSummary {
 
     let mut kernels = Vec::with_capacity(groups.len());
     for (name, items) in groups {
-        let running_ms = Stats::from_values(items.iter().map(|s| s.running_ns as f64 / 1e6).collect());
+        let running_ms =
+            Stats::from_values(items.iter().map(|s| s.running_ns as f64 / 1e6).collect());
         let waiting_us = Stats::from_values(items.iter().map(|s| s.waiting_us as f64).collect());
-        let prepare_us = Stats::from_values(items.iter().map(|s| s.prepare_ns as f64 / 1e3).collect());
-        let finish_us = Stats::from_values(items.iter().map(|s| s.finish_ns as f64 / 1e3).collect());
+        let prepare_us =
+            Stats::from_values(items.iter().map(|s| s.prepare_ns as f64 / 1e3).collect());
+        let finish_us =
+            Stats::from_values(items.iter().map(|s| s.finish_ns as f64 / 1e3).collect());
         let task_gap_us = Stats::from_values(items.iter().map(|s| s.task_gap_us).collect());
         kernels.push(KernelSummary {
             model_name: name.to_string(),
@@ -337,7 +340,6 @@ pub struct CoreIsaSummary {
     pub core_index: usize,
     pub compressed_bytes: usize,
     pub decompressed_bytes: usize,
-    pub lut_sites: usize,
     pub hist: IsaHistogram,
 }
 
@@ -348,23 +350,15 @@ pub struct ModelIsaSummary {
     pub totals: IsaHistogram,
     pub total_compressed_bytes: usize,
     pub total_decompressed_bytes: usize,
-    pub total_lut_sites: usize,
 }
 
 /// Disassemble and summarize all `NPUCoreInfo` microcode streams inside an `.axmodel`.
 pub fn summarize_axmodel(axmodel: &[u8]) -> Result<ModelIsaSummary, String> {
     let cores = find_core_streams(axmodel)?;
-    let lut_writes = extract_weight_lut_writes(axmodel)?;
-    let mut lut_counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for (ci, sites) in lut_writes {
-        lut_counts.insert(ci, sites.len());
-    }
-
     let mut core_summaries = Vec::with_capacity(cores.len());
     let mut totals = IsaHistogram::default();
     let mut total_compressed_bytes = 0usize;
     let mut total_decompressed_bytes = 0usize;
-    let mut total_lut_sites = 0usize;
 
     for core in cores {
         let mut hist = IsaHistogram::default();
@@ -379,16 +373,13 @@ pub fn summarize_axmodel(axmodel: &[u8]) -> Result<ModelIsaSummary, String> {
                 }
             }
         }
-        let lut_sites = lut_counts.get(&core.core_index).copied().unwrap_or(0);
         totals.add_assign(&hist);
         total_compressed_bytes += compressed_bytes;
         total_decompressed_bytes += decompressed_bytes;
-        total_lut_sites += lut_sites;
         core_summaries.push(CoreIsaSummary {
             core_index: core.core_index,
             compressed_bytes,
             decompressed_bytes,
-            lut_sites,
             hist,
         });
     }
@@ -398,7 +389,6 @@ pub fn summarize_axmodel(axmodel: &[u8]) -> Result<ModelIsaSummary, String> {
         totals,
         total_compressed_bytes,
         total_decompressed_bytes,
-        total_lut_sites,
     })
 }
 
@@ -443,26 +433,24 @@ pub fn format_isa_report(isa: &ModelIsaSummary) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "axmodel ISA: {} core(s), comp={} B, decomp={} B, weight_lut sites={}",
+        "axmodel ISA: {} core(s), comp={} B, decomp={} B",
         isa.cores.len(),
         isa.total_compressed_bytes,
-        isa.total_decompressed_bytes,
-        isa.total_lut_sites
+        isa.total_decompressed_bytes
     );
     let _ = writeln!(
         out,
-        "{:<6} {:>7} {:>7} {:>4} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
-        "core", "comp_B", "dec_B", "lut", "CONV", "TENG", "SDMA", "WAIT", "BARR", "NOP", "UNK", "TOTAL"
+        "{:<6} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
+        "core", "comp_B", "dec_B", "CONV", "TENG", "SDMA", "WAIT", "BARR", "NOP", "UNK", "TOTAL"
     );
     for c in &isa.cores {
         let h = &c.hist;
         let _ = writeln!(
             out,
-            "{:<6} {:>7} {:>7} {:>4} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
+            "{:<6} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
             format!("c{}", c.core_index),
             c.compressed_bytes,
             c.decompressed_bytes,
-            c.lut_sites,
             h.conv,
             h.teng,
             h.sdma,
@@ -476,11 +464,10 @@ pub fn format_isa_report(isa: &ModelIsaSummary) -> String {
     let t = &isa.totals;
     let _ = writeln!(
         out,
-        "{:<6} {:>7} {:>7} {:>4} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
+        "{:<6} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>5} {:>7}",
         "total",
         isa.total_compressed_bytes,
         isa.total_decompressed_bytes,
-        isa.total_lut_sites,
         t.conv,
         t.teng,
         t.sdma,
@@ -541,9 +528,9 @@ mod tests {
 
     const SAMPLE_TOP_DETAIL: &str = "\
 task_id start-time(us) waiting-time(us) prepare-time(ns) running-time(ns) queue model-name/handle status finish-time(ns) task-gap(us)
-51576832  2173795499  47  42750  17644125  0  dec_loop40_longctx_va  COMPLETED  25791  2088.750
-51577856  2173813381  25  29084   2442833  0  dec_head_value/7       COMPLETED  37708   181.209
-51577857  2173816000  21  28000   2500000  0  dec_head_value/7       COMPLETED  35000   175.000
+51576832  2173795499  47  42750  17644125  0  kernel_with_long_name  COMPLETED  25791  2088.750
+51577856  2173813381  25  29084   2442833  0  short_kernel/7       COMPLETED  37708   181.209
+51577857  2173816000  21  28000   2500000  0  short_kernel/7       COMPLETED  35000   175.000
 ";
 
     #[test]
@@ -553,10 +540,10 @@ task_id start-time(us) waiting-time(us) prepare-time(ns) running-time(ns) queue 
         let prof = summarize_profile(&samples);
         assert_eq!(prof.total_tasks, 3);
         assert_eq!(prof.kernels.len(), 2);
-        assert_eq!(prof.kernels[0].model_name, "dec_loop40_longctx_va");
+        assert_eq!(prof.kernels[0].model_name, "kernel_with_long_name");
         assert_eq!(prof.kernels[0].running_ms.count, 1);
         assert!((prof.kernels[0].running_ms.median - 17.644125).abs() < 1e-6);
-        assert_eq!(prof.kernels[1].model_name, "dec_head_value/7");
+        assert_eq!(prof.kernels[1].model_name, "short_kernel/7");
         assert_eq!(prof.kernels[1].running_ms.count, 2);
         assert!((prof.utilization_pct - (22586.958 / 23001.0 * 100.0)).abs() < 0.05);
     }
@@ -589,30 +576,30 @@ task_id start-time(us) waiting-time(us) prepare-time(ns) running-time(ns) queue 
     #[test]
     fn parses_glued_status_column() {
         let raw = "\
-51576832  2173795499  47  42750  17644125  0  dec_loop40_longctx_vaCOMPLETED 25791  2088.750
-51577856  2173813381  25  29084   2442833  0  dec_head_value/7     COMPLETED 37708   181.209
+51576832  2173795499  47  42750  17644125  0  kernel_with_long_nameCOMPLETED 25791  2088.750
+51577856  2173813381  25  29084   2442833  0  short_kernel/7     COMPLETED 37708   181.209
 ";
         let samples = parse_top_detail(raw);
         assert_eq!(samples.len(), 2);
-        assert_eq!(samples[0].model_name, "dec_loop40_longctx_va");
+        assert_eq!(samples[0].model_name, "kernel_with_long_name");
         assert_eq!(samples[0].status, "COMPLETED");
         assert_eq!(samples[0].running_ns, 17_644_125);
-        assert_eq!(samples[1].model_name, "dec_head_value/7");
+        assert_eq!(samples[1].model_name, "short_kernel/7");
     }
 
     #[test]
     fn renders_timeline_svg_with_gaps_and_legend() {
         let raw = "\
-51576832  2173795499  47  42750  17644125  0  dec_loop40_longctx_vaCOMPLETED 25791  2088.750
-51577856  2173813381  25  29084   2442833  0  dec_head_value/7     COMPLETED 37708   181.209
-51578880  2173817896  48  53875  17625666  0  dec_loop40_longctx_vaCOMPLETED 29834  2104.333
+51576832  2173795499  47  42750  17644125  0  kernel_with_long_nameCOMPLETED 25791  2088.750
+51577856  2173813381  25  29084   2442833  0  short_kernel/7     COMPLETED 37708   181.209
+51578880  2173817896  48  53875  17625666  0  kernel_with_long_nameCOMPLETED 29834  2104.333
 ";
         let samples = parse_top_detail(raw);
         let out = svg::render_timeline_svg(&samples, "Test Timeline");
         assert!(out.starts_with("<svg"));
         assert!(out.contains("Test Timeline"));
-        assert!(out.contains("dec_loop40_longctx_va"));
-        assert!(out.contains("dec_head_value/7"));
+        assert!(out.contains("kernel_with_long_name"));
+        assert!(out.contains("short_kernel/7"));
         assert!(out.contains("2.1 ms"));
         assert!(out.contains("util="));
         assert!(out.trim_end().ends_with("</svg>"));

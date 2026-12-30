@@ -1,0 +1,192 @@
+//! Resident blocks of the kernel language.
+use crate::simulator::{bf16, Simulator};
+use ax_sim::exec::ADDRESS_UNIT;
+use ax_tinyc::asm::{pointer_names, PARAMS};
+use ax_tinyc::compile::Source;
+use ax_tinyc::isa::Decoded;
+use ax_tinyc::regs::system_dma;
+
+const RESIDENT: &str = "kernel k
+param rows = 4 in [4, 8]
+cores 4
+resident {
+    run first = \"double.axk\" (rows, n_cores = 4)
+    run second = \"double.axk\" (rows, groups = 3)
+}
+";
+
+/// `y[g] = 2 * x[g]` for each group that the host selects.
+const DOUBLE: &str = "kernel double
+param n_cores = 4 in [1, 4]
+param rows = 4 in [4, 8]
+param groups = 2 in 1..=4
+cores n_cores
+flag used[groups]
+for g in 0..groups {
+    input x[g] bf16[rows, 64]
+}
+for g in 0..groups {
+    output y[g] bf16[rows, 64]
+}
+for g in 0..groups {
+    when used[g] {
+        segment {
+            let own = core * (rows / cores)..+rows / cores
+            a = load x[g][own, :]
+            b = teng.add(a, a)
+            y[g][own, :] = store b
+        }
+    }
+}
+";
+
+fn parse(source: &str) -> Result<Source, String> {
+    Source::with_files(source, &|name| match name {
+        "double.axk" => Ok(DOUBLE.into()),
+        _ => Err(format!("no file has the name {name}")),
+    })
+}
+
+#[test]
+fn each_kernel_has_its_own_words() {
+    let source = parse(RESIDENT).expect("a source");
+    for group in 1..=2 {
+        let definitions = [format!("command_group={group}")];
+        let definitions = [definitions[0].as_str()];
+        let commands = source.commands(&definitions).expect("commands");
+        let names: Vec<_> = commands.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        let mut words = vec![0, 1, 2];
+        for command in &commands.commands {
+            assert_eq!(command.table % 2, 0);
+            words.extend(command.select.last());
+            words.extend([command.table, command.table + 1]);
+            words.extend(command.flags.iter().flat_map(|f| f.word..f.word + f.count));
+        }
+        let used = words.len();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(
+            words.len(),
+            used,
+            "two parts of a command use the same word"
+        );
+        assert!(words.iter().all(|w| *w < commands.words));
+    }
+}
+
+#[test]
+fn a_command_runs_only_the_parts_that_the_host_selects() {
+    const VALUES: usize = 4 * 64;
+    let source = parse(RESIDENT).expect("a source");
+    let commands = source.commands(&[]).expect("commands");
+    let module = source.module(&[]).expect("a module");
+    let mut simulator = Simulator::new(&module);
+    let command = &commands.commands[1];
+
+    // The table has an address for each tensor of the command.
+    let data: Vec<f32> = (0..VALUES).map(|i| i as f32 / 4.0).collect();
+    let mut table = Vec::new();
+    let mut outputs = Vec::new();
+    for tensor in &command.inputs {
+        let address = simulator.alloc(tensor.bytes());
+        simulator.write(address, &bf16(&data));
+        table.push(address);
+    }
+    for tensor in &command.outputs {
+        let address = simulator.alloc(tensor.bytes());
+        outputs.push(address);
+        table.push(address);
+    }
+    let rows: Vec<u8> = table
+        .iter()
+        .flat_map(|address| (address / ADDRESS_UNIT).to_le_bytes())
+        .collect();
+    let rows_address =
+        simulator.alloc((u64::from(command.rows) * 8).next_multiple_of(ADDRESS_UNIT));
+    simulator.write(rows_address, &rows);
+
+    // Word 1 stays 0, so the kernel stops after this command.
+    let mut words = vec![0u32; commands.words as usize];
+    words[0] = 1;
+    for &word in &command.select {
+        words[word as usize] = 1;
+    }
+    let row = rows_address / ADDRESS_UNIT;
+    words[command.table as usize] = row as u32;
+    words[command.table as usize + 1] = (row >> 32) as u32;
+    let flag = &command.flags[0];
+    assert_eq!((flag.name.as_str(), flag.count), ("used", 3));
+    words[flag.word as usize] = 1;
+    words[flag.word as usize + 2] = 1;
+    let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    simulator.set("command", &words);
+
+    simulator.run();
+    let doubled: Vec<f32> = data.iter().map(|v| 2.0 * v).collect();
+    let bytes = 2 * VALUES;
+    assert_eq!(simulator.read(outputs[0], bytes), bf16(&doubled));
+    assert_eq!(simulator.read(outputs[1], bytes), vec![0; bytes]);
+    assert_eq!(simulator.read(outputs[2], bytes), bf16(&doubled));
+}
+
+#[test]
+fn the_kernel_clears_the_command_with_zeros() {
+    let module = parse(RESIDENT).expect("a source");
+    let module = module.module(&[]).expect("a module");
+    let names = pointer_names(&module);
+    let pointer = names.iter().position(|n| n == PARAMS).expect("constants") as u32 * 8;
+
+    // Core 0 loads the zeros before the constants of all commands.
+    let streams = module.cores[0].code.iter().flat_map(|c| &c.streams);
+    let mut from_constants = false;
+    let start = streams.flat_map(|s| &s.insts).find_map(|inst| {
+        match inst.decode().expect("an instruction") {
+            Decoded::Ldm { offset_4b, .. } => {
+                from_constants = offset_4b * 4 == pointer;
+                None
+            }
+            Decoded::Ldi { addr, value, .. } if addr == system_dma::ADDRESS && from_constants => {
+                Some(value as usize)
+            }
+            _ => None,
+        }
+    });
+    let start = start.expect("a load of a constant");
+    assert_eq!(module.constants[start..start + 32], [0; 32]);
+}
+
+#[test]
+fn incorrect_blocks_give_the_reason() {
+    for (from, to, error) in [
+        ("resident {", "if 1 {", "run must be in a resident block"),
+        ("run second", "run first", "the name first is in use"),
+        ("groups = 3", "groups = 3, width = 1", "no parameter width"),
+        ("n_cores = 4", "n_cores = 1", "command first: cores = 1"),
+        (
+            "resident {",
+            "input x s32[8]\nresident {",
+            "no tensors and segments of its own",
+        ),
+        ("groups = 3", "groups = 5", "groups"),
+        (
+            "    run second",
+            "    resident {\n    }\n    run second",
+            "cannot be in another one",
+        ),
+    ] {
+        assert!(RESIDENT.contains(from), "{from}");
+        let source = parse(&RESIDENT.replacen(from, to, 1)).expect(to);
+        let found = source.module(&[]).map(|_| ()).expect_err(to);
+        assert!(found.contains(error), "{to}: {found}");
+    }
+    let found = Source::parse(DOUBLE)
+        .and_then(|s| s.module(&[]))
+        .map(|_| ());
+    let found = found.expect_err("flags");
+    assert!(found.contains("can have flags"), "{found}");
+    assert!(
+        Source::parse(RESIDENT).is_err(),
+        "a kernel without its files"
+    );
+}

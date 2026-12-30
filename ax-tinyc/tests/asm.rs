@@ -1,6 +1,5 @@
 use ax_tinyc::asm::{parse, print, read_axmodel, write_axmodel, Module};
-use ax_tinyc::compile::Source;
-use ax_tinyc::kernels::MATMUL_NVFP4;
+use ax_tinyc::compile::{Format, MatMul};
 
 /// A loop that runs one of two copies of its code. All names are those that the disassembler
 /// gives, so the text of the assembled kernel must be the same.
@@ -97,8 +96,15 @@ fn incorrect_modules_are_errors() {
 
 #[test]
 fn stored_code_has_the_same_instructions() {
-    let source = Source::parse(MATMUL_NVFP4).expect("a kernel");
-    let compressed = source.module(&[]).expect("a module");
+    let matmul = MatMul {
+        cores: 4,
+        batch: 64,
+        inputs: 2048,
+        outputs: 4096,
+        format: Format::S8 { scale: 1.0 },
+        codes: None,
+    };
+    let compressed = matmul.module().expect("a module");
     let mut stored = compressed.clone();
     for core in &mut stored.cores {
         core.code.iter_mut().for_each(|code| code.stored = true);

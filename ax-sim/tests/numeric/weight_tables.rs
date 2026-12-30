@@ -1,7 +1,7 @@
-//! Products with custom weight values, in the numeric simulator.
-use ax_sim::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+//! Products with custom weight values.
+use crate::simulator::Simulator;
 use ax_sim::fp8_e4m3_to_f32;
-use ax_tinyc::asm::{write_axmodel, Module};
+use ax_tinyc::asm::Module;
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
 use ax_tinyc::pack_lut_fp8_e4m3;
 
@@ -13,30 +13,12 @@ const GROUP: usize = 16;
 
 /// Run a kernel. `inputs` has the data of each input of the module. The byte offsets stay 0.
 fn run(module: &Module, inputs: &[&[u8]]) -> Vec<f32> {
-    let mut memory = Memory::new();
-    let axmodel = write_axmodel(module).expect("a kernel");
-    let kernel = Kernel::from_axmodel(&axmodel).expect("an image");
-    let mut arguments = Vec::new();
-    for region in kernel.inputs().iter().chain(kernel.outputs()) {
-        let block = memory.alloc(region.bytes, ADDRESS_UNIT, false);
-        let (address, _) = block.expect("memory");
-        if let Some(index) = module.inputs.iter().position(|i| i.name == region.name) {
-            assert_eq!(region.bytes, inputs[index].len() as u64, "{}", region.name);
-            memory.write(address, inputs[index]).expect("an input");
-        }
-        arguments.push(address);
+    let mut simulator = Simulator::new(module);
+    for (input, data) in module.inputs.iter().zip(inputs) {
+        simulator.set(&input.name, data);
     }
-    Chip::default()
-        .run(&kernel, &arguments, &mut memory)
-        .expect("a run");
-    let mut out = vec![0; kernel.outputs()[0].bytes as usize];
-    memory
-        .read(arguments[kernel.inputs().len()], &mut out)
-        .expect("an output");
-    let words = out.chunks_exact(4);
-    words
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
+    simulator.run();
+    simulator.fp32(&module.outputs[0].name)
 }
 
 /// Activations, weight codes and scales, and the product of them.

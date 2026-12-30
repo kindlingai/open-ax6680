@@ -1,0 +1,146 @@
+//! The functions of the kernel language.
+use crate::simulator::{bf16, Simulator};
+use ax_tinyc::compile::Source;
+
+const ROWS: usize = 4;
+const COLUMNS: usize = 64;
+/// The output channels of one product.
+const OUTPUTS: usize = 128;
+
+fn run(source: &str, x: &[f32], outputs: &[&str]) -> Vec<Vec<f32>> {
+    let module = Source::parse(source).and_then(|source| source.module(&[]));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    simulator.set("x", &bf16(x));
+    simulator.run();
+    outputs.iter().map(|name| simulator.fp32(name)).collect()
+}
+
+/// The type of the results, a call in the language, and the function.
+type Function = (&'static str, &'static str, fn(f64) -> f64);
+
+#[test]
+fn vector_functions_agree_with_f64() {
+    const FUNCTIONS: [Function; 8] = [
+        ("bf16", "silu(silu_table, a)", |x| x / (1.0 + (-x).exp())),
+        ("bf16", "sigmoid(sigmoid_table, a)", |x| {
+            1.0 / (1.0 + (-x).exp())
+        }),
+        ("fp32", "exp2(exp2_table, a, two)", |x| (2.0 * x).exp2()),
+        ("fp32", "log2(log2_table, exact)", f64::log2),
+        ("fp32", "sqrt(exact)", f64::sqrt),
+        ("fp32", "reciprocal(exact)", f64::recip),
+        ("bf16", "mul_add(a, a, a)", |x| x * x + x),
+        ("bf16", "add(a, half)", |x| x + 0.5),
+    ];
+    let mut source = String::from(
+        "kernel k
+input x bf16[4, 64]
+const silu = teng.silu_table()
+const sigmoid = teng.sigmoid_table()
+const exp2 = teng.exp2_table()
+const log2 = teng.log2_table()
+const one32 = teng.fp32(1.0)
+const two32 = teng.fp32(2.0)
+const half16 = teng.value(0.5)
+output sum fp32[4, 1]
+",
+    );
+    let names: Vec<_> = (0..FUNCTIONS.len()).map(|i| format!("y{i}")).collect();
+    for name in &names {
+        source += &format!("output {name} fp32[4, 64]\n");
+    }
+    source += "segment {
+    a = load x
+    silu_table = load silu
+    sigmoid_table = load sigmoid
+    exp2_table = load exp2
+    log2_table = load log2
+    one = load one32
+    two = load two32
+    half = load half16
+    buffer exact fp32[4, 64]
+    exact[:] = teng.mul(a, one)
+    buffer total fp32[4, 1]
+    total[:] = teng.sum(exact)
+    sum[:] = store total
+";
+    for (name, (results, call, _)) in names.iter().zip(FUNCTIONS) {
+        source += &format!(
+            "    buffer r_{name} {results}[4, 64]\n    r_{name}[:] = teng.{call}\n    \
+             buffer w_{name} fp32[4, 64]\n    w_{name}[:] = teng.mul(r_{name}, one)\n    \
+             {name}[:] = store w_{name}\n"
+        );
+    }
+    source += "}\n";
+
+    let x: Vec<f32> = (1..=ROWS * COLUMNS).map(|i| i as f32 / 64.0).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    for (results, (kind, call, function)) in run(&source, &x, &names).iter().zip(FUNCTIONS) {
+        // Half of the distance between two bf16 values, and the accuracy of the tables.
+        let limit = if kind == "bf16" { 1.0 / 256.0 } else { 1e-5 };
+        for (&x, &result) in x.iter().zip(results) {
+            let want = function(x.into());
+            let error = (f64::from(result) - want).abs();
+            assert!(
+                error <= limit * want.abs().max(1.0),
+                "{call}: {x} gives {result}, not {want}"
+            );
+        }
+    }
+    let sums: Vec<f32> = x
+        .chunks_exact(COLUMNS)
+        .map(|row| row.iter().sum())
+        .collect();
+    assert_eq!(run(&source, &x, &["sum"])[0], sums);
+}
+
+#[test]
+fn products_with_constant_matrices_arrange_and_add_channels() {
+    let source = "kernel k
+input x bf16[4, 64]
+output turned fp32[64, 128]
+output running fp32[4, 128]
+output all fp32[4, 128]
+const unity = conv.scale(1.0)
+const identity = conv.identity(64)
+const running_sum = conv.running_sum(64)
+const ones = conv.ones(64)
+const zero16 = teng.value(0.0)
+segment {
+    a = load x
+    one = load unity
+    eye = load identity
+    lower = load running_sum
+    full = load ones
+    zero = load zero16
+    buffer weights bf16[128, 64]
+    weights[..4, :] = teng.add(a, zero)
+    for r in 4..128 {
+        weights[r, :] = teng.mul(a[0, :], zero)
+    }
+    buffer t fp32[64, 128]
+    buffer r fp32[4, 128]
+    buffer s fp32[4, 128]
+    t[:] = conv.bf16(eye[..64, :], weights, one)
+    r[:] = conv.bf16(a, lower, one)
+    s[:] = conv.bf16(a, full, one)
+    turned[:] = store t
+    running[:] = store r
+    all[:] = store s
+}
+";
+    let x: Vec<f32> = (0..ROWS * COLUMNS).map(|i| (i * 7 % 33) as f32).collect();
+    let results = run(source, &x, &["turned", "running", "all"]);
+    let [turned, running, all] = results.as_slice() else {
+        panic!("three outputs");
+    };
+    for (row, values) in x.chunks_exact(COLUMNS).enumerate() {
+        let mut sum = 0.0;
+        for (column, value) in values.iter().enumerate() {
+            sum += value;
+            assert_eq!(turned[column * OUTPUTS + row], *value);
+            assert_eq!(running[row * OUTPUTS + column], sum);
+        }
+        assert_eq!(all[row * OUTPUTS..][..OUTPUTS], [sum; OUTPUTS]);
+    }
+}

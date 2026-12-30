@@ -4,7 +4,6 @@ use ax_client::sys::*;
 use ax_tinyc::asm::{write_axmodel, Module};
 use ax_tinyc::axmodel::find_dot_neu_span;
 use ax_tinyc::compile::{Format, MatMul, Source};
-use ax_tinyc::kernels::ECHO;
 use std::ffi::{c_int, c_void, CStr};
 use std::net::TcpListener;
 use std::ptr::{null, null_mut};
@@ -13,6 +12,7 @@ use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const ECHO: &str = include_str!("../../ax-bench/kernels/echo.axk");
 const OK: c_int = 0;
 const WIDTH: usize = 1024;
 const FIRST_WEIGHT: u8 = 0x01;

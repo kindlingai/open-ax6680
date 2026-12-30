@@ -1,9 +1,6 @@
 //! Kernels from the compiler, with the checksums of their correct output.
 use ax_tinyc::asm::{ElementType, Module};
-use ax_tinyc::compile::{
-    Activation, CodeTable, Echo, Experts, FloatType, Format, Fused, MatMul, Source, Stage,
-};
-use ax_tinyc::kernels::{EXPERTS_NVFP4, MATMUL_NVFP4};
+use ax_tinyc::compile::{CodeTable, FloatType, Format, Fused, MatMul, Source, Stage};
 use ax_tinyc::DEFAULT_S4_LUT_FP8_E4M3;
 
 /// A kernel, and CRC-32/MPEG-2 of each output in the order of the container.
@@ -60,7 +57,6 @@ fn fused(stages: &[(MatMul, &str, &str)]) -> Result<Module, String> {
             input: input.to_string(),
             weights: format!("w{index}"),
             scales: scales.then(|| format!("s{index}")),
-            activation: None,
             output: output.to_string(),
         });
     }
@@ -110,56 +106,43 @@ cases! {
     ]), [0xb2b2_2f48, 0xb690_0b90];
     g128_1c_b12_128x256 = matmul(1, 12, 128, 256, G128).module(), [0x6435_2c7f];
     nvfp4_1c_b12_640x256 = matmul(1, 12, 640, 256, NVFP4).module(), [0x1b0a_3fc3];
-    silu_gate_nvfp4_1c_b12 = silu_gate(12, NVFP4), [0xb694_8cb5];
-    experts_nvfp4_1c_3 = experts(1, 3, 0, NVFP4), [0x64ff_6113];
-    experts_nvfp4_4c_9 = experts(4, 9, 0, NVFP4), [0xc890_101d, 0x644b_1e9f];
-    experts_nvfp4_4c_8_1 = experts(4, 8, 1, NVFP4), [0x0bfc_5e5a, 0xa776_5aab];
-    experts_g128_4c_8_1 = experts(4, 8, 1, G128), [0x3b02_a5c4, 0xef06_547e];
+    silu_gate_nvfp4_1c_b12 = axk("silu_gate_nvfp4.axk", &[]), [0xb694_8cb5];
     axk_nvfp4_4c_b64_2048x4096 = axk(
-        MATMUL_NVFP4,
+        "matmul_nvfp4.axk",
         &["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"],
     ), [0xd56d_551f];
     axk_nvfp4_4c_b64_2048x4096_joined = axk(
-        MATMUL_NVFP4,
+        "matmul_nvfp4.axk",
         &["n_cores=4", "batch=64", "inputs=2048", "outputs=4096", "joined=4", "sum_buffers=4"],
     ), [0xd56d_551f];
-    axk_experts_nvfp4_1c_3 = axk(EXPERTS_NVFP4, &["n_cores=1", "experts=3"]), [0x64ff_6113];
-    axk_experts_nvfp4_4c_9 = axk(EXPERTS_NVFP4, &[]), [0xc890_101d, 0x644b_1e9f];
-    echo_100 = Echo { times: 100 }.module(), [0x4736_4e55];
+    experts_nvfp4_1c_3 = axk("experts_nvfp4.axk", &["n_cores=1", "experts=3"]), [0x64ff_6113];
+    experts_nvfp4_4c_9 = axk("experts_nvfp4.axk", &[]), [0xc890_101d, 0x644b_1e9f];
+    echo_100 = axk("echo.axk", &["n_cores=1", "times=100"]), [0x4736_4e55];
 }
 
-fn axk(source: &str, definitions: &[&str]) -> Result<Module, String> {
-    Source::parse(source)?.module(definitions)
-}
-
-fn experts(cores: u32, experts: u32, shared: u32, format: Format) -> Result<Module, String> {
-    let kernel = Experts {
-        cores,
-        experts,
-        shared,
-        hidden: 2048,
-        inner: 512,
-        format,
-        codes: None,
-        load_bytes: 1 << 18,
+macro_rules! files {
+    ($($name:literal),*) => {
+        [$(($name, include_str!(concat!("../kernels/", $name)))),*]
     };
-    kernel.module()
 }
 
-fn silu_gate(batch: u32, format: Format) -> Result<Module, String> {
-    let kernel = Fused {
-        name: "silu_gate".into(),
-        stages: vec![Stage {
-            matmul: matmul(1, batch, 2048, 1024, format),
-            input: "x".into(),
-            weights: "w".into(),
-            scales: Some("s".into()),
-            activation: Some(Activation::SiluGate),
-            output: "y".into(),
-        }],
-        outputs: vec!["y".into()],
+/// The kernels of the cases, and the files that they include.
+const FILES: [(&str, &str); 6] = files![
+    "echo.axk",
+    "experts.axk",
+    "experts_nvfp4.axk",
+    "matmul_nvfp4.axk",
+    "nvfp4.axk",
+    "silu_gate_nvfp4.axk"
+];
+
+fn axk(name: &str, definitions: &[&str]) -> Result<Module, String> {
+    let read = |name: &str| {
+        let file = FILES.iter().find(|(file, _)| *file == name);
+        let (_, text) = file.ok_or_else(|| format!("no file has the name {name}"))?;
+        Ok(text.to_string())
     };
-    kernel.module()
+    Source::with_files(&read(name)?, &read)?.module(definitions)
 }
 
 /// The `xorshift64*` generator.
@@ -186,7 +169,7 @@ impl Random {
     /// Random values that keep the results of a matmul in the range of its output type.
     pub fn fill(&mut self, element: ElementType, bytes: &mut [u8]) -> Result<(), String> {
         match element {
-            ElementType::U8 => bytes.fill_with(|| self.next() as u8),
+            ElementType::U8 | ElementType::S32 => bytes.fill_with(|| self.next() as u8),
             ElementType::S8 => bytes.fill_with(|| self.range(-20, 21) as u8),
             // From 0.0625 to 1.875.
             ElementType::FP8_E4M3 => bytes.fill_with(|| self.range(0x18, 0x40) as u8),

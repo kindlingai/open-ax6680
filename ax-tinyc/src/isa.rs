@@ -1,5 +1,4 @@
-//! Complete Neutron v7 (AX8860P) 64-bit dispatcher instruction encoder and assembler.
-//! Bit layouts verified against axnn-9.0 axnn.backend.ax8860.instructions.
+//! The 64-bit dispatcher instructions of the AX8860P (Neutron v7).
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

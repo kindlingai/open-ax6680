@@ -1,6 +1,6 @@
-//! Minimal `.axmodel` container parser and register-level CONV `weight_lut0..7` patcher.
+//! Reader of the `.axmodel` container.
 //!
-//! Container layout (verified against Pulsar2 / axnn-9.0 `.axmodel` files):
+//! Container layout:
 //! 1. ONNX `ModelProto` protobuf:
 //!    - field 7 (`GraphProto`) -> field 5 (`TensorProto` named `"npu_0_dot_neu"`) -> field 9 (`raw_data`).
 //! 2. `raw_data` is a FlatBuffer whose root table field 7 is a vector of `NPUCoreInfo` tables.
@@ -33,13 +33,6 @@ pub struct CoreStreamSpan {
     pub programs_start: usize,
 }
 
-/// Summary of an `.axmodel` `weight_lut0..7` patch operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PatchReport {
-    pub cores_patched: usize,
-    pub sites_patched: usize,
-}
-
 pub(crate) fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, usize), String> {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -58,7 +51,12 @@ pub(crate) fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, 
     Err("truncated protobuf varint".into())
 }
 
-pub(crate) fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Result<usize, String> {
+pub(crate) fn skip_pb_field(
+    buf: &[u8],
+    wt: u64,
+    mut i: usize,
+    end: usize,
+) -> Result<usize, String> {
     match wt {
         0 => Ok(read_varint(buf, i, end)?.1),
         1 => {
@@ -70,7 +68,9 @@ pub(crate) fn skip_pb_field(buf: &[u8], wt: u64, mut i: usize, end: usize) -> Re
         }
         2 => {
             let (ln, next) = read_varint(buf, i, end)?;
-            let next = next.checked_add(ln as usize).ok_or("protobuf length overflow")?;
+            let next = next
+                .checked_add(ln as usize)
+                .ok_or("protobuf length overflow")?;
             if next > end {
                 return Err("truncated protobuf bytes".into());
             }
@@ -209,7 +209,10 @@ pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> 
     let fb = &axmodel[span.offset..span.offset + span.len];
     let root = fb_u32(fb, 0)? as usize;
     let mut cores = Vec::new();
-    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?.iter().enumerate() {
+    for (core_index, core) in fb_tables(fb, fb_follow(fb, root, ROOT_CORES)?)?
+        .iter()
+        .enumerate()
+    {
         let microcode = fb_follow(fb, *core, CORE_MICROCODE)?;
         let words = fb_follow(fb, microcode, MICROCODE_WORDS)?;
         let stream_len = fb_u32(fb, words)? as usize * 8;
@@ -346,7 +349,9 @@ pub(crate) fn load_chunks(stream: &[u8], insts: &[Decoded]) -> Result<Vec<Chunk>
             })
         };
         if reg(idma::LZ_ENABLE)?.1 != 1 {
-            return Err(format!("instruction {at} copies a chunk that is not compressed"));
+            return Err(format!(
+                "instruction {at} copies a chunk that is not compressed"
+            ));
         }
         let src = reg(idma::SRC)?.1 as usize;
         let (len_inst, len_m1) = reg(idma::COMPRESSED_LEN_M1)?;
@@ -409,146 +414,12 @@ pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Progra
         }
     }
     if insts.iter().any(|i| *i != Decoded::Nop) {
-        return Err(format!("core {} has a program without EXIT", core.core_index));
+        return Err(format!(
+            "core {} has a program without EXIT",
+            core.core_index
+        ));
     }
     Ok(programs)
-}
-
-/// The eight consecutive `weight_lut0..7` register writes.
-fn lut_writes(words: &[u32; 8]) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    for (i, (slot, word)) in out.chunks_exact_mut(8).zip(words).enumerate() {
-        let reg = 0x0007_00a1u32 + ((i as u32) << 16);
-        slot[..4].copy_from_slice(&reg.to_le_bytes());
-        slot[4..].copy_from_slice(&word.to_le_bytes());
-    }
-    out
-}
-
-/// Replace `weight_lut0..7` register writes inside decompressed microcode.
-pub fn patch_decompressed_weight_lut(
-    raw: &mut [u8],
-    needle: &[u32; 8],
-    replacement: &[u32; 8],
-) -> usize {
-    let from = lut_writes(needle);
-    let to = lut_writes(replacement);
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos + 64 <= raw.len() {
-        if raw[pos..pos + 64] == from {
-            raw[pos..pos + 64].copy_from_slice(&to);
-            count += 1;
-            pos += 64;
-        } else {
-            pos += 8;
-        }
-    }
-    count
-}
-
-/// Patch `weight_lut0..7` in all chunks of an `.axmodel` in place.
-///
-/// A chunk can refer to the chunks before it, so this function compresses all chunks of a
-/// patched program again and writes their lengths and CRCs.
-pub fn patch_axmodel_weight_lut(
-    axmodel: &mut [u8],
-    needle: &[u32; 8],
-    replacement: &[u32; 8],
-) -> Result<PatchReport, String> {
-    let mut report = PatchReport {
-        cores_patched: 0,
-        sites_patched: 0,
-    };
-    for core in find_core_streams(axmodel)? {
-        let mut programs = core_programs(axmodel, &core)?;
-        let mut starts: Vec<usize> = Vec::new();
-        for program in &programs {
-            starts.extend(program.chunks.iter().map(|c| c.src));
-        }
-        starts.push(core.programs_start);
-        starts.sort_unstable();
-        let mut sites = 0usize;
-        for program in &mut programs {
-            let mut in_program = 0usize;
-            for chunk in &mut program.chunks {
-                in_program += patch_decompressed_weight_lut(&mut chunk.raw, needle, replacement);
-            }
-            if in_program > 0 {
-                write_chunks(axmodel, &core, program, &starts)?;
-            }
-            sites += in_program;
-        }
-        report.cores_patched += usize::from(sites > 0);
-        report.sites_patched += sites;
-    }
-    Ok(report)
-}
-
-fn write_chunks(
-    axmodel: &mut [u8],
-    core: &CoreStreamSpan,
-    program: &Program,
-    starts: &[usize],
-) -> Result<(), String> {
-    let mut history = Vec::new();
-    for chunk in &program.chunks {
-        let packed = lz::compress(&chunk.raw, &history);
-        let end = starts[starts.partition_point(|&s| s <= chunk.src)];
-        if chunk.src + packed.len() > end {
-            return Err(format!(
-                "core {} chunk at {:#x} needs {} bytes, but its slot has {}",
-                core.core_index,
-                chunk.src,
-                packed.len(),
-                end - chunk.src
-            ));
-        }
-        let slot = &mut axmodel[core.file_offset + chunk.src..core.file_offset + end];
-        slot.fill(0);
-        slot[..packed.len()].copy_from_slice(&packed);
-        for (inst, value) in [
-            (chunk.len_inst, packed.len() as u32 - 1),
-            (chunk.compressed_crc_inst, compressed_crc(&packed)),
-            (chunk.raw_crc_inst, crc32_mpeg2(&chunk.raw)),
-        ] {
-            let at = program.file_offset + 8 * inst + 4;
-            axmodel[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        extend_history(&mut history, &chunk.raw);
-    }
-    Ok(())
-}
-
-/// Extract all `weight_lut0..7` register-write values from the chunks of each core.
-pub fn extract_weight_lut_writes(axmodel: &[u8]) -> Result<Vec<(usize, Vec<[u32; 8]>)>, String> {
-    let mut out = Vec::new();
-    for core in find_core_streams(axmodel)? {
-        let mut sites = Vec::new();
-        for program in core_programs(axmodel, &core)? {
-            for chunk in &program.chunks {
-                collect_luts(&chunk.raw, &mut sites);
-            }
-        }
-        out.push((core.core_index, sites));
-    }
-    Ok(out)
-}
-
-fn collect_luts(raw: &[u8], sites: &mut Vec<[u32; 8]>) {
-    let mut pos = 0usize;
-    while pos + 64 <= raw.len() {
-        let mut words = [0u32; 8];
-        for (word, write) in words.iter_mut().zip(raw[pos..].chunks_exact(8)) {
-            *word = u32::from_le_bytes(write[4..].try_into().expect("4 bytes"));
-        }
-        if raw[pos..pos + 64] == lut_writes(&words) {
-            sites.push(words);
-            pos += 64;
-        } else {
-            pos += 8;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -17,7 +17,6 @@ fn stage(matmul: MatMul, input: &str, weights: &str, output: &str) -> Stage {
         input: input.into(),
         weights: weights.into(),
         scales: None,
-        activation: None,
         output: output.into(),
     }
 }
