@@ -2,10 +2,14 @@ use ax_sim::timing::{simulate, Costs, Report};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: ax-sim [--set <cost>=<value>]... [--host-ms <ms>] <kernel.axmodel>...
+       ax-sim install <directory>
 
 Predicts the time of each kernel. With --host-ms, the kernels are one pass of a model and
 the last lines give the wall time of a pass with that much host work.
-  --set      replace a cost of the timing model, in cycles of 1 ns";
+  --set      replace a cost of the timing model, in cycles of 1 ns
+
+install makes libax_sys.so, libax_engine.so and libax_interpreter.so in a directory. They run
+kernels on the CPU and not on a device.";
 
 struct Args {
     costs: Costs,
@@ -78,19 +82,36 @@ fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("{error}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match run(&args) {
+fn install(directory: &str) -> Result<(), String> {
+    for link in ax_sim::runtime::install(directory.as_ref())? {
+        println!("{}", link.display());
+    }
+    Ok(())
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, directory] = words.as_slice() {
+        if command == "install" {
+            return finish(install(directory));
+        }
+    }
+    let args = match parse_args(words.into_iter()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    finish(run(&args))
 }

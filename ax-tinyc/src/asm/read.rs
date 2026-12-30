@@ -93,11 +93,11 @@ fn argument(info: &[u8]) -> Result<Argument, String> {
     })
 }
 
-fn fb_string(fb: &[u8], table: usize, field: usize) -> Result<String, String> {
+pub(super) fn fb_string(fb: &[u8], table: usize, field: usize) -> Result<String, String> {
     string(fb_bytes(fb, table, field)?)
 }
 
-fn fb_bytes(fb: &[u8], table: usize, field: usize) -> Result<&[u8], String> {
+pub(super) fn fb_bytes(fb: &[u8], table: usize, field: usize) -> Result<&[u8], String> {
     let at = fb_follow(fb, table, field)?;
     let len = fb_u32(fb, at)? as usize;
     fb.get(at + 4..at + 4 + len)
@@ -105,7 +105,7 @@ fn fb_bytes(fb: &[u8], table: usize, field: usize) -> Result<&[u8], String> {
 }
 
 /// Number in a field that a table does not store when it is 0.
-fn fb_number(fb: &[u8], table: usize, field: usize, size: usize) -> Result<u64, String> {
+pub(super) fn fb_number(fb: &[u8], table: usize, field: usize, size: usize) -> Result<u64, String> {
     let Some(at) = fb_field(fb, table, field)? else {
         return Ok(0);
     };
@@ -522,16 +522,22 @@ fn check_sizes(fb: &[u8], tensors: usize, arguments: &[Argument]) -> Result<(), 
     Ok(())
 }
 
+/// The inputs and the outputs that the container declares.
+pub fn read_arguments(axmodel: &[u8]) -> Result<(Vec<Argument>, Vec<Argument>), String> {
+    let graph = only(bytes_field(axmodel, 7)?, "graph")?;
+    let arguments = |field| -> Result<Vec<Argument>, String> {
+        let infos = bytes_field(graph, field)?;
+        infos.into_iter().map(argument).collect()
+    };
+    Ok((arguments(11)?, arguments(12)?))
+}
+
 pub fn read_axmodel(axmodel: &[u8]) -> Result<Module, String> {
     let graph = only(bytes_field(axmodel, 7)?, "graph")?;
     let node = only(bytes_field(graph, 1)?, "node")?;
     let node_inputs: Result<Vec<String>, String> =
         bytes_field(node, 1)?.into_iter().map(string).collect();
-    let inputs: Result<Vec<Argument>, String> =
-        bytes_field(graph, 11)?.into_iter().map(argument).collect();
-    let outputs: Result<Vec<Argument>, String> =
-        bytes_field(graph, 12)?.into_iter().map(argument).collect();
-    let (inputs, outputs) = (inputs?, outputs?);
+    let (inputs, outputs) = read_arguments(axmodel)?;
     let mut names: Vec<String> = inputs.iter().map(|a| a.name.clone()).collect();
     names.push(NEU_TENSOR.into());
     check_names("the node inputs", &node_inputs?, &names)?;

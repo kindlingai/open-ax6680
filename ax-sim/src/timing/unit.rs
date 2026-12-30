@@ -20,7 +20,7 @@ impl Regs {
     }
 
     /// Value of a register that holds a count minus one.
-    fn count(&self, addr: u8) -> Result<u64, String> {
+    pub fn count(&self, addr: u8) -> Result<u64, String> {
         Ok(u64::from(self.get(addr)?) + 1)
     }
 }
