@@ -1,0 +1,8 @@
+order	probe	note
+1	p01_vector_small	control: the vector unit gathers 16 rows of 1024 bytes from OCM
+2	p02_vector_kv	the vector unit gathers 512 rows of 1152 bytes from OCM
+3	p03_scatter_small	control: SDMA scatters 32 rows of 256 bytes to DRAM. Fill out with 0 before the start
+4	p04_gather_small	SDMA gathers 32 rows of 256 bytes from DRAM, bit 24 of 0x08 is 1
+5	p05_gather_small_bit0	the same with bit 24 = 0
+6	p06_gather_kv	SDMA gathers 512 rows of 1152 bytes from 8192 rows in DRAM, bit 24 = 1
+7	p07_gather_kv_bit0	the same with bit 24 = 0
