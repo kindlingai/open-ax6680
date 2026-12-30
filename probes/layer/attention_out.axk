@@ -1,0 +1,117 @@
+# The output projection of an attention block, with groups of heads. Each chip has some of the
+# heads:
+#
+#   z = x, with the last `rotary` channels of each head turned back by the angle of the row
+#   middle[g] = z[heads of group g] * wa[g]
+#   out = the sum over all chips of middle * wb
+#
+# Each core has some of the groups, and then some of the outputs.
+kernel attention_out
+
+param n_cores = 4 in [1, 2, 4]
+param batch = 1 in 1..=1024
+param heads = 16 in 1..=1024
+param width = 576 in 64..=4096 step 64
+param rotary = 64 in 32..=128 step 32
+param groups = 4 in 1..=1024
+param rank_of_group = 512 in 128..=8192 step 128
+param outputs = 6144 in 256..=1048576 step 256
+
+# Products of the second weights that each core loads during the first product.
+param early = 4 in 0..=1024
+
+param rounds = 2 in 0..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+
+cores n_cores
+
+let group_inputs = heads / groups * width
+let middles = groups * rank_of_group
+let parts = channels << rounds
+assert groups % cores == 0, "each core must have the same number of groups"
+assert batch * outputs % (parts * 16) == 0, "the chips cannot divide the output into full beats"
+
+input x bf16[batch, heads * width]
+# cos of each channel pair, two times.
+input cosines fp32[batch, rotary]
+# sin and -sin of each channel pair.
+input sines fp32[batch, rotary]
+# 1 in the columns 1, 0, 3, 2, and so on. The other rows are 0.
+input swap bf16[128, rotary]
+input wa fp8[middles, group_inputs]
+input sa u8[middles / 128, group_inputs / 16, 128]
+input wb fp8[outputs, middles]
+input sb u8[outputs / 128, middles / 16, 128]
+output out bf16[batch, outputs]
+output middle bf16[batch, middles]
+include "mxfp8.axk"
+if rounds > 0 {
+    chip rank
+    include "halving.axk"
+}
+
+const unity = conv.scale(1.0)
+
+let own_groups = groups / cores
+let own_a = middles / cores / 128
+let own_b = outputs / cores / 128
+
+def load_b(p) {
+    b_w[p][:] = load wb[(core * own_b + p) * 128..+128, :] on sdma[p % 2]
+    b_s[p][:] = load sb[core * own_b + p] on sdma[p % 2]
+}
+
+segment {
+    one = load unity
+    change = load swap on sdma[1]
+    c = load cosines on sdma[1]
+    s = load sines on sdma[1]
+    let own_heads = heads / cores
+    z = load x[:, core * own_heads * width..+own_heads * width] on sdma[0]
+    buffer a_w[own_a] fp8[128, group_inputs]
+    buffer a_s[own_a] u8[group_inputs / 16, 128]
+    # The weights of the second product have time to load during the first product.
+    keep buffer b_w[own_b] fp8[128, middles]
+    keep buffer b_s[own_b] u8[middles / 16, 128]
+    for p in 0..own_a {
+        a_w[p][:] = load wa[(core * own_a + p) * 128..+128, :] on sdma[p % 2]
+        a_s[p][:] = load sa[core * own_a + p] on sdma[p % 2]
+    }
+    for h in 0..own_heads {
+        let tail = z[:, h * width + width - rotary..+rotary]
+        buffer swapped bf16[batch, 128]
+        buffer turned fp32[batch, rotary]
+        swapped[:] = conv.bf16(tail, change, one) on conv[h % 4]
+        turned[:] = teng.mul(tail, c) on teng[h % 4]
+        tail[:] = teng.mul_add(swapped[:, ..rotary], s, turned) on teng[h % 4]
+    }
+    buffer m bf16[batch, own_a * 128]
+    for p in 0..own_a {
+        let g = p / (rank_of_group / 128)
+        product_of_128(m[:, p * 128..+128], z[:, g * group_inputs..+group_inputs], a_w[p], a_s[p], group_inputs, p % 4)
+    }
+    for p in 0..min(early, own_b) {
+        load_b(p)
+    }
+    middle[:, core * own_a * 128..+own_a * 128] = store m
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    all = load middle
+    for p in min(early, own_b)..own_b {
+        load_b(p)
+    }
+    buffer y[own_b] bf16[batch, 128]
+    for p in 0..own_b {
+        product_of_128(y[p], all, b_w[p], b_s[p], middles, p % 4)
+    }
+    for p in 0..own_b {
+        out[:, (core * own_b + p) * 128..+128] = store y[p] on sdma[p % 2]
+    }
+}
+if rounds > 0 {
+    all_reduce(bf16[parts, 1, batch * outputs / parts] of out)
+}

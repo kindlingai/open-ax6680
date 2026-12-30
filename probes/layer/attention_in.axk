@@ -1,0 +1,201 @@
+# The inputs of an attention block with a low-rank query:
+#
+#   middle = rms_norm(x * wa) * q_norm
+#   q = middle * wb, with the last `rotary` channels of each head turned by the angle of the row
+#   kv = rms_norm(x * wk) * kv_norm, with the last `rotary` channels turned
+#
+# Each core has some of the outputs of each product.
+kernel attention_in
+
+param n_cores = 4 in [1, 2, 4]
+param batch = 1 in 1..=1024
+param inputs = 6144 in 768..=1048576 step 256
+param rank_of_query = 1536 in 256..=1536 step 256
+param heads = 16 in 1..=1024
+param width = 576 in 64..=4096 step 64
+param rotary = 64 in 32..=128 step 32
+param epsilon = 0.000001
+# Products of the weights `wb` that each core loads during the first products.
+param early = 8 in 1..=1024
+
+cores n_cores
+
+let own_heads = heads / cores
+let a_products = rank_of_query / 128
+let k_products = div_ceil(width, 128)
+let first_products = a_products + k_products
+let own_b = own_heads * width / 128
+let own_early = min(early, own_b)
+let half = rank_of_query / 2
+assert own_heads * width % 128 == 0, "the heads of a core must have full products"
+assert k_products * 128 - width < 128, "the last product must have results"
+
+input x bf16[batch, inputs]
+input wa fp8[rank_of_query, inputs]
+input sa u8[a_products, inputs / 16, 128]
+input wk fp8[width, inputs]
+input sk u8[k_products, inputs / 16, 128]
+input q_norm fp32[rank_of_query]
+input kv_norm fp32[width]
+input wb fp8[heads * width, rank_of_query]
+input sb u8[heads * width / 128, rank_of_query / 16, 128]
+# cos of each channel pair, two times.
+input cosines fp32[batch, rotary]
+# -sin and sin of each channel pair.
+input sines fp32[batch, rotary]
+# 1 in the columns 1, 0, 3, 2, and so on. The other rows are 0.
+input swap bf16[128, rotary]
+output q bf16[batch, heads * width]
+output kv bf16[batch, width]
+output middle bf16[batch, rank_of_query]
+output kv_middle bf16[batch, k_products * 128]
+include "mxfp8.axk"
+
+const unity = conv.scale(1.0)
+const unity32 = teng.fp32(1.0)
+const small = teng.fp32(epsilon)
+const q_mean = teng.fp32(1.0 / rank_of_query)
+const kv_mean = teng.fp32(1.0 / width)
+
+# out = in / sqrt(mean(in^2) + epsilon) * weight. Each row of the batch is two rows of `size`
+# channels, because a sum needs two rows. The second halves are after all of the first ones.
+def rms_norm(out, in, weight, size, mean, eps, unit) {
+    one32 = load unity32
+    buffer long fp32[2 * batch, size]
+    for k in 0..2 {
+        let at = k * batch..+batch
+        long[at, :] = teng.mul(in[at, :], one32) on teng[unit + k]
+    }
+    buffer squares fp32[2 * batch, 1]
+    buffer sum fp32[batch, 1]
+    buffer root fp32[batch, 1]
+    buffer rate fp32[batch, 1]
+    buffer level fp32[2 * batch, size]
+    # The unit adds 8 rows or less in one job.
+    for g in 0..div_ceil(2 * batch, 8) {
+        let at = 8 * g..min(8 * g + 8, 2 * batch)
+        squares[at, :] = teng.sum_squares(long[at, :]) on teng[unit]
+    }
+    sum[:] = teng.add(squares[..batch, :], squares[batch.., :]) on teng[unit]
+    root[:] = teng.mul_add(sum, mean, eps) on teng[unit]
+    root[:] = teng.sqrt(root) on teng[unit]
+    rate[:] = teng.reciprocal(root) on teng[unit]
+    for k in 0..2 {
+        let at = k * batch..+batch
+        level[at, :] = teng.mul(long[at, :], rate) on teng[unit + k]
+        out[at, :] = teng.mul(level[at, :], weight[k * size..+size]) on teng[unit + k]
+    }
+}
+
+# Turn the pairs of channels in `tail`.
+def turn(tail, change, one, c, s, unit) {
+    buffer swapped bf16[batch, 128]
+    buffer turned fp32[batch, rotary]
+    swapped[:] = conv.bf16(tail, change, one) on conv[unit]
+    turned[:] = teng.mul(tail, c) on teng[unit]
+    tail[:] = teng.mul_add(swapped[:, ..rotary], s, turned) on teng[unit]
+}
+
+def load_b(w, s, p) {
+    w[:] = load wb[(core * own_b + p) * 128..+128, :] on sdma[p % 2]
+    s[:] = load sb[core * own_b + p] on sdma[p % 2]
+}
+
+# out = in * w, with the first and the second half of the channels in different rows of `in`.
+def product_b(out, in, w, s, sums, unit) {
+    params = dau.add_zeros(s[..half / 16, :])
+    more = dau.add_zeros(s[half / 16.., :])
+    sums[:] = conv.mxfp8.first(in[..batch, :], w[:, ..half], params) on conv[unit]
+    out[:] = conv.mxfp8.last(in[batch.., :], w[:, half..], more, sums) on conv[unit]
+}
+
+segment {
+    xs = load x
+    # The products with `wa`, then those with `wk`. The cores take turns.
+    let mine = div_ceil(first_products - core, cores)
+    buffer w[mine] fp8[128, inputs]
+    buffer s[mine] u8[inputs / 16, 128]
+    buffer y[mine] bf16[batch, 128]
+    keep buffer b_w[own_early] fp8[128, rank_of_query]
+    keep buffer b_s[own_early] u8[rank_of_query / 16, 128]
+    for i in 0..mine {
+        let p = i * cores + core
+        if p < a_products {
+            w[i][:] = load wa[p * 128..+128, :] on sdma[i % 2]
+            s[i][:] = load sa[p] on sdma[i % 2]
+        }
+        if p >= a_products {
+            let k = p - a_products
+            let rows = min(128, width - 128 * k)
+            # The results after `width` are not used.
+            w[i][..rows, :] = load wk[k * 128..+rows, :] on sdma[i % 2]
+            s[i][:] = load sk[k] on sdma[i % 2]
+        }
+        product_of_128(y[i], xs, w[i], s[i], inputs, i % 4)
+    }
+    for p in 0..own_early {
+        load_b(b_w[p], b_s[p], p)
+    }
+    for i in 0..mine {
+        let p = i * cores + core
+        if p < a_products {
+            middle[:, p * 128..+128] = store y[i] on sdma[i % 2]
+        }
+        if p >= a_products {
+            kv_middle[:, (p - a_products) * 128..+128] = store y[i] on sdma[i % 2]
+        }
+    }
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    one = load unity
+    change = load swap on sdma[1]
+    c = load cosines on sdma[1]
+    s = load sines on sdma[1]
+    eps = load small
+    mean = load q_mean
+    weight = load q_norm on sdma[1]
+    buffer m bf16[2 * batch, half]
+    buffer n bf16[2 * batch, half]
+    for k in 0..2 {
+        m[k * batch..+batch, :] = load middle[:, k * half..+half] on sdma[k]
+    }
+    rms_norm(n, m, weight, half, mean, eps, 0)
+    if core == 0 {
+        k_mean = load kv_mean
+        k_weight = load kv_norm
+        buffer kvs bf16[2 * batch, width / 2]
+        buffer kvn bf16[2 * batch, width / 2]
+        for k in 0..2 {
+            kvs[k * batch..+batch, :] = load kv_middle[:, k * (width / 2)..+width / 2] on sdma[k]
+        }
+        rms_norm(kvn, kvs, k_weight, width / 2, k_mean, eps, 2)
+        turn(kvn[batch.., width / 2 - rotary..], change, one, c, s, 3)
+        for k in 0..2 {
+            kv[:, k * (width / 2)..+width / 2] = store kvn[k * batch..+batch, :] on sdma[k]
+        }
+    }
+    buffer w[max(1, own_b - own_early)] fp8[128, rank_of_query]
+    buffer t[max(1, own_b - own_early)] u8[rank_of_query / 16, 128]
+    for p in own_early..own_b {
+        load_b(w[p - own_early], t[p - own_early], p)
+    }
+    buffer y bf16[batch, own_heads * width]
+    buffer sums[own_b] fp32[sum_rows, 128]
+    for p in 0..own_b {
+        if p < own_early {
+            product_b(y[:, p * 128..+128], n, b_w[p], b_s[p], sums[p], p % 4)
+        }
+        if p >= own_early {
+            product_b(y[:, p * 128..+128], n, w[p - own_early], t[p - own_early], sums[p], p % 4)
+        }
+    }
+    for h in 0..own_heads {
+        turn(y[:, h * width + width - rotary..+rotary], change, one, c, s, h % 4)
+    }
+    for h in 0..own_heads {
+        q[:, (core * own_heads + h) * width..+width] = store y[:, h * width..+width] on sdma[h % 2]
+    }
+}

@@ -1,0 +1,26 @@
+# Stays on the chips and does the steps around the experts of a layer. Each step has a command for
+# one input row and a command for `batch` rows.
+kernel resident_layer
+
+param n_cores = 4 in [4]
+param batch = 4 in 1..=32
+param window = 512 in 0..=8192 step 512
+param selected = 512 in 0..=8192 step 512
+param total = 8192 in 1..=1048576
+param rounds = 2 in 0..=8
+param rank = 0 in 0..=255
+param channels = 2 in 1..=2
+
+cores n_cores
+# The kernel does the selected commands in this order. Thus one doorbell can start `attention`,
+# `outputs` and `hyper`, or `hyper` and `inputs`.
+resident {
+    run attention = "selected_attention.axk" (n_cores = n_cores, batch = 1, window = window, selected = selected, total = total)
+    run attention_rows = "selected_attention.axk" (n_cores = n_cores, batch = batch, window = window, selected = selected, total = total)
+    run outputs = "attention_out.axk" (n_cores = n_cores, batch = 1, rounds = rounds, rank = rank, channels = channels)
+    run output_rows = "attention_out.axk" (n_cores = n_cores, batch = batch, rounds = rounds, rank = rank, channels = channels)
+    run hyper = "hyper_step.axk" (n_cores = n_cores, batch = 1)
+    run hyper_rows = "hyper_step.axk" (n_cores = n_cores, batch = batch)
+    run inputs = "attention_in.axk" (n_cores = n_cores, batch = 1)
+    run input_rows = "attention_in.axk" (n_cores = n_cores, batch = batch)
+}
