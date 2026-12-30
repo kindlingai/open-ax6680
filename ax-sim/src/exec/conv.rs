@@ -19,6 +19,7 @@ const REG_SCALE: u8 = 0x14;
 enum Format {
     S8,
     Group128,
+    Group16,
     Bf16,
     Nvfp4,
 }
@@ -36,7 +37,7 @@ struct Fields {
     output_block: usize,
 }
 
-const FORMATS: [Fields; 4] = [
+const FORMATS: [Fields; 5] = [
     Fields {
         format: Format::S8,
         load_shape: 0,
@@ -55,6 +56,17 @@ const FORMATS: [Fields; 4] = [
         batch: 0x4000_0000,
         compute: 0x8446_0000,
         partial: 0x8646_0000,
+        buffer: 0,
+        input_block: 16,
+        output_block: 16,
+    },
+    Fields {
+        format: Format::Group16,
+        load_shape: 0x1c80_0000,
+        load_params: 0xd02,
+        batch: 0x1000_0000,
+        compute: 0x9c46_0000,
+        partial: 0x9e46_0000,
         buffer: 0,
         input_block: 16,
         output_block: 16,
@@ -238,7 +250,7 @@ impl Job {
         let weights = self.weights(bank, scales)?;
         let output_scales = match self.format {
             Format::S8 | Format::Bf16 => Some(Float::Fp32.read(scales)),
-            Format::Group128 | Format::Nvfp4 => None,
+            Format::Group128 | Format::Group16 | Format::Nvfp4 => None,
         };
         if output_scales
             .as_ref()
@@ -309,7 +321,9 @@ impl Job {
                 } else {
                     let code = bank.weights[line + at / 2] >> (4 * (at % 2)) & 0xf;
                     match self.format {
-                        Format::Group128 => f64::from(conv_lut_lookup(&table, code)),
+                        Format::Group128 | Format::Group16 => {
+                            f64::from(conv_lut_lookup(&table, code))
+                        }
                         Format::Nvfp4 => f64::from(FP4[code as usize]),
                         Format::S8 | Format::Bf16 => s4(code),
                     }
@@ -321,11 +335,12 @@ impl Job {
     }
 }
 
-/// Group scales in the order that the DAU transpose gives.
+/// Group scales in the order of the parameters.
 enum Scales {
     None,
-    /// A scale for each group and output.
-    Group128 {
+    /// The scales of all outputs for a group, then the next group.
+    Groups {
+        group: usize,
         outputs: usize,
         values: Vec<f32>,
     },
@@ -341,16 +356,24 @@ impl Scales {
         let outputs = job.outputs;
         let (scales, count) = match job.format {
             Format::S8 | Format::Bf16 => return Ok(Self::None),
-            Format::Group128 => {
-                let values = Float::Fp32.read(bytes);
-                (Self::Group128 { outputs, values }, job.inputs / 128)
+            Format::Group128 | Format::Group16 => {
+                let (group, values) = match job.format {
+                    Format::Group128 => (128, Float::Fp32.read(bytes)),
+                    _ => (16, bytes.iter().map(|&b| fp8(b)).collect()),
+                };
+                let scales = Self::Groups {
+                    group,
+                    outputs,
+                    values,
+                };
+                (scales, job.inputs / group)
             }
             Format::Nvfp4 => {
                 let values = bytes.iter().map(|&b| fp8(b)).collect();
                 (Self::Nvfp4 { outputs, values }, job.inputs / 16)
             }
         };
-        let (Self::Group128 { values, .. } | Self::Nvfp4 { values, .. }) = &scales else {
+        let (Self::Groups { values, .. } | Self::Nvfp4 { values, .. }) = &scales else {
             return Ok(scales);
         };
         if values.len() != count * outputs {
@@ -366,7 +389,11 @@ impl Scales {
     fn get(&self, output: usize, input: usize) -> f64 {
         match self {
             Self::None => 1.0,
-            Self::Group128 { outputs, values } => f64::from(values[input / 128 * outputs + output]),
+            Self::Groups {
+                group,
+                outputs,
+                values,
+            } => f64::from(values[input / group * outputs + output]),
             Self::Nvfp4 { outputs, values } => {
                 let group = input / 16;
                 let beat = group / 2 * (outputs / 16) + output / 16;

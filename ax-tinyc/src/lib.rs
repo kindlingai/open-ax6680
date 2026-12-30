@@ -105,6 +105,30 @@ pub fn pack_lut_bf16(vals: &[f32; 16]) -> [u32; 8] {
     out
 }
 
+/// The FP8_E4M3 bits of a value, if FP8_E4M3 can hold it.
+pub fn f32_to_fp8_e4m3(x: f32) -> Option<u8> {
+    let sign = u8::from(x.is_sign_negative()) << 7;
+    // The bits 0x7f are NaN. Smaller bits are in the order of their values.
+    let value = |bits: u8| match (bits >> 3, bits & 7) {
+        (0, mantissa) => f32::from(mantissa) / 512.0,
+        (exponent, mantissa) => f32::from(8 + mantissa) * 2f32.powi(i32::from(exponent) - 10),
+    };
+    (0..0x7f).find(|&b| value(b) == x.abs()).map(|b| b | sign)
+}
+
+/// Pack 16 weight values, from the code -8 to the code 7, into FP8_E4M3 CONV weight_lut words.
+pub fn pack_lut_fp8_e4m3(values: &[f32]) -> Result<[u32; 8], String> {
+    if values.len() != 16 {
+        return Err(format!("a table has 16 values, not {}", values.len()));
+    }
+    let mut out = [0; 8];
+    for (index, &value) in values.iter().enumerate() {
+        let bits = f32_to_fp8_e4m3(value).ok_or_else(|| format!("fp8 cannot hold {value}"))?;
+        out[index / 2] |= u32::from(bits) << (16 * (index % 2));
+    }
+    Ok(out)
+}
+
 /// Replace all occurrences of a 32-byte default CONV weight_lut signature in a binary image.
 /// Returns the number of patched sites.
 pub fn patch_conv_weight_lut(blob: &mut [u8], needle: &[u32; 8], replacement: &[u32; 8]) -> usize {
