@@ -407,6 +407,32 @@ impl State {
     ) -> Result<bool, String> {
         match thread.insts[thread.at] {
             LinkInst::Nop | LinkInst::Interrupt => {}
+            LinkInst::Word(word) => return Err(format!("{word:#x} has no known function")),
+            LinkInst::AddImm { gpr, value } => {
+                let gpr = &mut thread.gprs[usize::from(gpr)];
+                *gpr = gpr.wrapping_add(value);
+            }
+            LinkInst::BranchZ { gpr, distance } => {
+                if thread.gprs[usize::from(gpr)] == 0 {
+                    thread.at += distance as usize;
+                    return Ok(true);
+                }
+            }
+            LinkInst::Jump {
+                gpr,
+                forward,
+                distance,
+            } => {
+                if thread.gprs[usize::from(gpr)] != 0 {
+                    return Err("a jump needs a register with 0".into());
+                }
+                let distance = distance as usize;
+                thread.at = match forward {
+                    true => thread.at + distance,
+                    false => thread.at - distance,
+                };
+                return Ok(true);
+            }
             LinkInst::Exit => return Ok(false),
             LinkInst::Set { gpr, value } => thread.gprs[usize::from(gpr)] = value,
             LinkInst::Ldi { addr, value } => {
@@ -432,7 +458,7 @@ impl State {
                 };
                 writes.push(write);
             }
-            LinkInst::Load { base, .. } => {
+            LinkInst::Load { gpr, base } => {
                 let memory = self.memory(thread.pair(base))?;
                 for write in std::mem::take(writes) {
                     if write.thread == index && (write.chip, write.buffer) == memory {
@@ -441,6 +467,9 @@ impl State {
                         writes.push(write);
                     }
                 }
+                let word = self.chips[memory.0].buffers.0[memory.1].first_chunk();
+                let word = word.ok_or("a load reads after the end of its buffer")?;
+                thread.gprs[usize::from(gpr)] = u32::from_le_bytes(*word);
             }
             LinkInst::Sync(sync) => {
                 let register = self.sync_register(thread, sync)?;

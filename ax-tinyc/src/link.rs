@@ -41,6 +41,24 @@ pub enum LinkInst {
     Wait {
         parts: u8,
     },
+    /// Add a constant to a general register.
+    AddImm {
+        gpr: u8,
+        value: u32,
+    },
+    /// Go forward if a general register is 0. The distance is in instructions.
+    BranchZ {
+        gpr: u8,
+        distance: u32,
+    },
+    /// Go forward or back. The general register must be 0.
+    Jump {
+        gpr: u8,
+        forward: bool,
+        distance: u32,
+    },
+    /// A word with no known function.
+    Word(u64),
     Interrupt,
     Exit,
 }
@@ -63,6 +81,8 @@ type Field = (u32, u32);
 
 const OPCODE: Field = (0, 8);
 const WAIT: Field = (8, 1);
+const FORWARD: Field = (8, 1);
+const ADD_KIND: Field = (8, 2);
 const COUNT: Field = (8, 8);
 const ENGINE_ADDR: Field = (16, 8);
 const BASE: Field = (15, 7);
@@ -127,6 +147,26 @@ impl LinkInst {
                 ],
             ),
             Self::Wait { parts } => word(Opcode::Wait, &[(COUNT, parts.into())]),
+            Self::AddImm { gpr, value } => word(
+                Opcode::Add,
+                &[(ADD_KIND, 1), (GPR, gpr.into()), (HIGH, value)],
+            ),
+            Self::BranchZ { gpr, distance } => {
+                word(Opcode::BranchZ, &[(BASE, gpr.into()), (HIGH, distance)])
+            }
+            Self::Jump {
+                gpr,
+                forward,
+                distance,
+            } => word(
+                Opcode::Jump,
+                &[
+                    (FORWARD, forward.into()),
+                    (BASE, gpr.into()),
+                    (HIGH, distance),
+                ],
+            ),
+            Self::Word(word) => Ok(word),
             Self::Interrupt => word(Opcode::Interrupt, &[]),
             Self::Exit => word(Opcode::Exit, &[]),
         }
@@ -138,6 +178,22 @@ impl LinkInst {
         let is = |op: Opcode| get(word, OPCODE) == op as u32;
         let inst = if is(Opcode::Nop) {
             Self::Nop
+        } else if is(Opcode::Add) && get(word, ADD_KIND) == 1 {
+            Self::AddImm {
+                gpr: byte(GPR),
+                value,
+            }
+        } else if is(Opcode::BranchZ) {
+            Self::BranchZ {
+                gpr: byte(BASE),
+                distance: value,
+            }
+        } else if is(Opcode::Jump) {
+            Self::Jump {
+                gpr: byte(BASE),
+                forward: get(word, FORWARD) == 1,
+                distance: value,
+            }
         } else if is(Opcode::Add) {
             Self::Set {
                 gpr: byte(GPR),

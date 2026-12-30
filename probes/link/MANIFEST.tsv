@@ -1,0 +1,40 @@
+order	name	flag	expected_file	model	note
+0	a0_base	flag0.bin	a0_base.want	yes	control: known instructions only, 8 copies in one chip
+1	a1_jump_forward	flag0.bin	a1_jump_forward.want	yes	jump over 3 instructions
+2	a2_bz_taken	flag0.bin	a2_bz_taken.want	yes	branch, register is 0
+3	a3_bz_not_taken	flag0.bin	a3_bz_not_taken.want	yes	branch, register is not 0
+4	a4_add	flag0.bin	a4_add.want	yes	add a constant (3 = it only sets, 2 = ignored)
+5	a5_subtract	flag0.bin	a5_subtract.want	yes	add a negative constant; run only if a4 passes
+6	a6_jump_back	flag0.bin	a6_jump_back.want	yes	jump back, no loop
+7	a7_loop_100	flag0.bin	a7_loop_100.want	yes	loop: out[0] is the number of iterations
+8	a8_loop_with_cores	flag0.bin	a8_loop_with_cores.want	yes	50 rounds of handshake between a core and a loop in the channel
+9	b1_load_0	flag0.bin	b1_load_0.want	yes	branch on a word from DRAM that is 0
+10	b2_load_192	flag1.bin	b2_load_192.want	yes	the same, the word is 192
+11	b3_load_offset	flag0.bin	b3_load_offset.want	no	load with the immediate as an offset in words (1 = no load, 4 = flag[3])
+12	b4_load_two	flag0.bin	b4_load_two.want	no	load two words
+13	b5_store	flag0.bin	b5_store.want	no	store a register to DRAM (opcode 172 of the core dispatcher)
+14	b6_add_registers	flag0.bin	b6_add_registers.want	no	add kinds 3 (x += y) and 2 (x = y + constant)
+15	b7_jump_register	flag0.bin	unknown	no	jump with a register that is not 0: the first line with 2 gives the target. By analogy: pc + 2 + 2
+16	c1_await_level	flag0.bin	c1_await_level.want	yes	the core posts 3, the channel waits for 1. A hang = the value must be equal
+17	c2_keep_registers	flag0.bin	c2_keep_registers.want	yes	later jobs write only the registers that change
+18	c3_overlap	flag0.bin	c3_overlap.want	no	start 3 jobs without a wait between them
+19	c4_reshape_split	flag0.bin	c4_reshape_split.want	yes	source is 1 line of 128 bytes, target is 2 lines of 64
+20	c5_reshape_join	flag0.bin	c5_reshape_join.want	yes	source is 2 lines of 64 bytes, target is 1 line of 128
+21	c6_line_2_bytes	flag0.bin	c6_line_2_bytes.want	yes	lines of 2 bytes at offsets that are not a multiple of 32
+22	c7_four_dimensions	flag0.bin	c7_four_dimensions.want	yes	control for the next probes
+23	d00_op	flag0.bin	unknown	no	op 0 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+24	d01_op	flag0.bin	unknown	no	op 1 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+25	d02_op	flag0.bin	unknown	no	op 2 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+26	d03_op	flag0.bin	unknown	no	op 3 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+27	d04_op	flag0.bin	unknown	no	op 4 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+28	d05_op	flag0.bin	unknown	no	op 5 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+29	d06_op	flag0.bin	unknown	no	op 6 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+30	d07_op	flag0.bin	unknown	no	op 7 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+31	d08_op	flag0.bin	unknown	no	op 8 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+32	d09_op	flag0.bin	unknown	no	op 9 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+33	d10_op	flag0.bin	unknown	no	op 10 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+34	d12_op	flag0.bin	unknown	no	op 12 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+35	d15_op	flag0.bin	unknown	no	op 15 on 5 pairs of rows (fp32, s32, fp16, s8, bf16). Please return out
+36	e2_channels_2	flag0.bin	e2_channels_2.want	yes	control: channels 0 and 1
+37	e3_channel_2_only	flag0.bin	e3_channel_2_only.want	yes	only channel 2
+38	e4_channels_4	flag0.bin	e4_channels_4.want	yes	channels 0 to 3
