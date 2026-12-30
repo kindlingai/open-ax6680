@@ -2,6 +2,7 @@
 
 use super::container::LinkCode;
 use super::inst::{number, parse_number, print_range, register_range, Operands};
+use super::LINE_INSTS;
 use crate::link::{LinkInst, LinkSync, GPRS};
 use crate::regs::Space;
 
@@ -266,6 +267,28 @@ pub(super) fn assemble(link: &Link) -> Result<LinkCode, String> {
         );
         code.programs.push(span);
         code.words.extend(words);
+        // NeuLink cannot start a program that is not at a full line.
+        let aligned = code.words.len().next_multiple_of(LINE_INSTS);
+        code.words.resize(aligned, 0);
     }
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_start_at_full_lines() {
+        let channel = |id| Channel {
+            id,
+            insts: vec![LinkInst::Exit.into()],
+        };
+        let link = Link {
+            sync_base: 72,
+            channels: vec![channel(0), channel(1)],
+        };
+        let code = assemble(&link).expect("two programs");
+        assert_eq!(code.programs, [(0, 0, 8), (1, 32, 8)]);
+    }
 }
