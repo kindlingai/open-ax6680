@@ -2,7 +2,7 @@
 
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
-    Pass, Read, Repeat, TensorId, VectorJob, View, When, Write,
+    Pass, Read, Repeat, SelectedRows, TensorId, VectorJob, View, When, Write,
 };
 use super::kernel::{POINTER_BYTES, PROGRAMS_START};
 use super::matmul::{Format, Group, ScaleType, Weights};
@@ -181,9 +181,47 @@ impl Scheduler {
         self.stream(eu, slot).dram_transfer(at, view)
     }
 
+    /// Make the core stream of an SDMA unit wait for the offset of the rows, and for `after`.
+    /// A core stream has no await instruction. It waits for a job instead, which copies the
+    /// first word of OCM to its own address.
+    fn prepare_rows(
+        &mut self,
+        eu: EuId,
+        rows: &SelectedRows,
+        after: Option<TensorId>,
+    ) -> Result<(), String> {
+        self.dram_bytes += rows.bytes();
+        let mut waits = Vec::new();
+        for tensor in [Some(rows.offset), after].into_iter().flatten() {
+            let writers = &self.uses.entry(tensor).or_default().writers;
+            if writers.is_empty() {
+                return Err(format!("{tensor:?} is read before a job writes it"));
+            }
+            for (&unit, &count) in writers {
+                waits.push((sync_reg(unit)?, count));
+            }
+        }
+        self.uncounted_read(rows.offset);
+        let core = self.stream(eu, SDMA_CORE);
+        waits.retain(|&(reg, count)| !core.has_waited_for(reg, count));
+        if waits.is_empty() {
+            return Ok(());
+        }
+        let word = View {
+            address: 0,
+            line_bytes: size_of::<u32>() as u32,
+            loops: Vec::new(),
+        };
+        for (reg, count) in waits {
+            self.stream(eu, SDMA_OCM_SOURCE).wait_for(reg, count);
+            self.stream(eu, SDMA_CORE).knows(reg, count);
+        }
+        self.stream(eu, SDMA_OCM_SOURCE).ocm_transfer(&word)?;
+        sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &word, &word)?;
+        self.stream(eu, SDMA_TARGET).system_ocm_transfer(&word)
+    }
+
     fn job(&mut self, eu: EuId, job: &Job) -> Result<(), String> {
-        const FROM_OCM: u32 = 1;
-        const FROM_DRAM: u32 = 2;
         match job {
             Job::Load {
                 from,
@@ -212,6 +250,31 @@ impl Scheduler {
                 self.uncounted_read(from.tensor);
                 sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &from.view, target)?;
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
+            }
+            Job::Gather { rows, after, to } => {
+                self.prepare_rows(eu, rows, *after)?;
+                self.read(eu, SDMA_OCM_SOURCE, &rows.order)?;
+                self.stream(eu, SDMA_SOURCE).selected_transfer();
+                let core = self.stream(eu, SDMA_CORE);
+                rows_core(core, rows, GATHER, [&to.view, &rows.order.view], &to.view);
+                self.await_readers(eu, SDMA_TARGET, to.tensor)?;
+                self.stream(eu, SDMA_TARGET).system_ocm_transfer(&to.view)?;
+                let count = self.post_write(eu, SDMA_TARGET, to.tensor)?;
+                self.end_read(eu, rows.order.tensor, count);
+                Ok(())
+            }
+            Job::Scatter { from, rows } => {
+                self.prepare_rows(eu, rows, None)?;
+                self.await_tensor(eu, SDMA_SOURCE, rows.order.tensor)?;
+                let order = &rows.order.view;
+                self.stream(eu, SDMA_SOURCE).system_ocm_transfer(order)?;
+                self.uncounted_read(rows.order.tensor);
+                self.read(eu, SDMA_OCM_SOURCE, from)?;
+                self.uncounted_read(from.tensor);
+                let core = self.stream(eu, SDMA_CORE);
+                rows_core(core, rows, SCATTER, [order, &from.view], &from.view);
+                self.stream(eu, SDMA_TARGET).selected_transfer();
+                Ok(())
             }
             Job::Conv(conv) => self.conv(eu, conv),
             Job::Lookup(lookup) => {
@@ -383,6 +446,12 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
     Ok(())
 }
 
+/// Flags of an SDMA core.
+const FROM_OCM: u32 = 1;
+const FROM_DRAM: u32 = 2;
+const GATHER: u32 = 0x20;
+const SCATTER: u32 = 0x40;
+
 fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result<(), String> {
     if from.beats() != to.beats() {
         return Err(format!(
@@ -392,7 +461,7 @@ fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result
         ));
     }
     let beats = from.beats() - 1;
-    let from_dram = source == 2;
+    let from_dram = source == FROM_DRAM;
     stream.set(sdma_regs::FLAGS, source);
     stream.set(sdma_regs::DRAM_BEATS_M1, if from_dram { beats } else { 0 });
     stream.set(sdma_regs::OCM_BEATS_M1, if from_dram { 0 } else { beats });
@@ -401,6 +470,18 @@ fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result
     stream.start(1);
     stream.wait_idle();
     Ok(())
+}
+
+/// Load or store selected rows. `inputs` are the data of the system stream and of the OCM stream.
+fn rows_core(stream: &mut Stream, rows: &SelectedRows, mode: u32, inputs: [&View; 2], data: &View) {
+    stream.set(sdma_regs::FLAGS, FROM_OCM | FROM_DRAM | mode);
+    stream.set(sdma_regs::DRAM_BEATS_M1, inputs[0].beats() - 1);
+    stream.set(sdma_regs::OCM_BEATS_M1, inputs[1].beats() - 1);
+    stream.set(sdma_regs::OUT_BEATS_M1, data.beats() - 1);
+    stream.set(sdma_regs::CRC, 0);
+    stream.selected_rows(rows, mode == GATHER);
+    stream.start(1);
+    stream.wait_idle();
 }
 
 /// Fields of the TENG core registers for a table lookup.

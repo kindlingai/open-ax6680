@@ -2,11 +2,12 @@
 
 use super::conv::Conv;
 use super::dau;
-use super::dram::{AddressSpace, Dram, KERNEL_MEMORY};
+use super::dram::{add_range, AddressSpace, Dram, KERNEL_MEMORY};
 use super::teng::Teng;
 use super::transfer::{ocm_range, Fifo, Transfer, BEAT};
 use crate::timing::unit::{
-    core_job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD, REG_START, UNITS,
+    core_job, is_selected, Port, Regs, Select, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD, REG_START,
+    UNITS,
 };
 use crate::timing::Costs;
 use ax_client::{Memory, ADDRESS_UNIT};
@@ -14,7 +15,7 @@ use ax_tinyc::asm::{read_image, CoreImage, Image, Region, CORE_SHARED_MEMORY};
 use ax_tinyc::axmodel::{crc32_mpeg2, find_dot_neu_span};
 use ax_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use ax_tinyc::lz;
-use ax_tinyc::regs::{conv_core, dispatcher, unit};
+use ax_tinyc::regs::{conv_core, dispatcher, sdma_core, unit};
 use std::collections::{HashMap, VecDeque};
 
 const OCM_BYTES: usize = 0x70_0000;
@@ -590,6 +591,8 @@ struct Stream {
     /// Data between the stream and the core of the unit.
     data: Fifo,
     writes: VecDeque<Transfer>,
+    /// Transfers that get their addresses from the core of the unit.
+    selected: usize,
 }
 
 /// A job of the core of a unit.
@@ -625,6 +628,7 @@ impl Unit {
             regs: Regs([None; 256]),
             data: Fifo::default(),
             writes: VecDeque::new(),
+            selected: 0,
         });
         Self {
             kind,
@@ -641,7 +645,9 @@ impl Unit {
     }
 
     fn is_idle(&self) -> bool {
-        let idle = |s: &Stream| s.queue.is_empty() && s.data.len() == 0 && s.writes.is_empty();
+        let idle = |s: &Stream| {
+            s.queue.is_empty() && s.data.len() == 0 && s.writes.is_empty() && s.selected == 0
+        };
         self.lanes.iter().all(VecDeque::is_empty) && self.streams.iter().all(idle)
     }
 
@@ -652,7 +658,7 @@ impl Unit {
             progress |= step.map_err(|e| format!("stream {index}: {e}"))?;
         }
         for lane in 0..LANES {
-            progress |= self.run_job(lane)?;
+            progress |= self.run_job(lane, outside)?;
         }
         for stream in &mut self.streams {
             while let Some(write) = stream.writes.front_mut() {
@@ -673,7 +679,7 @@ impl Unit {
         let stream = &self.streams[index];
         if stream.port != Port::Core {
             // A read is complete at its start. Data without a write is for a later transfer.
-            return Ok(stream.writes.is_empty());
+            return Ok(stream.writes.is_empty() && stream.selected == 0);
         }
         let ignored = match self.kind {
             UnitKind::Conv => stream.regs.get(conv_core::IDLE_MASK)?,
@@ -746,6 +752,10 @@ impl Unit {
 
     fn start(&mut self, index: usize, value: u32, outside: &mut Outside) -> Result<(), String> {
         let stream = &mut self.streams[index];
+        if stream.port != Port::Core && is_selected(stream.port, value, &stream.regs)? {
+            stream.selected += 1;
+            return Ok(());
+        }
         match stream.port {
             Port::ReadOcm | Port::ReadSystem => {
                 let transfer = Transfer::new(stream.port, &stream.regs)?;
@@ -779,7 +789,7 @@ impl Unit {
     }
 
     /// Give data to the first job of a lane, and run the job if it has all of its data.
-    fn run_job(&mut self, lane: usize) -> Result<bool, String> {
+    fn run_job(&mut self, lane: usize, outside: &mut Outside) -> Result<bool, String> {
         let Some(job) = self.lanes[lane].front_mut() else {
             return Ok(false);
         };
@@ -791,6 +801,22 @@ impl Unit {
             data.extend_from_slice(fifo.take(count));
             progress |= count > 0;
             ready &= data.len() == *bytes;
+        }
+        let selects = match self.kind {
+            UnitKind::Sdma => Select::from_flags(job.regs.get(sdma_core::FLAGS)?),
+            _ => None,
+        };
+        if let Some(select) = selects {
+            let port = match select {
+                Select::Gather => Port::ReadSystem,
+                Select::Scatter => Port::WriteSystem,
+            };
+            let selected = |s: &&mut Stream| s.port == port && s.selected > 0;
+            let stream = self.streams.iter_mut().find(selected);
+            match stream {
+                Some(stream) if ready => stream.selected -= 1,
+                _ => return Ok(progress),
+            }
         }
         if !ready {
             return Ok(progress);
@@ -809,7 +835,10 @@ impl Unit {
             }
             Values::Conv(conv) => conv.compute(&job.regs, &inputs[0], &inputs[1]),
             Values::Teng(teng) => teng.run(&job.regs, &inputs),
-            Values::Sdma => copy(&job.regs, inputs),
+            Values::Sdma => match selects {
+                Some(select) => copy_rows(select, &job.regs, &inputs, outside.memory),
+                None => copy(&job.regs, inputs),
+            },
             Values::Dau => dau::run(&job.regs, &inputs[0]),
         };
         let output = output.map_err(|e| format!("job with start value {}: {e}", job.start))?;
@@ -824,6 +853,59 @@ impl Unit {
             self.streams[slot].data.push(&output);
         }
         Ok(true)
+    }
+}
+
+/// Load or store the rows of a DRAM tensor that a list selects.
+fn copy_rows(
+    select: Select,
+    regs: &Regs,
+    [from_system, from_ocm, _]: &[Vec<u8>; 3],
+    memory: &mut AddressSpace,
+) -> Result<Vec<u8>, String> {
+    use ax_tinyc::regs::sdma_core::*;
+    const FROM_DRAM: u32 = 1 << 24;
+    let (order, data) = match select {
+        Select::Gather => (from_ocm, None),
+        Select::Scatter => (from_system, Some(from_ocm)),
+    };
+    let row = regs.get(ROW_BYTES_M1)?;
+    let gathers = select == Select::Gather;
+    if (row & FROM_DRAM != 0) != gathers {
+        return Err("the core does not get its rows from the correct side".into());
+    }
+    let row = u64::from(row & !FROM_DRAM) + 1;
+    let last = regs.get(LINES_M1)?;
+    for (register, value) in [
+        (CRC, 0),
+        (LINE_STRIDE, 0),
+        (PADDING, 0),
+        (INDEX_MIN, 0),
+        (LINE_MIN, 0),
+        (LINE_MAX, last),
+    ] {
+        let set = regs.get(register)?;
+        if set != value {
+            return Err(format!(
+                "register {register:#x} is {set:#x}, not {value:#x}"
+            ));
+        }
+    }
+    let base = (u64::from(regs.get(ROWS_BASE_HI)?) << 32) | u64::from(regs.get(ROWS_BASE_LO)?);
+    let first = base.wrapping_mul(ADDRESS_UNIT) + u64::from(regs.get(ROWS_ADDRESS)?);
+    let (stride, most) = (regs.get(INDEX_STRIDE)?, regs.get(INDEX_MAX)?);
+    let mut ranges = Vec::new();
+    for index in order.chunks_exact(4).take(last as usize + 1) {
+        let index = u32::from_le_bytes([index[0], index[1], index[2], index[3]]);
+        if index > most {
+            return Err(format!("row {index} is not in the {} rows", most + 1));
+        }
+        let address = first + u64::from(index) * u64::from(stride);
+        add_range(&mut ranges, address, row);
+    }
+    match data {
+        None => memory.read(ranges),
+        Some(data) => memory.write(ranges, data.clone()).map(|()| Vec::new()),
     }
 }
 
