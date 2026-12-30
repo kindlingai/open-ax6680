@@ -12,7 +12,7 @@ use crate::compile::kernel::{
 };
 use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
-    MatMul, CONV_UNITS, DAU_UNITS, JOB_OUTPUTS, LINE_INPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS,
+    MatMul, Weights, CONV_UNITS, DAU_UNITS, JOB_OUTPUTS, MAX_ROWS, MIN_PASS_INPUTS, SDMA_UNITS,
     TENG_UNITS,
 };
 use crate::compile::vector::function_table;
@@ -29,8 +29,6 @@ const FP8: Element = Element::Whole(ElementType::FP8_E4M3);
 const ZERO_BYTES: u32 = JOB_OUTPUTS * size_of::<f32>() as u32;
 /// Input channels that a transpose arranges the scales of.
 const TRANSPOSE_INPUTS: u32 = 512;
-/// The largest number of input channels in one weight bank of a CONV unit.
-const BANK_INPUTS: u32 = 1536;
 /// Bytes of a table with 256 entries of 16 bits.
 const LOOKUP_TABLE_BYTES: u32 = 512;
 /// A TENG unit counts the codes of a row with 16 bits.
@@ -359,9 +357,9 @@ impl Machine<'_> {
     ) -> Result<Slice> {
         /// Outputs that are next to each other in one beat of the results.
         const NEXT_OUTPUTS: u32 = 16;
-        let (format, group) = match input.element {
-            FP32 => (group128(FloatType::Bf16), 128),
-            FP8 => (nvfp4(FloatType::Bf16), 16),
+        let group = match input.element {
+            FP32 => 128,
+            FP8 => 16,
             other => return Err(format!("a transpose of {} is not known", other.name())),
         };
         let groups = TRANSPOSE_INPUTS / group;
@@ -390,7 +388,8 @@ impl Machine<'_> {
             false => input.rows()?,
         };
         let (from, view) = (read(input, from)?, write(&to, view)?);
-        self.arrange(call, Arrange::Transpose(format), from, view)?;
+        let element = input.element.whole().ok_or("scales have full bytes")?;
+        self.arrange(call, Arrange::Transpose(element), from, view)?;
         Ok(to)
     }
 
@@ -602,32 +601,41 @@ impl Machine<'_> {
             FP32 => FloatType::Fp32,
             _ => FloatType::Bf16,
         };
+        let s8 = Element::Whole(ElementType::S8);
         // Without a list, the weights have the values of s4.
         let values = values.unwrap_or(DEFAULT_S4_LUT_FP8_E4M3);
-        let s8 = Element::Whole(ElementType::S8);
-        let (format, input_type, weight_type, output_type) = match format {
-            "s8" => (Format::S8 { scale: 1.0 }, s8, Element::S4, s8),
-            "g128" => {
-                let format = Format::Group128 { values, results };
-                (format, BF16, Element::S4, target.element)
-            }
-            "g16" => {
-                let format = Format::Group16 { values, results };
-                (format, BF16, Element::S4, target.element)
-            }
-            "nvfp4" => (nvfp4(results), BF16, Element::Fp4, target.element),
-            "bf16" => (Format::Bf16 { results }, BF16, BF16, target.element),
-            _ => return Err(format!("{format} is not a format of a product")),
+        let format = match format {
+            "s8" => Format::S8 { scale: 1.0 },
+            "g128" => Format::group128(values, results),
+            "bf16" => Format::Bf16 { results },
+            name => Format::named(name, values, results)
+                .ok_or_else(|| format!("{name} is not a format of a product"))?,
         };
-        let (least, most, step) = match format {
-            Format::S8 { .. } => (MIN_PASS_INPUTS, BANK_INPUTS, LINE_INPUTS),
-            Format::Group128 { .. } => (128, TRANSPOSE_INPUTS, 128),
-            Format::Group16 { .. } | Format::Nvfp4 { .. } => {
-                (LINE_INPUTS, BANK_INPUTS, LINE_INPUTS)
-            }
-            // An input has 4 times the bits of the other formats.
-            Format::Bf16 { .. } => (16, BANK_INPUTS / 4, 16),
+        let input_type = Element::Whole(format.input());
+        let output_type = match format {
+            Format::S8 { .. } => s8,
+            _ => target.element,
         };
+        let weight_type = match format {
+            Format::Bf16 { .. } => BF16,
+            Format::Nvfp4 { .. }
+            | Format::Groups {
+                weights: Weights::Mxfp4,
+                ..
+            } => Element::Fp4,
+            Format::Groups {
+                weights: Weights::Fp8 | Weights::Mxfp8,
+                ..
+            } => FP8,
+            Format::S8 { .. } | Format::Groups { .. } => Element::S4,
+        };
+        let line = format.line_inputs();
+        let step = format.input_step();
+        let least = match format {
+            Format::S8 { .. } => MIN_PASS_INPUTS,
+            _ => step,
+        };
+        let most = format.bank_inputs();
         if matches!(format, Format::Bf16 { .. }) && position != "whole" {
             return Err("a product of bf16 weights must have all inputs in one job".into());
         }
@@ -659,11 +667,9 @@ impl Machine<'_> {
         let output = if has_sums {
             write(&target, sums_view(&target)?)?
         } else {
-            let output_type = match output_type {
-                BF16 | FP32 => output_type,
-                _ if output_type == s8 && input_type == s8 => s8,
-                _ => return Err("the results must be bf16 or fp32".into()),
-            };
+            if ![BF16, FP32].contains(&output_type) && !matches!(format, Format::S8 { .. }) {
+                return Err("the results must be bf16 or fp32".into());
+            }
             expect_shape("the target", &target, output_type, &[batch, JOB_OUTPUTS])?;
             write(&target, target.rows()?)?
         };
@@ -684,7 +690,7 @@ impl Machine<'_> {
         let job = ConvJob {
             format,
             pass,
-            weights: read(weights, order(weights.address()?, row, inputs))?,
+            weights: read(weights, order(weights.address()?, row, inputs / line))?,
             params: read(params, params_view)?,
             input: read(input, input.rows()?)?,
             output,
@@ -730,19 +736,8 @@ fn float(slice: &Slice) -> Result<FloatType> {
 
 /// The table for the 16 values of the weights of a product, from the code -8 to the code 7.
 fn weight_values(op: &str, values: &[f32]) -> Result<[u32; 8]> {
-    if !op.starts_with("conv.g128") && !op.starts_with("conv.g16") {
+    if !op.starts_with("conv.g") {
         return Err(format!("{op} does not use a list of weight values"));
     }
     pack_lut_fp8_e4m3(values)
-}
-
-fn group128(results: FloatType) -> Format {
-    Format::Group128 {
-        values: DEFAULT_S4_LUT_FP8_E4M3,
-        results,
-    }
-}
-
-fn nvfp4(results: FloatType) -> Format {
-    Format::Nvfp4 { results }
 }

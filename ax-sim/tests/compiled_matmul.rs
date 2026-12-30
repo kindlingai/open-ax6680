@@ -34,10 +34,7 @@ const CODED: MatMul = MatMul {
 };
 
 const GROUP128: MatMul = MatMul {
-    format: Format::Group128 {
-        values: DEFAULT_S4_LUT_FP8_E4M3,
-        results: FloatType::Fp32,
-    },
+    format: Format::group128(DEFAULT_S4_LUT_FP8_E4M3, FloatType::Fp32),
     ..WIDE
 };
 const NVFP4: MatMul = MatMul {

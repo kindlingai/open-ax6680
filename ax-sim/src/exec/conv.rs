@@ -9,91 +9,123 @@ use ax_tinyc::regs::conv_core;
 const LOADS_WEIGHTS: u32 = 1;
 const BANK_OF_LOAD: u32 = 7;
 const BANK_OF_COMPUTE: u32 = 30;
-/// Bytes of the offsets before the scales.
-const OFFSET_BYTES: usize = 512;
 /// The array writes partial sums for this many rows or more.
 const PARTIAL_ROWS: usize = 8;
 const REG_SCALE: u8 = 0x14;
 
+/// Blocks of input channels times blocks of output channels that the weight memory holds. Each bank
+/// has one half.
+const WEIGHT_BLOCKS: u32 = 768;
+/// Size of the buffer of a bank for the offsets and the scales.
+const PARAMS_BUFFER_BYTES: usize = 16 << 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
-    S8,
-    Group128,
-    Group16,
+enum Weights {
+    S4,
+    Table,
     Bf16,
-    Nvfp4,
+    Fp4,
+    Fp8,
 }
 
-/// The register values of a format, without the sizes, the bank and the result type.
-struct Fields {
-    format: Format,
-    load_shape: u32,
-    load_params: u32,
-    batch: u32,
-    compute: u32,
-    partial: u32,
-    buffer: u32,
+/// Types of the activations, weights and scales of a product.
+#[derive(Clone, Copy)]
+struct Format {
+    s8_input: bool,
+    weights: Weights,
+    /// Weights that one scale is for. None if an output has one scale.
+    group: Option<usize>,
+    scale: Scale,
     input_block: usize,
     output_block: usize,
 }
 
-const FORMATS: [Fields; 5] = [
-    Fields {
-        format: Format::S8,
-        load_shape: 0,
-        load_params: 0x102,
-        batch: 0,
-        compute: 0x8000_0000,
-        partial: 0x8600_0000,
-        buffer: 0x80,
-        input_block: 32,
-        output_block: 16,
-    },
-    Fields {
-        format: Format::Group128,
-        load_shape: 0x4c80_0000,
-        load_params: 0x102,
-        batch: 0x4000_0000,
-        compute: 0x8446_0000,
-        partial: 0x8646_0000,
-        buffer: 0,
-        input_block: 16,
-        output_block: 16,
-    },
-    Fields {
-        format: Format::Group16,
-        load_shape: 0x1c80_0000,
-        load_params: 0xd02,
-        batch: 0x1000_0000,
-        compute: 0x9c46_0000,
-        partial: 0x9e46_0000,
-        buffer: 0,
-        input_block: 16,
-        output_block: 16,
-    },
-    Fields {
-        format: Format::Bf16,
-        load_shape: 0x0c60_0000,
-        load_params: 0x102,
-        batch: 0,
-        compute: 0x0436_0000,
-        partial: 0x0636_0000,
-        buffer: 0,
-        input_block: 16,
-        output_block: 8,
-    },
-    Fields {
-        format: Format::Nvfp4,
-        load_shape: 0x1d20_0000,
-        load_params: 0xd02,
-        batch: 0x1000_0000,
-        compute: 0x9c96_0000,
-        partial: 0x9e96_0000,
-        buffer: 0,
-        input_block: 32,
-        output_block: 16,
-    },
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scale {
+    Fp32,
+    Bf16,
+    Fp8,
+    E8m0,
+}
+
+impl Scale {
+    fn read(self, bytes: &[u8]) -> Vec<f64> {
+        const E8M0_BIAS: i32 = 127;
+        match self {
+            Self::Fp32 => Float::Fp32.read(bytes).into_iter().map(f64::from).collect(),
+            Self::Bf16 => Float::Bf16.read(bytes).into_iter().map(f64::from).collect(),
+            Self::Fp8 => bytes.iter().map(|&b| f64::from(fp8(b))).collect(),
+            Self::E8m0 => {
+                let value = |&b: &u8| 2f64.powi(i32::from(b) - E8M0_BIAS);
+                bytes.iter().map(value).collect()
+            }
+        }
+    }
+}
+
+/// Fields of the registers that have the types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Codes {
+    input: u32,
+    weights: u32,
+    group: u32,
+    scale: u32,
+}
+
+impl Codes {
+    fn load_shape(self) -> u32 {
+        self.weights << 20 | self.input << 25 | self.group << 28
+    }
+
+    fn compute(self, results: u32) -> u32 {
+        // Known kernels do not set this bit for these weights. Its function is not known.
+        let multiply = u32::from(!matches!(self.weights, 6 | 12 | 15));
+        let types = self.input << 16 | self.weights << 19 | self.scale << 27;
+        types | results << 24 | multiply << 31
+    }
+
+    fn format(self) -> Result<Format, String> {
+        let unknown = || {
+            let Self {
+                input,
+                weights,
+                group,
+                scale,
+            } = self;
+            format!("CONV types are not known: input {input}, weights {weights}, group {group}, scale {scale}")
+        };
+        let (weights, input_block, output_block) =
+            match (self.input, self.weights, self.group, self.scale) {
+                (0, 0, 0 | 4, 0) | (0, 0, 2..=4, 3) => (Weights::S4, 32, 16),
+                (6, 8, 1, 0 | 2 | 3) | (6, 8, 2, 3) | (6, 8, 4, 0 | 3) => (Weights::Table, 16, 16),
+                (6, 6, 0, 0) => (Weights::Bf16, 16, 8),
+                (6, 4, 2, 0 | 3) | (6, 4, 4, 0) | (6, 15, 2, 5) => (Weights::Fp8, 16, 16),
+                (6, 12, 2, 5) | (6, 18, 1, 3) => (Weights::Fp4, 32, 16),
+                _ => return Err(unknown()),
+            };
+        let scale = match self.scale {
+            0 => Scale::Fp32,
+            2 => Scale::Bf16,
+            3 => Scale::Fp8,
+            5 => Scale::E8m0,
+            _ => return Err(unknown()),
+        };
+        let group = match (self.weights, self.group) {
+            (_, 0) => None,
+            // Each input block has a scale.
+            (15, _) => Some(input_block),
+            (_, group) => Some(8 << group),
+        };
+        Ok(Format {
+            s8_input: self.input == 0,
+            weights,
+            group,
+            scale,
+            input_block,
+            output_block,
+        })
+    }
+}
 
 /// Weights and parameters for one product.
 #[derive(Default)]
@@ -103,6 +135,11 @@ struct Bank {
     weights: Vec<u8>,
     params_flags: u32,
     params: Vec<u8>,
+}
+
+/// Blocks of input channels and of output channels in the load shape.
+fn blocks(shape: u32) -> (u32, u32) {
+    ((shape & 0x1fff) + 1, (shape >> 13 & 0xf) + 1)
 }
 
 #[derive(Default)]
@@ -120,18 +157,47 @@ fn expect(what: &str, value: u32, known: u32) -> Result<(), String> {
 impl Conv {
     pub fn load(&mut self, regs: &Regs, data: Vec<u8>) -> Result<(), String> {
         let flags = regs.get(conv_core::LOAD_FLAGS)?;
+        let shape = regs.get(conv_core::LOAD_SHAPE)?;
+        if flags & LOADS_WEIGHTS != 0 {
+            self.check_space(shape)?;
+        }
         let bank = &mut self.banks[(flags >> BANK_OF_LOAD & 1) as usize];
         if flags & LOADS_WEIGHTS == 0 {
+            if data.len() > PARAMS_BUFFER_BYTES {
+                return Err(format!(
+                    "a CONV bank does not hold {} bytes of parameters",
+                    data.len()
+                ));
+            }
             bank.params_flags = flags & !(1 << BANK_OF_LOAD);
             bank.params = data;
             return Ok(());
         }
         expect("weight load", flags & !(1 << BANK_OF_LOAD), 0x101)?;
-        bank.shape = regs.get(conv_core::LOAD_SHAPE)?;
+        bank.shape = shape;
         for (index, value) in (0..).zip(&mut bank.values) {
             *value = regs.get(conv_core::WEIGHT_LUT0 + index)?;
         }
         bank.weights = data;
+        Ok(())
+    }
+
+    /// The weights of one load can use both halves of the memory if there is no other load.
+    fn check_space(&self, shape: u32) -> Result<(), String> {
+        let loaded = self.banks.iter().filter(|bank| !bank.weights.is_empty());
+        let mut shapes: Vec<_> = loaded.map(|bank| bank.shape).collect();
+        let most = match shapes.is_empty() {
+            true => WEIGHT_BLOCKS,
+            false => WEIGHT_BLOCKS / 2,
+        };
+        shapes.push(shape);
+        for (in_blocks, out_blocks) in shapes.into_iter().map(blocks) {
+            if in_blocks * out_blocks > most {
+                return Err(format!(
+                    "CONV has space for {most} blocks of weights, not {in_blocks} x {out_blocks}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -171,21 +237,31 @@ impl Job {
         const NO_SUMS: u32 = 1 << 22;
         const ADD_SUMS: u32 = 1 << 23;
         const PARTIAL: u32 = 1 << 28;
-        const FP32_OUTPUT: u32 = 0x0200_0000;
+        const S8_OUTPUT: u32 = 0;
+        const BF16_OUTPUT: u32 = 4;
+        const FP32_OUTPUT: u32 = 6;
+        const LOAD_PARAMS: u32 = 0x102;
+        const PADDING_OF_S8: u32 = 0x80;
         const INPUT_AND_WEIGHTS: u32 = 5;
         const SUMS: u32 = 2;
 
         let shape = bank.shape;
-        let fields = FORMATS.iter().find(|f| f.load_shape == shape & !SIZES);
-        let fields = fields.ok_or_else(|| format!("the CONV load {shape:#x} is not known"))?;
-        let in_blocks = (shape & 0x1fff) + 1;
-        let out_blocks = (shape >> 13 & 0xf) + 1;
-        expect("parameter load", bank.params_flags, fields.load_params)?;
+        let codes = Codes {
+            input: shape >> 25 & 7,
+            weights: shape >> 20 & 0x1f,
+            group: shape >> 28 & 7,
+            scale: bank.params_flags >> 10 & 7,
+        };
+        let format = codes.format()?;
+        expect("load", shape & !SIZES, codes.load_shape())?;
+        let (in_blocks, out_blocks) = blocks(shape);
+        let load_params = LOAD_PARAMS | codes.scale << 10;
+        expect("parameter load", bank.params_flags, load_params)?;
 
         let batch = regs.get(conv_core::BATCH)?;
         let rows = (batch >> BATCH & ROWS_M1) + 1;
         let batch_field = (rows - 1) << BATCH;
-        expect("batch", batch, fields.batch | batch_field)?;
+        expect("batch", batch, codes.group << 28 | batch_field)?;
         let array_rows = rows.min(ARRAY_ROWS).next_power_of_two();
         let repeat = (ARRAY_ROWS / array_rows).ilog2();
         let mode = repeat << 30 | (out_blocks - 1) << 26 | (8 * in_blocks - 8);
@@ -193,7 +269,8 @@ impl Job {
         expect("scale", regs.get(REG_SCALE)?, 1.0f32.to_bits())?;
         expect("CRC", regs.get(conv_core::CRC)?, 0)?;
         let buffer = regs.get(conv_core::BUFFER)? & 0xffff;
-        expect("buffer", buffer, fields.buffer)?;
+        let padding = if format.s8_input { PADDING_OF_S8 } else { 0 };
+        expect("buffer", buffer, padding)?;
 
         let pass = regs.get(conv_core::PASS)?;
         let (partial, adds_sums) = match pass.wrapping_sub(batch_field) {
@@ -205,33 +282,29 @@ impl Job {
         };
         let ports = INPUT_AND_WEIGHTS | if adds_sums { SUMS } else { 0 };
         expect("ports", regs.get(conv_core::PORTS)?, ports)?;
-        let results = if partial {
-            expect("computation", compute, fields.partial)?;
-            Results::Partial
-        } else if fields.format == Format::S8 {
-            expect("computation", compute, fields.compute)?;
-            Results::S8
-        } else {
-            expect("computation", compute & !FP32_OUTPUT, fields.compute)?;
-            Results::Float(match compute & FP32_OUTPUT {
-                0 => Float::Bf16,
-                _ => Float::Fp32,
-            })
+        let code = compute >> 24 & 7;
+        expect("computation", compute, codes.compute(code))?;
+        let results = match (code, partial) {
+            (FP32_OUTPUT, true) => Results::Partial,
+            (FP32_OUTPUT, false) => Results::Float(Float::Fp32),
+            (BF16_OUTPUT, false) => Results::Float(Float::Bf16),
+            (S8_OUTPUT, false) if format.s8_input => Results::S8,
+            _ => return Err(format!("the CONV result type {code} is not known")),
         };
         Ok(Self {
-            format: fields.format,
+            format,
             rows: rows as usize,
-            inputs: in_blocks as usize * fields.input_block,
-            outputs: out_blocks as usize * fields.output_block,
+            inputs: in_blocks as usize * format.input_block,
+            outputs: out_blocks as usize * format.output_block,
             results,
             adds_sums,
         })
     }
 
     fn run(&self, bank: &Bank, input: &[u8], sums: &[u8]) -> Result<Vec<u8>, String> {
-        let input: Vec<f64> = match self.format {
-            Format::S8 => input.iter().map(|&b| f64::from(b as i8)).collect(),
-            _ => Float::Bf16.read(input).into_iter().map(f64::from).collect(),
+        let input: Vec<f64> = match self.format.s8_input {
+            true => input.iter().map(|&b| f64::from(b as i8)).collect(),
+            false => Float::Bf16.read(input).into_iter().map(f64::from).collect(),
         };
         if input.len() != self.rows * self.inputs {
             return Err(format!(
@@ -243,15 +316,15 @@ impl Job {
         }
         let (offsets, scales) = bank
             .params
-            .split_at_checked(OFFSET_BYTES)
+            .split_at_checked(self.outputs * Float::Fp32.bytes())
             .ok_or("CONV has no offsets")?;
         if offsets.iter().any(|&b| b != 0) {
             return Err("offsets of CONV results are not known".into());
         }
         let weights = self.weights(bank, scales)?;
-        let output_scales = match self.format {
-            Format::S8 | Format::Bf16 => Some(Float::Fp32.read(scales)),
-            Format::Group128 | Format::Group16 | Format::Nvfp4 => None,
+        let output_scales = match self.format.group {
+            None => Some(Float::Fp32.read(scales)),
+            Some(_) => None,
         };
         if output_scales
             .as_ref()
@@ -291,12 +364,12 @@ impl Job {
 
     /// Weights with their group scales, as rows of `inputs` for each output.
     fn weights(&self, bank: &Bank, scales: &[u8]) -> Result<Vec<f64>, String> {
-        const LINE_INPUTS: usize = 2 * BEAT;
-        const WIDE_LINE_INPUTS: usize = BEAT / 2;
-        let (line_inputs, group) = match self.format {
-            Format::Bf16 => (WIDE_LINE_INPUTS, 8),
-            _ => (LINE_INPUTS, 16),
+        let line_inputs = match self.format.weights {
+            Weights::Bf16 => BEAT / 2,
+            Weights::Fp8 => BEAT,
+            Weights::S4 | Weights::Table | Weights::Fp4 => 2 * BEAT,
         };
+        let group = self.format.output_block;
         let lines = self.inputs / line_inputs;
         let bytes = self.outputs * lines * BEAT;
         if !self.inputs.is_multiple_of(line_inputs) || bank.weights.len() != bytes {
@@ -307,7 +380,6 @@ impl Job {
                 self.outputs
             ));
         }
-        let s4 = |code: u8| f64::from(((code << 4) as i8) >> 4);
         let table = unpack_conv_weight_lut(&bank.values);
         let scales = Scales::new(self, scales)?;
         let mut out = Vec::with_capacity(self.outputs * self.inputs);
@@ -316,19 +388,18 @@ impl Job {
                 let line = output / group * lines + input / line_inputs;
                 let line = (line * group + output % group) * BEAT;
                 let at = input % line_inputs;
-                let weight = if self.format == Format::Bf16 {
-                    let at = line + 2 * at;
-                    f64::from(Float::Bf16.read(&bank.weights[at..at + 2])[0])
-                } else {
-                    let code = bank.weights[line + at / 2] >> (4 * (at % 2)) & 0xf;
-                    match self.format {
-                        Format::Group128 | Format::Group16 => {
-                            f64::from(conv_lut_lookup(&table, code))
-                        }
-                        Format::Nvfp4 => f64::from(FP4[code as usize]),
-                        Format::S8 | Format::Bf16 => s4(code),
+                let code = || bank.weights[line + at / 2] >> (4 * (at % 2)) & 0xf;
+                let weight = match self.format.weights {
+                    Weights::Bf16 => {
+                        let at = line + 2 * at;
+                        Float::Bf16.read(&bank.weights[at..at + 2])[0]
                     }
+                    Weights::Fp8 => fp8(bank.weights[line + at]),
+                    Weights::Table => conv_lut_lookup(&table, code()),
+                    Weights::Fp4 => FP4[code() as usize],
+                    Weights::S4 => f32::from(((code() << 4) as i8) >> 4),
                 };
+                let weight = f64::from(weight);
                 out.push(weight * scales.get(output, input));
             }
         }
@@ -336,71 +407,48 @@ impl Job {
     }
 }
 
-/// Group scales in the order of the parameters.
-enum Scales {
-    None,
-    /// The scales of all outputs for a group, then the next group.
-    Groups {
-        group: usize,
-        outputs: usize,
-        values: Vec<f32>,
-    },
-    /// A beat has the scales of two groups for 16 outputs.
-    Nvfp4 {
-        outputs: usize,
-        values: Vec<f32>,
-    },
+/// Group scales in the order of the parameters: all outputs for the first input block, then the
+/// next input block.
+struct Scales {
+    /// None if an output has one scale. The job uses it later.
+    group: Option<usize>,
+    /// Groups that have their scales next to each other for each output.
+    joined: usize,
+    outputs: usize,
+    values: Vec<f64>,
 }
 
 impl Scales {
     fn new(job: &Job, bytes: &[u8]) -> Result<Self, String> {
         let outputs = job.outputs;
-        let (scales, count) = match job.format {
-            Format::S8 | Format::Bf16 => return Ok(Self::None),
-            Format::Group128 | Format::Group16 => {
-                let (group, values) = match job.format {
-                    Format::Group128 => (128, Float::Fp32.read(bytes)),
-                    _ => (16, bytes.iter().map(|&b| fp8(b)).collect()),
-                };
-                let scales = Self::Groups {
-                    group,
-                    outputs,
-                    values,
-                };
-                (scales, job.inputs / group)
-            }
-            Format::Nvfp4 => {
-                let values = bytes.iter().map(|&b| fp8(b)).collect();
-                (Self::Nvfp4 { outputs, values }, job.inputs / 16)
-            }
+        let mut scales = Self {
+            group: job.format.group,
+            joined: 1,
+            outputs,
+            values: Vec::new(),
         };
-        let (Self::Groups { values, .. } | Self::Nvfp4 { values, .. }) = &scales else {
+        let Some(group) = job.format.group else {
             return Ok(scales);
         };
-        if values.len() != count * outputs {
+        scales.joined = (job.format.input_block / group).max(1);
+        scales.values = job.format.scale.read(bytes);
+        let count = job.inputs / group * outputs;
+        if !job.inputs.is_multiple_of(group) || scales.values.len() != count {
             return Err(format!(
-                "CONV has {} group scales, not {}",
-                values.len(),
-                count * outputs
+                "CONV has {} group scales, not {count}",
+                scales.values.len()
             ));
         }
         Ok(scales)
     }
 
     fn get(&self, output: usize, input: usize) -> f64 {
-        match self {
-            Self::None => 1.0,
-            Self::Groups {
-                group,
-                outputs,
-                values,
-            } => f64::from(values[input / group * outputs + output]),
-            Self::Nvfp4 { outputs, values } => {
-                let group = input / 16;
-                let beat = group / 2 * (outputs / 16) + output / 16;
-                f64::from(values[beat * BEAT + group % 2 * 16 + output % 16])
-            }
-        }
+        let Some(size) = self.group else {
+            return 1.0;
+        };
+        let group = input / size;
+        let row = group / self.joined * self.outputs + output;
+        self.values[row * self.joined + group % self.joined]
     }
 }
 
