@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/kindlingai/open-ax8860/compare/v0.4.0...v0.5.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* ax_tinyc::kernels, the Echo and Experts builders, the activation of a stage, the weight_lut patcher and the codebook tables are gone. Use Source::with_files to compile kernels that include other files.
+
+### Code Refactoring
+
+* remove kernels and model recipes from the compiler ([#53](https://github.com/kindlingai/open-ax8860/issues/53)) ([7adafde](https://github.com/kindlingai/open-ax8860/commit/7adafde8aab89756b0d56e56215ba17a27639d38))
+
 ## [0.4.0](https://github.com/kindlingai/open-ax8860/compare/v0.3.1...v0.4.0) (2026-12-30)
 
 
