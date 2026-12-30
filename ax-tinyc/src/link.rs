@@ -59,8 +59,6 @@ pub enum LinkInst {
         forward: bool,
         distance: u32,
     },
-    /// A word with no known function.
-    Word(u64),
     Interrupt,
     Exit,
 }
@@ -171,7 +169,6 @@ impl LinkInst {
             Self::Jump { forward, distance } => {
                 word(Opcode::Jump, &[(FORWARD, forward.into()), (HIGH, distance)])
             }
-            Self::Word(word) => Ok(word),
             Self::Interrupt => word(Opcode::Interrupt, &[]),
             Self::Exit => word(Opcode::Exit, &[]),
         }

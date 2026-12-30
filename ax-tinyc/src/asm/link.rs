@@ -149,12 +149,6 @@ pub fn parse_link(line: &str) -> Result<LinkStatement, String> {
     let mut address = None;
     let inst = match mnemonic {
         "nop" => LinkInst::Nop,
-        "word" => {
-            let text = ops.take()?;
-            let hex = text.strip_prefix("0x").unwrap_or(text);
-            let word = u64::from_str_radix(hex, 16);
-            LinkInst::Word(word.map_err(|e| format!("{text}: {e}"))?)
-        }
         "add.imm" => LinkInst::AddImm {
             gpr: gpr(ops.take()?)?,
             value: parse_number(ops.take()?)?,
@@ -229,7 +223,6 @@ pub fn print_link(statement: &LinkStatement) -> String {
     match statement.inst {
         LinkInst::Nop => "nop".into(),
         LinkInst::Interrupt => "irq".into(),
-        LinkInst::Word(word) => format!("word {word:#018x}"),
         LinkInst::AddImm { gpr, value } => format!("add.imm r{gpr}, {}", number(value)),
         LinkInst::BranchZ { gpr, distance } => format!("bz r{gpr}, {}", number(distance)),
         LinkInst::Jump { forward, distance } => {

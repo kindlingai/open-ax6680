@@ -463,7 +463,6 @@ impl Chips {
     ) -> Result<bool, String> {
         match thread.insts[thread.at] {
             LinkInst::Nop | LinkInst::Interrupt => {}
-            LinkInst::Word(word) => return Err(format!("{word:#x} has no known function")),
             LinkInst::AddImm { gpr, value } => {
                 let gpr = &mut thread.gprs[usize::from(gpr)];
                 *gpr = gpr.wrapping_add(value);

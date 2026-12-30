@@ -452,6 +452,15 @@ impl Steps {
     }
 }
 
+fn steps() -> Source {
+    let read = |name: &str| match name {
+        "total.axk" => Ok(TOTAL.into()),
+        "double.axk" => Ok(DOUBLE.into()),
+        _ => read(name),
+    };
+    Source::with_files(STEPS, &read).expect("a source")
+}
+
 fn check_steps(modules: &[Module], commands: &[Commands], seed: u64) -> Result<(), String> {
     /// The hosts wait this number of times for a kernel that does not stop.
     const MOST_WAITS: usize = 200_000;
@@ -500,12 +509,7 @@ fn check_steps(modules: &[Module], commands: &[Commands], seed: u64) -> Result<(
 
 #[test]
 fn commands_use_channels() {
-    let read = |name: &str| match name {
-        "total.axk" => Ok(TOTAL.into()),
-        "double.axk" => Ok(DOUBLE.into()),
-        _ => read(name),
-    };
-    let source = Source::with_files(STEPS, &read).expect("a source");
+    let source = steps();
     for (cores, rounds) in [(1, 1), (4, 1), (1, 2), (4, 2)] {
         let chips = 1 << rounds;
         let machine = [format!("n_cores={cores}"), format!("rounds={rounds}")];
@@ -530,15 +534,18 @@ fn commands_use_channels() {
 /// The assembler keeps the names of the addresses in the text, and needs values for the kernel.
 #[test]
 fn channels_convert_both_ways() {
-    let mut module = modules("all_reduce_halving.axk", 4, "rounds=2", 2).swap_remove(1);
-    let text = asm::print(&module).expect("print");
-    assert_eq!(asm::parse(&text).expect("parse"), module);
-    assert!(asm::write_axmodel(&module).is_err());
-    let link = module.link.as_mut().expect("link");
-    link.bind(|of| Some(u64::from(of.chip) << 40 | of.name.len() as u64));
-    let axmodel = asm::write_axmodel(&module).expect("assemble");
-    let again = asm::read_axmodel(&axmodel).expect("disassemble");
-    assert_eq!(again.link, module.link);
+    let sum = modules("all_reduce_halving.axk", 4, "rounds=2", 2).swap_remove(1);
+    let commands = steps().module(&[]).expect("a module");
+    for mut module in [sum, commands] {
+        let text = asm::print(&module).expect("print");
+        assert_eq!(asm::parse(&text).expect("parse"), module);
+        assert!(asm::write_axmodel(&module).is_err());
+        let link = module.link.as_mut().expect("link");
+        link.bind(|of| Some(u64::from(of.chip) << 40 | of.name.len() as u64));
+        let axmodel = asm::write_axmodel(&module).expect("assemble");
+        let again = asm::read_axmodel(&axmodel).expect("disassemble");
+        assert_eq!(again.link, module.link);
+    }
 }
 
 #[test]
