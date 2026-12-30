@@ -13,6 +13,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("full_attention_bf16.axk", FULL_ATTENTION_BF16),
     ("experts_nvfp4.axk", EXPERTS_NVFP4),
     ("expert_slots_nvfp4.axk", EXPERT_SLOTS_NVFP4),
+    ("expert_slots_vq4.axk", EXPERT_SLOTS_VQ4),
     ("hyper_mix_nvfp4.axk", HYPER_MIX_NVFP4),
     ("hyper_step_nvfp4.axk", HYPER_STEP_NVFP4),
     ("gated_block_nvfp4.axk", GATED_BLOCK_NVFP4),
@@ -31,6 +32,7 @@ pub const FULL_ATTENTION_BF16: &str = include_str!("../kernels/full_attention_bf
 /// The convolution, SiLU and norm of the inputs of linear attention.
 pub const CAUSAL_CONV_HEADS_BF16: &str = include_str!("../kernels/causal_conv_heads_bf16.axk");
 /// The sums of gated experts, with different experts for each row. It must be in a resident block.
+pub const EXPERT_SLOTS_VQ4: &str = include_str!("../kernels/expert_slots_vq4.axk");
 pub const EXPERT_SLOTS_NVFP4: &str = include_str!("../kernels/expert_slots_nvfp4.axk");
 /// A gated block with its three products.
 pub const GATED_BLOCK_NVFP4: &str = include_str!("../kernels/gated_block_nvfp4.axk");

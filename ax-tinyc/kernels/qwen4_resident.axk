@@ -27,7 +27,7 @@ resident {
     # One command runs its kernels in this order. A layer with linear attention is one command, from
     # `experts` of the layer before it to `step_router`. Full attention needs the host after
     # `qsa_in`.
-    run experts = "expert_slots_nvfp4.axk" (n_cores, batch, hidden, experts)
+    run experts = "expert_slots_vq4.axk" (n_cores, batch, hidden, experts)
     run mix = "hyper_mix_nvfp4.axk" (n_cores, batch, hidden)
     run step = "hyper_step_nvfp4.axk" (n_cores, batch, hidden)
     run gdn_in = "product_nvfp4.axk" (n_cores, batch, inputs = hidden, outputs = 12800)
