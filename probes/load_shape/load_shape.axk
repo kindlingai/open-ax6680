@@ -1,0 +1,41 @@
+# The time to load the same weights to OCM in lines of different lengths.
+#
+#   width = 128: 64 bytes for each line, with `slices` slices next to each other, as `down` in split_experts.
+#   width = 128, apart = 1: each slice has its own block, so all its lines are contiguous.
+kernel load_shape
+
+param n_cores = 4 in [1, 2, 4]
+param slices = 8 in 1..=64
+param width = 128 in [64, 128, 256, 512, 1024]
+param apart = 0 in 0..=1
+param rows = 1280 in 128..=5120 step 128
+param rounds = 4 in 1..=64
+
+cores n_cores
+
+for s in 0..slices * cores {
+    input w[s] fp4[rounds * rows, width]
+}
+output y fp4[cores, 128, slices * width]
+
+segment {
+    if apart == 1 {
+        buffer d[2] fp4[slices, rows, width]
+        for r in 0..rounds {
+            for i in 0..slices {
+                d[r % 2][i, :, :] = load w[core * slices + i][rows * r..+rows, :] on sdma[r % 2]
+            }
+        }
+        for i in 0..slices {
+            y[core, :, width * i..+width] = store d[(rounds - 1) % 2][i, ..128, :]
+        }
+    } else {
+        buffer d[2] fp4[rows, slices * width]
+        for r in 0..rounds {
+            for i in 0..slices {
+                d[r % 2][:, width * i..+width] = load w[core * slices + i][rows * r..+rows, :] on sdma[r % 2]
+            }
+        }
+        y[core] = store d[(rounds - 1) % 2][..128, :]
+    }
+}
