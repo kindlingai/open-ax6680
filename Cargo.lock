@@ -44,6 +44,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-ax8860-client"
+version = "0.3.1"
+
+[[package]]
 name = "open-ax8860-prof"
 version = "0.3.1"
 dependencies = [
@@ -54,6 +58,7 @@ dependencies = [
 name = "open-ax8860-sim"
 version = "0.3.1"
 dependencies = [
+ "open-ax8860-client",
  "open-ax8860-tinyc",
 ]
 

@@ -4,7 +4,7 @@ use super::{give, report, Users, MEMORY};
 use std::ffi::{c_char, c_int, c_void};
 
 const INIT: &str = "AX_SYS_Init";
-pub static USERS: Users = Users::new();
+pub(crate) static USERS: Users = Users::new();
 
 #[no_mangle]
 pub extern "C" fn AX_SYS_Init() -> c_int {

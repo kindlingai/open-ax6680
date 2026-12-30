@@ -1,5 +1,6 @@
 //! DRAM that the host and the chip share.
 
+use crate::protocol::Range;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::BTreeMap;
 use std::ptr::copy_nonoverlapping;
@@ -35,15 +36,19 @@ impl Drop for Block {
     }
 }
 
-#[derive(Default)]
 struct Blocks {
     by_address: BTreeMap<u64, Block>,
     end: u64,
 }
 
 /// All allocations. An access outside of them is an error, and not a read of other data.
-#[derive(Default)]
 pub struct Memory(RwLock<Blocks>);
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy)]
 enum View {
@@ -53,9 +58,14 @@ enum View {
 
 impl Memory {
     pub const fn new() -> Self {
+        Self::starting_at(FIRST_ADDRESS)
+    }
+
+    /// Memory where all physical addresses are `first` or more.
+    pub const fn starting_at(first: u64) -> Self {
         Self(RwLock::new(Blocks {
             by_address: BTreeMap::new(),
-            end: 0,
+            end: first,
         }))
     }
 
@@ -87,7 +97,7 @@ impl Memory {
         }
         let mut blocks = self.0.write().unwrap_or_else(PoisonError::into_inner);
         // A page that no block uses is after each block.
-        let address = blocks.end.max(FIRST_ADDRESS).next_multiple_of(align);
+        let address = blocks.end.next_multiple_of(align);
         blocks.end = address + bytes.next_multiple_of(PAGE) + PAGE;
         blocks.by_address.insert(address, block);
         Ok((address, host))
@@ -112,7 +122,10 @@ impl Memory {
         let below = blocks.by_address.range(..=address).next_back();
         if let Some((start, block)) = below {
             let offset = (address - start) as usize;
-            if offset + bytes <= block.layout.size() {
+            if offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= block.layout.size())
+            {
                 return Ok(access(block, offset));
             }
         }
@@ -141,6 +154,29 @@ impl Memory {
             // SAFETY: `with` checked the range.
             unsafe { copy(data.as_ptr(), block.device.add(offset), data.len()) };
         })
+    }
+
+    /// Read ranges one after the other.
+    pub fn read_all(&self, ranges: &[Range]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        for range in ranges {
+            self.check(range.address, range.bytes)?;
+            let start = out.len();
+            out.resize(start + range.bytes as usize, 0);
+            self.read(range.address, &mut out[start..])?;
+        }
+        Ok(out)
+    }
+
+    /// Write data to ranges one after the other.
+    pub fn write_all(&self, ranges: &[Range], mut data: &[u8]) -> Result<(), String> {
+        for range in ranges {
+            let split = data.split_at_checked(range.bytes as usize);
+            let (part, rest) = split.ok_or("the data is shorter than its ranges")?;
+            self.write(range.address, part)?;
+            data = rest;
+        }
+        Ok(())
     }
 
     fn move_cache(&self, address: u64, bytes: u64, to: View) -> Result<(), String> {

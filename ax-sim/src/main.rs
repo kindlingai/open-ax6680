@@ -1,15 +1,20 @@
+use ax_client::protocol::DEFAULT_ADDRESS;
 use ax_sim::timing::{simulate, Costs, Report};
+use std::io::Write;
+use std::net::TcpListener;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: ax-sim [--set <cost>=<value>]... [--host-ms <ms>] <kernel.axmodel>...
-       ax-sim install <directory>
+       ax-sim serve [<address>:<port>]
 
 Predicts the time of each kernel. With --host-ms, the kernels are one pass of a model and
 the last lines give the wall time of a pass with that much host work.
   --set      replace a cost of the timing model, in cycles of 1 ns
 
-install makes libax_sys.so, libax_engine.so and libax_interpreter.so in a directory. They run
-kernels on the CPU and not on a device.";
+serve runs kernels on the CPU for programs that use the ax-client library in place of
+libax_sys.so, libax_engine.so and libax_interpreter.so. The programs find the server with the
+variable AX_SIM_SERVER=<host>:<port>. The default for both is 127.0.0.1:8860. With port 0, the
+system selects a port.";
 
 struct Args {
     costs: Costs,
@@ -82,11 +87,13 @@ fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn install(directory: &str) -> Result<(), String> {
-    for link in ax_sim::runtime::install(directory.as_ref())? {
-        println!("{}", link.display());
-    }
-    Ok(())
+fn serve(address: &str) -> Result<(), String> {
+    let describe = |error: std::io::Error| format!("{address}: {error}");
+    let listener = TcpListener::bind(address).map_err(describe)?;
+    println!("listening on {}", listener.local_addr().map_err(describe)?);
+    // A program can wait for this line in a pipe.
+    std::io::stdout().flush().map_err(describe)?;
+    ax_sim::server::serve(&listener).map_err(describe)
 }
 
 fn finish(result: Result<(), String>) -> ExitCode {
@@ -101,9 +108,14 @@ fn finish(result: Result<(), String>) -> ExitCode {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    if let [command, directory] = words.as_slice() {
-        if command == "install" {
-            return finish(install(directory));
+    if let Some(("serve", rest)) = words.split_first().map(|(w, rest)| (w.as_str(), rest)) {
+        match rest {
+            [] => return finish(serve(DEFAULT_ADDRESS)),
+            [address] => return finish(serve(address)),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
         }
     }
     let args = match parse_args(words.into_iter()) {

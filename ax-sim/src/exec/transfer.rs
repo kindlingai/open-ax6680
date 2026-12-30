@@ -1,7 +1,8 @@
 //! Transfers of the DMA streams, and the data between a stream and its unit.
 
-use super::memory::{Memory, ADDRESS_UNIT};
+use super::dram::{add_range, AddressSpace};
 use crate::timing::unit::{uses_dram, Port, Regs};
+use ax_client::ADDRESS_UNIT;
 use ax_tinyc::axmodel::crc32_mpeg2;
 use ax_tinyc::regs::{ocm_dma, system_dma};
 
@@ -117,22 +118,36 @@ impl Transfer {
     }
 
     /// Read all lines.
-    pub fn read(mut self, ocm: &[u8], memory: &Memory, fifo: &mut Fifo) -> Result<(), String> {
-        let mut line = vec![0; self.line_bytes];
-        let mut all = Vec::new();
+    pub fn read(
+        mut self,
+        ocm: &[u8],
+        memory: &mut AddressSpace,
+        fifo: &mut Fifo,
+    ) -> Result<(), String> {
+        let mut data = Vec::new();
+        let mut ranges = Vec::new();
         while self.done < self.lines {
             let address = self.next_address();
             match self.dram {
-                Some(base) => memory.read(base.wrapping_add(address.into()), &mut line)?,
-                None => line.copy_from_slice(&ocm[ocm_range(ocm, address, self.line_bytes)?]),
-            }
-            fifo.push(&line);
-            // The CRC includes the zeros that fill the last beat of a line.
-            if self.crc != 0 {
-                all.extend_from_slice(&line);
-                all.resize(all.len().next_multiple_of(BEAT), 0);
+                Some(base) => {
+                    let address = base.wrapping_add(address.into());
+                    add_range(&mut ranges, address, self.line_bytes as u64);
+                }
+                None => data.extend_from_slice(&ocm[ocm_range(ocm, address, self.line_bytes)?]),
             }
             self.done += 1;
+        }
+        if self.dram.is_some() {
+            data = memory.read(ranges)?;
+        }
+        let mut all = Vec::new();
+        for line in data.chunks_exact(self.line_bytes) {
+            fifo.push(line);
+            // The CRC includes the zeros that fill the last beat of a line.
+            if self.crc != 0 {
+                all.extend_from_slice(line);
+                all.resize(all.len().next_multiple_of(BEAT), 0);
+            }
         }
         if self.crc != 0 && crc32_mpeg2(&all) != self.crc {
             return Err("the data does not have the CRC of the transfer".into());
@@ -144,16 +159,21 @@ impl Transfer {
     pub fn write(
         &mut self,
         ocm: &mut [u8],
-        memory: &Memory,
+        memory: &mut AddressSpace,
         fifo: &mut Fifo,
     ) -> Result<bool, String> {
         let padded = self.line_bytes.next_multiple_of(BEAT);
         let before = self.done;
+        let (mut ranges, mut data) = (Vec::new(), Vec::new());
         while self.done < self.lines && fifo.len() >= padded {
             let address = self.next_address();
             let line = &fifo.take(padded)[..self.line_bytes];
             match (self.dram, self.combine) {
-                (Some(base), _) => memory.write(base.wrapping_add(address.into()), line)?,
+                (Some(base), _) => {
+                    let address = base.wrapping_add(address.into());
+                    add_range(&mut ranges, address, self.line_bytes as u64);
+                    data.extend_from_slice(line);
+                }
                 (None, Combine::Replace) => {
                     let range = ocm_range(ocm, address, self.line_bytes)?;
                     ocm[range].copy_from_slice(line);
@@ -164,6 +184,9 @@ impl Transfer {
                 }
             }
             self.done += 1;
+        }
+        if !ranges.is_empty() {
+            memory.write(ranges, data)?;
         }
         Ok(self.done > before)
     }

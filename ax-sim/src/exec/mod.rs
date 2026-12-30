@@ -9,10 +9,11 @@
 mod chip;
 mod conv;
 mod dau;
-mod memory;
+mod dram;
 mod number;
 mod teng;
 mod transfer;
 
+pub use ax_client::{Memory, ADDRESS_UNIT};
 pub use chip::{Chip, Kernel};
-pub use memory::{Memory, ADDRESS_UNIT};
+pub use dram::Dram;

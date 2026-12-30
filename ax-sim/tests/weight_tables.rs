@@ -13,9 +13,9 @@ const GROUP: usize = 16;
 
 /// Run a kernel. `inputs` has the data of each input of the module. The byte offsets stay 0.
 fn run(module: &Module, inputs: &[&[u8]]) -> Vec<f32> {
-    let memory = Memory::new();
+    let mut memory = Memory::new();
     let axmodel = write_axmodel(module).expect("a kernel");
-    let kernel = Kernel::from_axmodel(&memory, &axmodel).expect("an image");
+    let kernel = Kernel::from_axmodel(&axmodel).expect("an image");
     let mut arguments = Vec::new();
     for region in kernel.inputs().iter().chain(kernel.outputs()) {
         let block = memory.alloc(region.bytes, ADDRESS_UNIT, false);
@@ -26,7 +26,9 @@ fn run(module: &Module, inputs: &[&[u8]]) -> Vec<f32> {
         }
         arguments.push(address);
     }
-    Chip::default().run(&kernel, &arguments).expect("a run");
+    Chip::default()
+        .run(&kernel, &arguments, &mut memory)
+        .expect("a run");
     let mut out = vec![0; kernel.outputs()[0].bytes as usize];
     memory
         .read(arguments[kernel.inputs().len()], &mut out)

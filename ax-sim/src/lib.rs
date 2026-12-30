@@ -12,7 +12,7 @@
 
 pub mod exec;
 pub mod link;
-pub mod runtime;
+pub mod server;
 pub mod timing;
 
 /// Decode an IEEE-style FP8 E4M3FN byte (bias 7, no inf) to f32.

@@ -223,9 +223,9 @@ mod tests {
     /// Run a case in the simulator with the inputs of `ax-bench test`. Gives the checksums of the
     /// outputs, and all tensors.
     fn simulate(case: &Case) -> Result<(Vec<u32>, Tensors), String> {
-        let memory = Memory::new();
+        let mut memory = Memory::new();
         let module = (case.kernel)()?;
-        let kernel = Kernel::from_axmodel(&memory, &write_axmodel(&module)?)?;
+        let kernel = Kernel::from_axmodel(&write_axmodel(&module)?)?;
         let mut random = Random::new(1);
         let mut tensors = Tensors::new();
         let mut arguments = Vec::new();
@@ -239,7 +239,7 @@ mod tests {
             }
             tensors.insert(region.name.clone(), data);
         }
-        Chip::default().run(&kernel, &arguments)?;
+        Chip::default().run(&kernel, &arguments, &mut memory)?;
         let mut sums = Vec::new();
         let addresses = &arguments[kernel.inputs().len()..];
         for (region, &address) in kernel.outputs().iter().zip(addresses) {

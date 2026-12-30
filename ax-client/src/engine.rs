@@ -1,8 +1,9 @@
 //! `libax_engine.so`: kernels in `.axmodel` files.
 
-use super::{buffer, bytes_at, give, lock, report, sys, Users, MEMORY};
-use crate::exec::{Kernel, ADDRESS_UNIT};
-use ax_tinyc::asm::{read_arguments, Argument};
+use super::{
+    buffer, bytes_at, give, lock, report, sys, Kernel, Users, ADDRESS_UNIT, MEMORY, SERVER,
+};
+use crate::protocol::{Request, Tensor};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null_mut;
@@ -14,55 +15,55 @@ static MODELS: Mutex<Option<HashMap<usize, Arc<Model>>>> = Mutex::new(None);
 
 #[repr(C)]
 pub struct AxEngineNpuAttr {
-    e_hard_mode: i32,
-    reserve: [u32; 8],
+    pub e_hard_mode: i32,
+    pub reserve: [u32; 8],
 }
 
 #[repr(C)]
 pub struct AxEngineIoMeta {
-    p_name: *mut c_char,
-    p_shape: *mut i32,
-    n_shape_size: u8,
-    e_layout: i32,
-    e_memory_type: i32,
-    e_data_type: i32,
-    p_extra_meta: *mut c_void,
-    n_size: u64,
-    n_quantization_value: u32,
-    p_stride: *mut i32,
-    u64_reserved: [u64; 8],
+    pub p_name: *mut c_char,
+    pub p_shape: *mut i32,
+    pub n_shape_size: u8,
+    pub e_layout: i32,
+    pub e_memory_type: i32,
+    pub e_data_type: i32,
+    pub p_extra_meta: *mut c_void,
+    pub n_size: u64,
+    pub n_quantization_value: u32,
+    pub p_stride: *mut i32,
+    pub u64_reserved: [u64; 8],
 }
 
 #[repr(C)]
 pub struct AxEngineIoInfo {
-    p_inputs: *mut AxEngineIoMeta,
-    n_input_size: u32,
-    p_outputs: *mut AxEngineIoMeta,
-    n_output_size: u32,
-    n_max_batch_size: u32,
-    b_dynamic_batch_size: i32,
-    u64_reserved: [u64; 11],
+    pub p_inputs: *mut AxEngineIoMeta,
+    pub n_input_size: u32,
+    pub p_outputs: *mut AxEngineIoMeta,
+    pub n_output_size: u32,
+    pub n_max_batch_size: u32,
+    pub b_dynamic_batch_size: i32,
+    pub u64_reserved: [u64; 11],
 }
 
 #[repr(C)]
 pub struct AxEngineIoBuffer {
-    phy_addr: u64,
-    p_vir_addr: *mut c_void,
-    n_size: u64,
-    p_stride: *mut i32,
-    n_stride_size: u8,
-    u64_reserved: [u64; 11],
+    pub phy_addr: u64,
+    pub p_vir_addr: *mut c_void,
+    pub n_size: u64,
+    pub p_stride: *mut i32,
+    pub n_stride_size: u8,
+    pub u64_reserved: [u64; 11],
 }
 
 #[repr(C)]
 pub struct AxEngineIo {
-    p_inputs: *mut AxEngineIoBuffer,
-    n_input_size: u32,
-    p_outputs: *mut AxEngineIoBuffer,
-    n_output_size: u32,
-    n_batch_size: u32,
-    p_io_setting: *mut c_void,
-    u64_reserved: [u64; 11],
+    pub p_inputs: *mut AxEngineIoBuffer,
+    pub n_input_size: u32,
+    pub p_outputs: *mut AxEngineIoBuffer,
+    pub n_output_size: u32,
+    pub n_batch_size: u32,
+    pub p_io_setting: *mut c_void,
+    pub u64_reserved: [u64; 11],
 }
 
 /// Descriptions of tensors, and the memory that they point to.
@@ -73,11 +74,11 @@ struct Metas {
 }
 
 impl Metas {
-    fn new(arguments: &[Argument]) -> Result<Self, String> {
+    fn new(tensors: &[Tensor]) -> Result<Self, String> {
         let (mut metas, mut names, mut shapes) = (Vec::new(), Vec::new(), Vec::new());
-        for argument in arguments {
-            let name = CString::new(argument.name.as_str()).map_err(|e| e.to_string())?;
-            let mut shape: Vec<i32> = argument.shape.iter().map(|&d| d as i32).collect();
+        for tensor in tensors {
+            let name = CString::new(tensor.name.as_str()).map_err(|e| e.to_string())?;
+            let mut shape: Vec<i32> = tensor.shape.iter().map(|&d| d as i32).collect();
             metas.push(AxEngineIoMeta {
                 p_name: name.as_ptr().cast_mut(),
                 p_shape: shape.as_mut_ptr(),
@@ -87,7 +88,7 @@ impl Metas {
                 e_memory_type: 0,
                 e_data_type: 0,
                 p_extra_meta: null_mut(),
-                n_size: argument.bytes(),
+                n_size: tensor.bytes,
                 n_quantization_value: 0,
                 p_stride: null_mut(),
                 u64_reserved: [0; 8],
@@ -112,7 +113,7 @@ enum Source {
 }
 
 struct Model {
-    kernel: Kernel<'static>,
+    kernel: Kernel,
     sources: Vec<Source>,
     zeros: u64,
     info: AxEngineIoInfo,
@@ -134,12 +135,13 @@ impl Drop for Model {
 impl Model {
     fn new(axmodel: &[u8]) -> Result<Self, String> {
         const OFFSET_BYTES: u64 = 4;
-        let kernel = Kernel::from_axmodel(&MEMORY, axmodel)?;
-        let (inputs, outputs) = read_arguments(axmodel)?;
-        let find = |all: &[Argument], name: &str| all.iter().position(|a| a.name == name);
+        let kernel = Kernel::load(&Request::LoadAxmodel(axmodel.to_vec()))?;
+        let loaded = &kernel.0;
+        let (inputs, outputs) = (&loaded.declared_inputs, &loaded.declared_outputs);
+        let find = |all: &[Tensor], name: &str| all.iter().position(|t| t.name == name);
         let mut sources = Vec::new();
-        for region in kernel.inputs() {
-            sources.push(match find(&inputs, &region.name) {
+        for region in &loaded.inputs {
+            sources.push(match find(inputs, &region.name) {
                 Some(index) => Source::Input(index),
                 None if region.name.ends_with("_offset") && region.bytes == OFFSET_BYTES => {
                     Source::Zeros
@@ -147,12 +149,12 @@ impl Model {
                 None => return Err(format!("the file does not declare {}", region.name)),
             });
         }
-        for region in kernel.outputs() {
-            let index = find(&outputs, &region.name);
+        for region in &loaded.outputs {
+            let index = find(outputs, &region.name);
             let index = index.ok_or_else(|| format!("the file does not declare {}", region.name));
             sources.push(Source::Output(index?));
         }
-        let (mut inputs, mut outputs) = (Metas::new(&inputs)?, Metas::new(&outputs)?);
+        let (mut inputs, mut outputs) = (Metas::new(inputs)?, Metas::new(outputs)?);
         let info = AxEngineIoInfo {
             p_inputs: inputs.metas.as_mut_ptr(),
             n_input_size: inputs.metas.len() as u32,
@@ -184,9 +186,8 @@ impl Model {
         if counts != known {
             return Err(format!("the tensor counts are {counts:?}, not {known:?}"));
         }
-        let regions = self.kernel.inputs().iter().chain(self.kernel.outputs());
         let mut arguments = Vec::new();
-        for (region, source) in regions.zip(&self.sources) {
+        for (region, source) in self.kernel.regions().zip(&self.sources) {
             let given = match *source {
                 Source::Input(index) => &*io.p_inputs.add(index),
                 Source::Output(index) => &*io.p_outputs.add(index),
@@ -195,10 +196,9 @@ impl Model {
                     continue;
                 }
             };
-            let (address, size) = (given.phy_addr, given.n_size);
-            arguments.push(buffer(&region.name, address, size, region.bytes)?);
+            arguments.push(buffer(region, given.phy_addr, given.n_size)?);
         }
-        super::run(&self.kernel, &arguments)
+        self.kernel.run(arguments)
     }
 }
 
@@ -212,15 +212,20 @@ fn model(handle: *mut c_void) -> Result<Arc<Model>, String> {
 
 #[no_mangle]
 pub extern "C" fn AX_ENGINE_GetVersion() -> *const c_char {
-    concat!("ax-sim ", env!("CARGO_PKG_VERSION"), "\0")
+    concat!("ax-client ", env!("CARGO_PKG_VERSION"), "\0")
         .as_ptr()
         .cast()
 }
 
 #[no_mangle]
 pub extern "C" fn AX_ENGINE_Init(_attr: *const AxEngineNpuAttr) -> c_int {
-    let result = sys::USERS.check("AX_SYS_Init").map(|()| USERS.add());
-    report("AX_ENGINE_Init", result)
+    let init = || {
+        sys::USERS.check("AX_SYS_Init")?;
+        SERVER.connect()?;
+        USERS.add();
+        Ok(())
+    };
+    report("AX_ENGINE_Init", init())
 }
 
 #[no_mangle]

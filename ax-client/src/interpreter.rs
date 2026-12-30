@@ -2,8 +2,8 @@
 //!
 //! The tasks of a stream run in order. The priority of a stream has no effect here.
 
-use super::{buffer, bytes_at, give, lock, report, Users, ERROR, MEMORY, OK};
-use crate::exec::Kernel;
+use super::{buffer, bytes_at, give, lock, report, Kernel, Users, ERROR, SERVER};
+use crate::protocol::Request;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null;
@@ -21,60 +21,60 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 
 #[repr(C)]
 pub struct AxNpuIoMeta {
-    name: *const c_char,
-    size: u64,
-    offset: u64,
+    pub name: *const c_char,
+    pub size: u64,
+    pub offset: u64,
     /// 0 for an input.
-    io_type: u32,
-    mem_type: u32,
-    flags: u8,
-    _pad: [u8; 15],
+    pub io_type: u32,
+    pub mem_type: u32,
+    pub flags: u8,
+    pub _pad: [u8; 15],
 }
 
 #[repr(C)]
 pub struct AxNpuIoInfo {
-    io_meta: *const AxNpuIoMeta,
-    io_num: u32,
-    _pad0: u32,
-    io_meta_copy: *const AxNpuIoMeta,
-    io_num_copy: u32,
-    _pad1: u32,
+    pub io_meta: *const AxNpuIoMeta,
+    pub io_num: u32,
+    pub _pad0: u32,
+    pub io_meta_copy: *const AxNpuIoMeta,
+    pub io_num_copy: u32,
+    pub _pad1: u32,
     /// The type of this data is not known, so it is null here.
-    io_specs: *const c_void,
-    _reserved: u64,
-    total_specs: u32,
-    specs_off: u32,
-    input_num: u32,
-    input_off: u32,
-    output_num: u32,
-    output_off: u32,
-    swap_num: u32,
-    swap_off: u32,
-    param_num: u32,
-    param_off: u32,
-    shared_num: u32,
-    shared_off: u32,
+    pub io_specs: *const c_void,
+    pub _reserved: u64,
+    pub total_specs: u32,
+    pub specs_off: u32,
+    pub input_num: u32,
+    pub input_off: u32,
+    pub output_num: u32,
+    pub output_off: u32,
+    pub swap_num: u32,
+    pub swap_off: u32,
+    pub param_num: u32,
+    pub param_off: u32,
+    pub shared_num: u32,
+    pub shared_off: u32,
 }
 
 #[repr(C)]
 pub struct AxNpuStreamAttr {
-    priority: u8,
-    stream_type: u8,
+    pub priority: u8,
+    pub stream_type: u8,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AxNpuStreamId {
-    id: u16,
-    priority: u8,
-    stream_type: u8,
+    pub id: u16,
+    pub priority: u8,
+    pub stream_type: u8,
 }
 
 #[repr(C)]
 pub struct AxNpuIoBuf {
-    phy_addr: u64,
-    vir_addr: *mut c_void,
-    size: u64,
+    pub phy_addr: u64,
+    pub vir_addr: *mut c_void,
+    pub size: u64,
 }
 
 type FinishCallback = unsafe extern "C" fn(
@@ -87,23 +87,23 @@ type FinishCallback = unsafe extern "C" fn(
 
 #[repr(C)]
 pub struct AxNpuTask {
-    io_bufs: *const AxNpuIoBuf,
-    io_count: u32,
-    _pad: u32,
-    finish_cb: Option<FinishCallback>,
-    user_data: *mut c_void,
+    pub io_bufs: *const AxNpuIoBuf,
+    pub io_count: u32,
+    pub _pad: u32,
+    pub finish_cb: Option<FinishCallback>,
+    pub user_data: *mut c_void,
 }
 
 #[repr(C)]
 pub struct AxNpuTaskAttr {
-    reserved0: u32,
-    priority: u32,
-    stream_id: AxNpuStreamId,
-    reserved1: u32,
+    pub reserved0: u32,
+    pub priority: u32,
+    pub stream_id: AxNpuStreamId,
+    pub reserved1: u32,
 }
 
 struct Model {
-    kernel: Kernel<'static>,
+    kernel: Kernel,
     info: AxNpuIoInfo,
     _metas: Vec<AxNpuIoMeta>,
     _names: Vec<CString>,
@@ -115,10 +115,10 @@ unsafe impl Sync for Model {}
 
 impl Model {
     fn new(neu: &[u8]) -> Result<Self, String> {
-        let kernel = Kernel::new(&MEMORY, neu)?;
-        let inputs = kernel.inputs().len();
+        let kernel = Kernel::load(&Request::LoadNeu(neu.to_vec()))?;
+        let inputs = kernel.0.inputs.len();
         let (mut metas, mut names) = (Vec::new(), Vec::new());
-        for (index, region) in kernel.inputs().iter().chain(kernel.outputs()).enumerate() {
+        for (index, region) in kernel.regions().enumerate() {
             let name = CString::new(region.name.as_str()).map_err(|e| e.to_string())?;
             metas.push(AxNpuIoMeta {
                 name: name.as_ptr(),
@@ -177,7 +177,7 @@ unsafe impl Send for Task {}
 
 fn work(tasks: Receiver<Task>) {
     for task in tasks {
-        let result = super::run(&task.model.kernel, &task.arguments);
+        let result = task.model.kernel.run(task.arguments);
         let status = report("a task of a stream", result);
         // The caller can release the kernel as soon as the callback starts.
         drop(task.model);
@@ -198,8 +198,8 @@ fn model(handle: u32) -> Result<Arc<Model>, String> {
 
 #[no_mangle]
 pub extern "C" fn AX_NPU_Init_with_attr(_attr: *const c_void) -> c_int {
-    USERS.add();
-    OK
+    let result = SERVER.connect().map(|()| USERS.add());
+    report("AX_NPU_Init_with_attr", result)
 }
 
 /// # Safety
@@ -271,7 +271,7 @@ pub unsafe extern "C" fn AX_NPU_Create_stream(
             },
         )?;
         let (sender, tasks) = channel();
-        let worker = thread::Builder::new().name(format!("ax-sim stream {id}"));
+        let worker = thread::Builder::new().name(format!("ax-client stream {id}"));
         let worker = worker.spawn(move || work(tasks));
         worker.map_err(|e| e.to_string())?;
         streams.insert(id, sender);
@@ -311,12 +311,10 @@ pub unsafe extern "C" fn AX_NPU_Create_task(
             let (given, known) = (task.io_count, model.info.io_num);
             return Err(format!("the task has {given} tensors, not {known}"));
         }
-        let kernel = &model.kernel;
         let mut arguments = Vec::new();
-        for (index, region) in kernel.inputs().iter().chain(kernel.outputs()).enumerate() {
+        for (index, region) in model.kernel.regions().enumerate() {
             let given = &*task.io_bufs.add(index);
-            let (address, size) = (given.phy_addr, given.size);
-            arguments.push(buffer(&region.name, address, size, region.bytes)?);
+            arguments.push(buffer(region, given.phy_addr, given.size)?);
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         give(task_id, id)?;
@@ -348,122 +346,3 @@ const _: () = assert!(size_of::<AxNpuIoMeta>() == 0x30);
 const _: () = assert!(size_of::<AxNpuIoInfo>() == 0x60);
 const _: () = assert!(size_of::<AxNpuTask>() == 0x20);
 const _: () = assert!(size_of::<AxNpuTaskAttr>() == 0x10);
-
-#[cfg(test)]
-mod tests {
-    use super::super::sys::*;
-    use super::*;
-    use ax_tinyc::asm::write_axmodel;
-    use ax_tinyc::axmodel::find_dot_neu_span;
-    use ax_tinyc::compile::{Format, MatMul};
-    use std::ptr::null_mut;
-
-    const WIDTH: usize = 1024;
-    const FIRST_WEIGHT: u8 = 0x01;
-
-    unsafe fn alloc(bytes: usize, cached: bool) -> (AxNpuIoBuf, &'static mut [u8]) {
-        let (mut physical, mut host) = (0, null_mut());
-        let size = bytes as u64;
-        let call = if cached {
-            AX_SYS_MemAllocCached
-        } else {
-            AX_SYS_MemAlloc
-        };
-        assert_eq!(call(&mut physical, &mut host, size, 128, null()), OK);
-        let buffer = AxNpuIoBuf {
-            phy_addr: physical,
-            vir_addr: host,
-            size,
-        };
-        (buffer, std::slice::from_raw_parts_mut(host.cast(), bytes))
-    }
-
-    unsafe extern "C" fn finish(_: u32, id: u32, _: u32, status: i32, sender: *mut c_void) {
-        let sender = &*sender.cast::<Sender<(u32, i32)>>();
-        sender.send((id, status)).expect("the test waits");
-    }
-
-    /// Output 0 is `2 * input 0`, and all other outputs are 0.
-    #[test]
-    fn a_stream_runs_a_kernel_with_the_memory_that_the_device_sees() {
-        let matmul = MatMul {
-            cores: 1,
-            batch: 1,
-            inputs: WIDTH as u32,
-            outputs: WIDTH as u32,
-            format: Format::S8 { scale: 2.0 },
-            codes: None,
-        };
-        let axmodel = write_axmodel(&matmul.module().unwrap()).unwrap();
-        let neu = find_dot_neu_span(&axmodel).unwrap();
-        let neu = &axmodel[neu.offset..neu.offset + neu.len];
-        // SAFETY: all pointers stay valid until the last callback.
-        unsafe {
-            assert_eq!((AX_SYS_Init(), AX_NPU_Init_with_attr(null())), (OK, OK));
-            let mut handle = 0;
-            let created =
-                AX_NPU_Create_handle(&mut handle, neu.as_ptr().cast(), neu.len() as u32, null());
-            assert_eq!(created, OK);
-            let (x, x_bytes) = alloc(WIDTH, true);
-            let (weights, weight_bytes) = alloc(WIDTH * WIDTH / 2, false);
-            let (y, y_bytes) = alloc(WIDTH, false);
-            weight_bytes[0] = FIRST_WEIGHT;
-            let input = x.phy_addr;
-
-            let info = &*AX_NPU_Get_io_info(handle);
-            let mut buffers = Vec::new();
-            for index in 0..info.io_num as usize {
-                let name = std::ffi::CStr::from_ptr((*info.io_meta.add(index)).name);
-                let (phy_addr, size) = match name.to_str().unwrap() {
-                    "a" => (x.phy_addr, x.size),
-                    "w" => (weights.phy_addr, weights.size),
-                    "out" => (y.phy_addr, y.size),
-                    _ => (alloc(4, false).0.phy_addr, 4),
-                };
-                buffers.push(AxNpuIoBuf {
-                    phy_addr,
-                    vir_addr: null_mut(),
-                    size,
-                });
-            }
-            let mut stream = AxNpuStreamId {
-                id: 0,
-                priority: 0,
-                stream_type: 0,
-            };
-            let attr = AxNpuStreamAttr {
-                priority: 1,
-                stream_type: 0,
-            };
-            assert_eq!(AX_NPU_Create_stream(&attr, &mut stream), OK);
-            let (mut sender, done) = channel::<(u32, i32)>();
-            let mut run = || {
-                let task = AxNpuTask {
-                    io_bufs: buffers.as_ptr(),
-                    io_count: buffers.len() as u32,
-                    _pad: 0,
-                    finish_cb: Some(finish),
-                    user_data: (&raw mut sender).cast(),
-                };
-                let attr = AxNpuTaskAttr {
-                    reserved0: 0,
-                    priority: 1,
-                    stream_id: stream,
-                    reserved1: 0,
-                };
-                let mut id = 0;
-                assert_eq!(AX_NPU_Create_task(handle, &task, &attr, &mut id), OK);
-                assert_eq!(done.recv().unwrap(), (id, OK));
-                y_bytes[0]
-            };
-            x_bytes[0] = 21;
-            assert_eq!(run(), 0, "the data is only in the CPU cache");
-            assert_eq!(AX_SYS_MflushCache(input, null_mut(), WIDTH as u64), OK);
-            assert_eq!(run(), 42);
-
-            assert_eq!(AX_NPU_Destroy_stream(&stream), OK);
-            assert_eq!(AX_NPU_Destroy_handle(handle), OK);
-            assert_ne!(AX_SYS_MflushCache(input, null_mut(), 1 << 20), OK);
-        }
-    }
-}
