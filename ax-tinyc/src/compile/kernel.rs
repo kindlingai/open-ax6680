@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub const BEAT_BYTES: u32 = 32;
-/// OCM for tensors. The microcode uses the addresses below it.
+/// OCM for the compute microcode of one segment. The IO microcode is before it.
+pub const PROGRAMS_START: u32 = 0xbc00;
+/// OCM for tensors, if the kernel does not set the size of its programs.
 pub const OCM_START: u32 = 0x65c00;
 pub const OCM_END: u32 = 0x70_0000;
 /// Tensors that fit go in the last part of OCM, away from the weights.
@@ -313,8 +315,10 @@ pub struct Handshake {
 }
 
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Kernel {
+    /// The first OCM address for tensors. The compute microcode is before it.
+    start: u32,
     /// Jobs with their units. The order must be valid for execution one by one.
     segments: Vec<Vec<(EuId, Job)>>,
     repeat: Option<Repeat>,
@@ -331,7 +335,44 @@ pub struct Kernel {
     kept: u32,
 }
 
+impl Default for Kernel {
+    fn default() -> Self {
+        Self {
+            start: OCM_START,
+            segments: Vec::new(),
+            repeat: None,
+            until: BTreeMap::new(),
+            when: Vec::new(),
+            channels: BTreeMap::new(),
+            stored: false,
+            tensors: 0,
+            small_used: 0,
+            main_used: 0,
+            kept: 0,
+        }
+    }
+}
+
 impl Kernel {
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// Set the size of the OCM for the compute microcode of one segment. The tensors have the OCM
+    /// after it.
+    pub fn set_program_bytes(&mut self, bytes: u32) -> Result<(), String> {
+        const STEP: u32 = 1 << 10;
+        if self.tensors != 0 {
+            return Err("program_bytes must be before all tensors".into());
+        }
+        let most = SMALL_START - PROGRAMS_START;
+        if bytes == 0 || bytes > most {
+            return Err(format!("program_bytes must be from 1 to {most}"));
+        }
+        self.start = (PROGRAMS_START + bytes).next_multiple_of(STEP);
+        Ok(())
+    }
+
     pub fn segments(&self) -> &[Vec<(EuId, Job)>] {
         &self.segments
     }
@@ -428,12 +469,12 @@ impl Kernel {
 
     /// Bytes of the main part of OCM that no tensor uses.
     pub fn free_bytes(&self) -> u32 {
-        self.main_end() - OCM_START - self.main_used
+        self.main_end() - self.start - self.main_used
     }
 
     fn check_main(&self) -> Result<(), String> {
         let needed = self.main_used + self.kept;
-        let available = SMALL_START - OCM_START;
+        let available = SMALL_START - self.start;
         if needed > available {
             return Err(format!(
                 "tensors need {needed} bytes of OCM, but {available} are available"
@@ -469,7 +510,7 @@ impl Kernel {
             self.small_used += bytes;
             return Ok(Tensor { id, address });
         }
-        let address = OCM_START + self.main_used;
+        let address = self.start + self.main_used;
         self.main_used += bytes;
         self.check_main()?;
         Ok(Tensor { id, address })

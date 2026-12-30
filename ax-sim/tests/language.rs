@@ -282,3 +282,23 @@ segment {
     let error = write_axmodel(&module).expect_err("an overlap");
     assert!(error.contains("DRAM pointers"), "{error}");
 }
+
+#[test]
+fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
+    let build = |bytes: &str, tensor: &str| {
+        let source = format!(
+            "kernel k\nprogram_bytes {bytes}\ninput x bf16[{tensor}]\noutput y bf16[{tensor}]\n\
+             segment {{\n a = load x\n for i in 0..8 {{\n  a[:] = teng.add(a, a)\n }}\n \
+             y[:] = store a\n}}"
+        );
+        Source::parse(&source)?.module(&[]).map(|m| m.ocm.start)
+    };
+    assert_eq!(
+        build("480 * 1024", "4096, 512").expect("more code"),
+        0x83c00
+    );
+    let error = build("16", "64").expect_err("no space for the microcode");
+    assert!(error.contains("program_bytes sets the size"), "{error}");
+    let error = build("4 << 20", "4096, 512").expect_err("no space for the tensor");
+    assert!(error.contains("bytes of OCM"), "{error}");
+}
