@@ -206,7 +206,9 @@ fn port_values(
         _ => return Err(unknown("repeat mode", repeat)),
     };
     let count = (repeat & !REPEAT_KIND) as usize + 1;
-    if !(count * float.bytes()).is_multiple_of(BEAT) {
+    let bytes = count * float.bytes();
+    // The unit completes one beat, but not the last one of many.
+    if bytes > BEAT && !bytes.is_multiple_of(BEAT) {
         return Err(format!(
             "TENG port {port} repeats a value {count} times, which is not full beats"
         ));
