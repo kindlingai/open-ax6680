@@ -14,18 +14,23 @@ param epsilon = 0.00000000000000000001
 param window = 512 in 0..=8192 step 512
 param selected = 512 in 0..=8192 step 512
 param total = 8192 in 1..=1048576
+# Slices of experts of each chip, for one input row and for `batch` rows.
+param slices = 36 in 4..=65536 step 4
+param batch_slices = 96 in 4..=65536 step 4
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=255
 param channels = 2 in 1..=2
 
 cores n_cores
 # The kernel does the selected commands in this order. Thus one doorbell can start `attention`,
-# `outputs` and `hyper`, or `hyper` and `inputs`.
+# `outputs` and `hyper`, and the next one `experts`, `hyper` and `inputs`.
 resident {
     run attention = "selected_attention.axk" (n_cores = n_cores, heads = heads, width = width, batch = 1, window = window, selected = selected, total = total)
     run attention_rows = "selected_attention.axk" (n_cores = n_cores, heads = heads, width = width, batch = batch, window = window, selected = selected, total = total)
     run outputs = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = 1, rounds = rounds, rank = rank, channels = channels)
     run output_rows = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = batch, rounds = rounds, rank = rank, channels = channels)
+    run experts = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = 1, slices = slices, rounds = rounds, rank = rank, channels = channels)
+    run expert_rows = "split_experts.axk" (n_cores = n_cores, hidden = hidden, batch = batch, slices = batch_slices, rounds = rounds, rank = rank, channels = channels)
     run hyper = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = 1)
     run hyper_rows = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = batch)
     run inputs = "attention_in.axk" (n_cores = n_cores, inputs = hidden, rank_of_query = rank_of_query, heads = heads, width = width, epsilon = epsilon, batch = 1)

@@ -1,0 +1,176 @@
+# Gated experts that all chips do together, for each row r of the batch:
+#
+#   y[r] = sum over e of factor[e, r] * down[e] * (silu(min(g, limit)) * clamp(u, limit))
+#   g = scale[e, 0] * gate[e] * x[r],  u = scale[e, 1] * up[e] * x[r]
+#
+# The inner channels of an expert are divided into slices of 128. Each chip has some of the slices
+# of each expert, and the sum of all chips is the result. A slice is independent of its expert, so
+# one product `down` can have the slices of different experts. `factor` is 0 if the row does not
+# use the expert.
+kernel split_experts
+
+param n_cores = 4 in [1, 2, 4]
+param batch = 1 in 1..=1024
+# Slices of this chip.
+param slices = 32 in 1..=65536
+param hidden = 5120 in 1024..=1048576 step 1024
+param limit = 10.0
+# Buffers for the weights of `gate` and `up` of one slice.
+param up_buffers = 4 in 1..=64
+# Products of 128 outputs of `down` that have their weights in one load.
+param joined = 10 in [1, 2, 4, 5, 8, 10, 20]
+
+# Buffers for the parameters of the products.
+param param_buffers = 16 in 1..=1024
+
+param rounds = 2 in 0..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+
+cores n_cores
+assert slices % cores == 0, "each core must have the same number of slices"
+
+let mine = slices / cores
+let passes = hidden / 1024
+let products = hidden / 128
+# Slices in one job of `down`.
+let most = 8
+let groups = div_ceil(mine, most)
+let sum_rows = div_ceil(batch, 8) * 8
+let parts = channels << rounds
+assert products % joined == 0, "joined must divide the products"
+assert batch * hidden % (parts * 16) == 0, "the chips cannot divide the output into full beats"
+
+input x bf16[batch, hidden]
+input scale fp32[slices, 2]
+input factor fp32[slices, batch, 1]
+for s in 0..slices {
+    # 128 outputs of `gate`, then 128 outputs of `up`.
+    input gate_up[s] fp4[256, hidden]
+    # FP8 scales for 16 inputs. The order is [half, pair of groups, output, group of the pair].
+    input gate_up_scales[s] u8[2, passes, 32 * 128 * 2]
+    input down[s] fp4[hidden, 128]
+    input down_scales[s] u8[products, 4 * 128 * 2]
+}
+output y bf16[batch, hidden]
+output core_sums bf16[cores, batch, hidden]
+if rounds > 0 {
+    chip rank
+    include "halving.axk"
+}
+
+const silu = teng.silu_table()
+const high16 = teng.value(limit)
+const low16 = teng.value(-limit)
+
+segment {
+    xs = load x
+    table = load silu
+    high = load high16
+    low = load low16
+    scales = load scale[core * mine..+mine, :]
+    factors = load factor[core * mine..+mine, :, :]
+    let buffers = min(up_buffers, mine)
+    buffer w[buffers] fp4[256, hidden]
+    buffer ws[buffers] u8[2, passes, 32 * 128 * 2]
+    let sets = products / joined
+    buffer d[sets] fp4[joined * 128, most * 128]
+    buffer ds[sets] u8[joined, most, 4 * 128 * 2]
+    buffer inner[groups] bf16[batch, most * 128]
+    buffer sums[(groups > 1) * products + (groups == 1)] fp32[sum_rows, 128]
+    buffer out bf16[batch, hidden]
+    buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
+    for g in 0..groups {
+        let here = min(most, mine - g * most)
+        for i in 0..here {
+            let slice = g * most + i
+            let at = slice % buffers
+            w[at][:] = load gate_up[core * mine + slice] on sdma[slice % 2]
+            ws[at][:] = load gate_up_scales[core * mine + slice] on sdma[slice % 2]
+            buffer partial[2] fp32[sum_rows, 128]
+            buffer gu bf16[batch, 256]
+            for half in 0..2 {
+                let unit = (2 * slice + half) % 4
+                for pass in 0..passes {
+                    let of = 1024 * pass..+1024
+                    let ps = params[((2 * slice + half) * passes + pass) % param_buffers]
+                    ps[:] = dau.add_zeros(ws[at][half, pass, :])
+                    if pass == 0 {
+                        partial[half][:] = conv.nvfp4.first(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                    }
+                    if pass > 0 && pass < passes - 1 {
+                        partial[half][:] = conv.nvfp4.middle(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                    }
+                    if pass == passes - 1 {
+                        gu[:, 128 * half..+128] = conv.nvfp4.last(xs[:, of], w[at][128 * half..+128, of], ps, partial[half]) on conv[unit]
+                    }
+                }
+            }
+            let unit = slice % 4
+            buffer gs bf16[batch, 128]
+            buffer us bf16[batch, 128]
+            gs[:] = teng.mul(gu[:, ..128], scales[slice, 0]) on teng[unit]
+            us[:] = teng.mul(gu[:, 128..], scales[slice, 1]) on teng[unit]
+            gate = teng.silu_min(table, gs, high) on teng[unit]
+            above = teng.max(us, low) on teng[unit]
+            up = teng.min(above, high) on teng[unit]
+            z = teng.mul(gate, up) on teng[unit]
+            inner[g][:, 128 * i..+128] = teng.mul(z, factors[slice, :, :]) on teng[unit]
+        }
+        for set in 0..sets {
+            for i in 0..here {
+                let slice = core * mine + g * most + i
+                d[set][:, 128 * i..+128] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
+                ds[set][:, i, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
+            }
+            for j in 0..joined {
+                let p = set * joined + j
+                let ps = params[p % param_buffers][..512 + here * 4 * 128 * 2]
+                ps[:] = dau.add_zeros(ds[set][j, ..here, :])
+                let ws = d[set][128 * j..+128, ..128 * here]
+                let from = inner[g][:, ..128 * here]
+                let unit = p % 4
+                if groups == 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]
+                }
+                if groups > 1 && g == 0 {
+                    sums[p][:] = conv.nvfp4.first(from, ws, ps) on conv[unit]
+                }
+                if g > 0 && g < groups - 1 {
+                    sums[p][:] = conv.nvfp4.middle(from, ws, ps) on conv[unit]
+                }
+                if g > 0 && g == groups - 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4.last(from, ws, ps, sums[p]) on conv[unit]
+                }
+            }
+        }
+    }
+    core_sums[core] = store out
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    let own = core * (hidden / cores)..+hidden / cores
+    buffer part[cores] bf16[batch, hidden / cores]
+    buffer sum[cores] bf16[batch, hidden / cores]
+    for c in 0..cores {
+        part[c][:] = load core_sums[c, :, own] on sdma[c % 2]
+    }
+    for c in 1..cores {
+        if c == 1 {
+            sum[1][:] = teng.add(part[0], part[1]) on teng[0]
+        }
+        if c > 1 {
+            sum[c][:] = teng.add(sum[c - 1], part[c]) on teng[0]
+        }
+    }
+    if cores > 1 {
+        y[:, own] = store sum[cores - 1]
+    } else {
+        y[:, own] = store part[0]
+    }
+}
+if rounds > 0 {
+    all_reduce(bf16[parts, 1, batch * hidden / parts] of y)
+}
