@@ -1,0 +1,254 @@
+# Vector jobs that repeat one value for each row. The name of an output has the channels, the rows,
+# the type of the value, and the job.
+kernel one_value
+cores 1
+input t fp32[4, 64]
+input u fp32[4, 64]
+input a fp32[4, 1]
+input b bf16[4, 1]
+output o8_1_fp32_mul fp32[1, 8]
+output o8_1_fp32_add fp32[1, 8]
+output o8_1_fp32_mul_add fp32[1, 8]
+output o8_1_bf16_mul fp32[1, 8]
+output o8_1_bf16_add fp32[1, 8]
+output o8_1_bf16_mul_add fp32[1, 8]
+output o8_3_fp32_mul fp32[3, 8]
+output o8_3_fp32_add fp32[3, 8]
+output o8_3_fp32_mul_add fp32[3, 8]
+output o8_3_bf16_mul fp32[3, 8]
+output o8_3_bf16_add fp32[3, 8]
+output o8_3_bf16_mul_add fp32[3, 8]
+output o16_1_fp32_mul fp32[1, 16]
+output o16_1_fp32_add fp32[1, 16]
+output o16_1_fp32_mul_add fp32[1, 16]
+output o16_1_bf16_mul fp32[1, 16]
+output o16_1_bf16_add fp32[1, 16]
+output o16_1_bf16_mul_add fp32[1, 16]
+output o16_3_fp32_mul fp32[3, 16]
+output o16_3_fp32_add fp32[3, 16]
+output o16_3_fp32_mul_add fp32[3, 16]
+output o16_3_bf16_mul fp32[3, 16]
+output o16_3_bf16_add fp32[3, 16]
+output o16_3_bf16_mul_add fp32[3, 16]
+output o24_1_fp32_mul fp32[1, 24]
+output o24_1_fp32_add fp32[1, 24]
+output o24_1_fp32_mul_add fp32[1, 24]
+output o24_1_bf16_mul fp32[1, 24]
+output o24_1_bf16_add fp32[1, 24]
+output o24_1_bf16_mul_add fp32[1, 24]
+output o24_3_fp32_mul fp32[3, 24]
+output o24_3_fp32_add fp32[3, 24]
+output o24_3_fp32_mul_add fp32[3, 24]
+output o24_3_bf16_mul fp32[3, 24]
+output o24_3_bf16_add fp32[3, 24]
+output o24_3_bf16_mul_add fp32[3, 24]
+output o40_1_fp32_mul fp32[1, 40]
+output o40_1_fp32_add fp32[1, 40]
+output o40_1_fp32_mul_add fp32[1, 40]
+output o40_1_bf16_mul fp32[1, 40]
+output o40_1_bf16_add fp32[1, 40]
+output o40_1_bf16_mul_add fp32[1, 40]
+output o40_3_fp32_mul fp32[3, 40]
+output o40_3_fp32_add fp32[3, 40]
+output o40_3_fp32_mul_add fp32[3, 40]
+output o40_3_bf16_mul fp32[3, 40]
+output o40_3_bf16_add fp32[3, 40]
+output o40_3_bf16_mul_add fp32[3, 40]
+output o56_1_fp32_mul fp32[1, 56]
+output o56_1_fp32_add fp32[1, 56]
+output o56_1_fp32_mul_add fp32[1, 56]
+output o56_1_bf16_mul fp32[1, 56]
+output o56_1_bf16_add fp32[1, 56]
+output o56_1_bf16_mul_add fp32[1, 56]
+output o56_3_fp32_mul fp32[3, 56]
+output o56_3_fp32_add fp32[3, 56]
+output o56_3_fp32_mul_add fp32[3, 56]
+output o56_3_bf16_mul fp32[3, 56]
+output o56_3_bf16_add fp32[3, 56]
+output o56_3_bf16_mul_add fp32[3, 56]
+segment {
+    ts = load t
+    us = load u
+    s32v = load a
+    s16v = load b
+    buffer b0 fp32[1, 8]
+    b0[:] = teng.mul(ts[..1, ..8], s32v[..1, :]) on teng[0]
+    o8_1_fp32_mul[:] = store b0
+    buffer b1 fp32[1, 8]
+    b1[:] = teng.add(ts[..1, ..8], s32v[..1, :]) on teng[1]
+    o8_1_fp32_add[:] = store b1
+    buffer b2 fp32[1, 8]
+    b2[:] = teng.mul_add(ts[..1, ..8], s32v[..1, :], us[..1, ..8]) on teng[2]
+    o8_1_fp32_mul_add[:] = store b2
+    buffer b3 fp32[1, 8]
+    b3[:] = teng.mul(ts[..1, ..8], s16v[..1, :]) on teng[3]
+    o8_1_bf16_mul[:] = store b3
+    buffer b4 fp32[1, 8]
+    b4[:] = teng.add(ts[..1, ..8], s16v[..1, :]) on teng[0]
+    o8_1_bf16_add[:] = store b4
+    buffer b5 fp32[1, 8]
+    b5[:] = teng.mul_add(ts[..1, ..8], s16v[..1, :], us[..1, ..8]) on teng[1]
+    o8_1_bf16_mul_add[:] = store b5
+    buffer b6 fp32[3, 8]
+    b6[:] = teng.mul(ts[..3, ..8], s32v[..3, :]) on teng[2]
+    o8_3_fp32_mul[:] = store b6
+    buffer b7 fp32[3, 8]
+    b7[:] = teng.add(ts[..3, ..8], s32v[..3, :]) on teng[3]
+    o8_3_fp32_add[:] = store b7
+    buffer b8 fp32[3, 8]
+    b8[:] = teng.mul_add(ts[..3, ..8], s32v[..3, :], us[..3, ..8]) on teng[0]
+    o8_3_fp32_mul_add[:] = store b8
+    buffer b9 fp32[3, 8]
+    b9[:] = teng.mul(ts[..3, ..8], s16v[..3, :]) on teng[1]
+    o8_3_bf16_mul[:] = store b9
+    buffer b10 fp32[3, 8]
+    b10[:] = teng.add(ts[..3, ..8], s16v[..3, :]) on teng[2]
+    o8_3_bf16_add[:] = store b10
+    buffer b11 fp32[3, 8]
+    b11[:] = teng.mul_add(ts[..3, ..8], s16v[..3, :], us[..3, ..8]) on teng[3]
+    o8_3_bf16_mul_add[:] = store b11
+    buffer b12 fp32[1, 16]
+    b12[:] = teng.mul(ts[..1, ..16], s32v[..1, :]) on teng[0]
+    o16_1_fp32_mul[:] = store b12
+    buffer b13 fp32[1, 16]
+    b13[:] = teng.add(ts[..1, ..16], s32v[..1, :]) on teng[1]
+    o16_1_fp32_add[:] = store b13
+    buffer b14 fp32[1, 16]
+    b14[:] = teng.mul_add(ts[..1, ..16], s32v[..1, :], us[..1, ..16]) on teng[2]
+    o16_1_fp32_mul_add[:] = store b14
+    buffer b15 fp32[1, 16]
+    b15[:] = teng.mul(ts[..1, ..16], s16v[..1, :]) on teng[3]
+    o16_1_bf16_mul[:] = store b15
+    buffer b16 fp32[1, 16]
+    b16[:] = teng.add(ts[..1, ..16], s16v[..1, :]) on teng[0]
+    o16_1_bf16_add[:] = store b16
+    buffer b17 fp32[1, 16]
+    b17[:] = teng.mul_add(ts[..1, ..16], s16v[..1, :], us[..1, ..16]) on teng[1]
+    o16_1_bf16_mul_add[:] = store b17
+    buffer b18 fp32[3, 16]
+    b18[:] = teng.mul(ts[..3, ..16], s32v[..3, :]) on teng[2]
+    o16_3_fp32_mul[:] = store b18
+    buffer b19 fp32[3, 16]
+    b19[:] = teng.add(ts[..3, ..16], s32v[..3, :]) on teng[3]
+    o16_3_fp32_add[:] = store b19
+    buffer b20 fp32[3, 16]
+    b20[:] = teng.mul_add(ts[..3, ..16], s32v[..3, :], us[..3, ..16]) on teng[0]
+    o16_3_fp32_mul_add[:] = store b20
+    buffer b21 fp32[3, 16]
+    b21[:] = teng.mul(ts[..3, ..16], s16v[..3, :]) on teng[1]
+    o16_3_bf16_mul[:] = store b21
+    buffer b22 fp32[3, 16]
+    b22[:] = teng.add(ts[..3, ..16], s16v[..3, :]) on teng[2]
+    o16_3_bf16_add[:] = store b22
+    buffer b23 fp32[3, 16]
+    b23[:] = teng.mul_add(ts[..3, ..16], s16v[..3, :], us[..3, ..16]) on teng[3]
+    o16_3_bf16_mul_add[:] = store b23
+    buffer b24 fp32[1, 24]
+    b24[:] = teng.mul(ts[..1, ..24], s32v[..1, :]) on teng[0]
+    o24_1_fp32_mul[:] = store b24
+    buffer b25 fp32[1, 24]
+    b25[:] = teng.add(ts[..1, ..24], s32v[..1, :]) on teng[1]
+    o24_1_fp32_add[:] = store b25
+    buffer b26 fp32[1, 24]
+    b26[:] = teng.mul_add(ts[..1, ..24], s32v[..1, :], us[..1, ..24]) on teng[2]
+    o24_1_fp32_mul_add[:] = store b26
+    buffer b27 fp32[1, 24]
+    b27[:] = teng.mul(ts[..1, ..24], s16v[..1, :]) on teng[3]
+    o24_1_bf16_mul[:] = store b27
+    buffer b28 fp32[1, 24]
+    b28[:] = teng.add(ts[..1, ..24], s16v[..1, :]) on teng[0]
+    o24_1_bf16_add[:] = store b28
+    buffer b29 fp32[1, 24]
+    b29[:] = teng.mul_add(ts[..1, ..24], s16v[..1, :], us[..1, ..24]) on teng[1]
+    o24_1_bf16_mul_add[:] = store b29
+    buffer b30 fp32[3, 24]
+    b30[:] = teng.mul(ts[..3, ..24], s32v[..3, :]) on teng[2]
+    o24_3_fp32_mul[:] = store b30
+    buffer b31 fp32[3, 24]
+    b31[:] = teng.add(ts[..3, ..24], s32v[..3, :]) on teng[3]
+    o24_3_fp32_add[:] = store b31
+    buffer b32 fp32[3, 24]
+    b32[:] = teng.mul_add(ts[..3, ..24], s32v[..3, :], us[..3, ..24]) on teng[0]
+    o24_3_fp32_mul_add[:] = store b32
+    buffer b33 fp32[3, 24]
+    b33[:] = teng.mul(ts[..3, ..24], s16v[..3, :]) on teng[1]
+    o24_3_bf16_mul[:] = store b33
+    buffer b34 fp32[3, 24]
+    b34[:] = teng.add(ts[..3, ..24], s16v[..3, :]) on teng[2]
+    o24_3_bf16_add[:] = store b34
+    buffer b35 fp32[3, 24]
+    b35[:] = teng.mul_add(ts[..3, ..24], s16v[..3, :], us[..3, ..24]) on teng[3]
+    o24_3_bf16_mul_add[:] = store b35
+    buffer b36 fp32[1, 40]
+    b36[:] = teng.mul(ts[..1, ..40], s32v[..1, :]) on teng[0]
+    o40_1_fp32_mul[:] = store b36
+    buffer b37 fp32[1, 40]
+    b37[:] = teng.add(ts[..1, ..40], s32v[..1, :]) on teng[1]
+    o40_1_fp32_add[:] = store b37
+    buffer b38 fp32[1, 40]
+    b38[:] = teng.mul_add(ts[..1, ..40], s32v[..1, :], us[..1, ..40]) on teng[2]
+    o40_1_fp32_mul_add[:] = store b38
+    buffer b39 fp32[1, 40]
+    b39[:] = teng.mul(ts[..1, ..40], s16v[..1, :]) on teng[3]
+    o40_1_bf16_mul[:] = store b39
+    buffer b40 fp32[1, 40]
+    b40[:] = teng.add(ts[..1, ..40], s16v[..1, :]) on teng[0]
+    o40_1_bf16_add[:] = store b40
+    buffer b41 fp32[1, 40]
+    b41[:] = teng.mul_add(ts[..1, ..40], s16v[..1, :], us[..1, ..40]) on teng[1]
+    o40_1_bf16_mul_add[:] = store b41
+    buffer b42 fp32[3, 40]
+    b42[:] = teng.mul(ts[..3, ..40], s32v[..3, :]) on teng[2]
+    o40_3_fp32_mul[:] = store b42
+    buffer b43 fp32[3, 40]
+    b43[:] = teng.add(ts[..3, ..40], s32v[..3, :]) on teng[3]
+    o40_3_fp32_add[:] = store b43
+    buffer b44 fp32[3, 40]
+    b44[:] = teng.mul_add(ts[..3, ..40], s32v[..3, :], us[..3, ..40]) on teng[0]
+    o40_3_fp32_mul_add[:] = store b44
+    buffer b45 fp32[3, 40]
+    b45[:] = teng.mul(ts[..3, ..40], s16v[..3, :]) on teng[1]
+    o40_3_bf16_mul[:] = store b45
+    buffer b46 fp32[3, 40]
+    b46[:] = teng.add(ts[..3, ..40], s16v[..3, :]) on teng[2]
+    o40_3_bf16_add[:] = store b46
+    buffer b47 fp32[3, 40]
+    b47[:] = teng.mul_add(ts[..3, ..40], s16v[..3, :], us[..3, ..40]) on teng[3]
+    o40_3_bf16_mul_add[:] = store b47
+    buffer b48 fp32[1, 56]
+    b48[:] = teng.mul(ts[..1, ..56], s32v[..1, :]) on teng[0]
+    o56_1_fp32_mul[:] = store b48
+    buffer b49 fp32[1, 56]
+    b49[:] = teng.add(ts[..1, ..56], s32v[..1, :]) on teng[1]
+    o56_1_fp32_add[:] = store b49
+    buffer b50 fp32[1, 56]
+    b50[:] = teng.mul_add(ts[..1, ..56], s32v[..1, :], us[..1, ..56]) on teng[2]
+    o56_1_fp32_mul_add[:] = store b50
+    buffer b51 fp32[1, 56]
+    b51[:] = teng.mul(ts[..1, ..56], s16v[..1, :]) on teng[3]
+    o56_1_bf16_mul[:] = store b51
+    buffer b52 fp32[1, 56]
+    b52[:] = teng.add(ts[..1, ..56], s16v[..1, :]) on teng[0]
+    o56_1_bf16_add[:] = store b52
+    buffer b53 fp32[1, 56]
+    b53[:] = teng.mul_add(ts[..1, ..56], s16v[..1, :], us[..1, ..56]) on teng[1]
+    o56_1_bf16_mul_add[:] = store b53
+    buffer b54 fp32[3, 56]
+    b54[:] = teng.mul(ts[..3, ..56], s32v[..3, :]) on teng[2]
+    o56_3_fp32_mul[:] = store b54
+    buffer b55 fp32[3, 56]
+    b55[:] = teng.add(ts[..3, ..56], s32v[..3, :]) on teng[3]
+    o56_3_fp32_add[:] = store b55
+    buffer b56 fp32[3, 56]
+    b56[:] = teng.mul_add(ts[..3, ..56], s32v[..3, :], us[..3, ..56]) on teng[0]
+    o56_3_fp32_mul_add[:] = store b56
+    buffer b57 fp32[3, 56]
+    b57[:] = teng.mul(ts[..3, ..56], s16v[..3, :]) on teng[1]
+    o56_3_bf16_mul[:] = store b57
+    buffer b58 fp32[3, 56]
+    b58[:] = teng.add(ts[..3, ..56], s16v[..3, :]) on teng[2]
+    o56_3_bf16_add[:] = store b58
+    buffer b59 fp32[3, 56]
+    b59[:] = teng.mul_add(ts[..3, ..56], s16v[..3, :], us[..3, ..56]) on teng[3]
+    o56_3_bf16_mul_add[:] = store b59
+}
