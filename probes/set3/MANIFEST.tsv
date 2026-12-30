@@ -1,0 +1,4 @@
+order	name	flag	expected_file	model	note
+39	f1_own_signal	flag0.bin	f1_own_signal.want	no	control: signal 128 with a base register of 0
+40	f2_read_signal	flag0.bin	f2_read_signal.want	no	load the value of a sync register. sync@0 = (byte address of signal 128 for other chips) / 32
+41	f3_read_signal_offset	flag0.bin	f3_read_signal_offset.want	no	the same for signal 129, with an offset of one word. Run only if b3 and f2 pass
