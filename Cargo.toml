@@ -3,14 +3,14 @@ resolver = "2"
 members = ["ax-tinyc", "ax-bench", "ax-client", "ax-sim", "ax-prof"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 license = "MIT"
 repository = "https://github.com/kindlingai/open-ax8860"
 readme = "README.md"
 
 [workspace.dependencies]
-open-ax8860-client = { path = "ax-client", version = "0.3.1" }
-open-ax8860-tinyc = { path = "ax-tinyc", version = "0.3.1" }
+open-ax8860-client = { path = "ax-client", version = "0.4.0" }
+open-ax8860-tinyc = { path = "ax-tinyc", version = "0.4.0" }
 
 # The tests run kernels in the simulator, which is too slow without optimization.
 [profile.dev.package.open-ax8860-sim]

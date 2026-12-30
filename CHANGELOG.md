@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/kindlingai/open-ax8860/compare/v0.3.1...v0.4.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sim:** run kernels in a server ([#51](https://github.com/kindlingai/open-ax8860/issues/51))
+
+### Features
+
+* **sim:** run kernels in a server ([#51](https://github.com/kindlingai/open-ax8860/issues/51)) ([1a78c24](https://github.com/kindlingai/open-ax8860/commit/1a78c24b88ae510dbadd6fabbaca09fa78471857))
+
+
+### Bug Fixes
+
+* **sim:** do not wait for data of a later transfer ([#50](https://github.com/kindlingai/open-ax8860/issues/50)) ([f1c2a97](https://github.com/kindlingai/open-ax8860/commit/f1c2a97eae03e0c8d0610e8c0f30bfeb8923e6ca))
+
 ## [0.3.1](https://github.com/kindlingai/open-ax8860/compare/v0.3.0...v0.3.1) (2026-12-30)
 
 
