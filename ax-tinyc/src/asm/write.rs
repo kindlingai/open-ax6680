@@ -233,6 +233,7 @@ fn assemble_core(core: &Core) -> Result<CoreCode, String> {
         if ends.count() != 1 {
             return Err(format!("program {} needs one exit", program.vnpu));
         }
+        bytes.resize(bytes.len().next_multiple_of(LINE_BYTES), 0);
         let offset = bytes.len();
         for at in 0..program.statements.len() {
             let inst = layout.resolve(&program.statements, at)?;
