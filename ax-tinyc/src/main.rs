@@ -4,8 +4,8 @@ use ax_tinyc::{
     asm::{self, ChipAddress},
     axmodel::patch_axmodel_weight_lut,
     compile::{CodeTable, Collective, FloatType, Format, MatMul, Ring, Source},
-    patch_conv_weight_lut, DEFAULT_S4_LUT_BF16, DEFAULT_S4_LUT_FP8_E4M3, LM16_LUT_FP8_E4M3,
-    NF4_LUT_BF16, NF4_LUT_FP8_E4M3,
+    pack_lut_fp8_e4m3, patch_conv_weight_lut, DEFAULT_S4_LUT_BF16, DEFAULT_S4_LUT_FP8_E4M3,
+    LM16_LUT_FP8_E4M3, NF4_LUT_BF16, NF4_LUT_FP8_E4M3,
 };
 use std::collections::HashMap;
 use std::env;
@@ -24,8 +24,12 @@ const USAGE: &str = "usage:
 matmul formats:
   s8:<scale>       S8 activations and results, S4 weights, one scale
   g128:<results>   BF16 activations, S4 weights, an FP32 scale for each 128 inputs
+  g16:<results>    BF16 activations, S4 weights, an FP8 scale for each 16 inputs, with the shape
+                   [outputs / 128, inputs / 16, 128]
   nvfp4:<results>  BF16 activations, FP4 weights, an FP8 scale for each 16 inputs
-The results are bf16 or fp32.
+The results are bf16 or fp32. After the results, g128 and g16 can have the 16 values of the weight
+codes -8 to 7, such as g16:bf16:-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7. Each must be an exact
+FP8_E4M3 value.
 
 An addresses file has a line <name>@<chip> <address> for each address in the NeuLink programs.
 The address of a signal of the same chip is the index of its sync register.";
@@ -51,6 +55,17 @@ fn code_table(path: &str) -> Result<CodeTable, String> {
 fn format(text: &str) -> Result<Format, String> {
     let unknown = || format!("unknown format: {text}");
     let (name, value) = text.split_once(':').ok_or_else(unknown)?;
+    let (value, table) = match value.split_once(':') {
+        Some((value, table)) if matches!(name, "g128" | "g16") => (value, Some(table)),
+        _ => (value, None),
+    };
+    let values = match table {
+        Some(table) => {
+            let numbers: Result<Vec<f32>, _> = table.split(',').map(str::parse).collect();
+            pack_lut_fp8_e4m3(&numbers.map_err(|e| format!("{table}: {e}"))?)?
+        }
+        None => DEFAULT_S4_LUT_FP8_E4M3,
+    };
     let results = || match value {
         "bf16" => Ok(FloatType::Bf16),
         "fp32" => Ok(FloatType::Fp32),
@@ -63,7 +78,11 @@ fn format(text: &str) -> Result<Format, String> {
                 .map_err(|_| format!("not a number: {value}"))?,
         }),
         "g128" => Ok(Format::Group128 {
-            values: DEFAULT_S4_LUT_FP8_E4M3,
+            values,
+            results: results()?,
+        }),
+        "g16" => Ok(Format::Group16 {
+            values,
             results: results()?,
         }),
         "nvfp4" => Ok(Format::Nvfp4 {

@@ -165,6 +165,7 @@ pub enum Value {
     Int(i64),
     Float(f32),
     Range(i64, i64),
+    List(Vec<f32>),
     Tensor(Slice),
     /// Tensors with one name. An empty position has no tensor yet.
     Array(Vec<Option<Slice>>),
@@ -195,6 +196,7 @@ impl Value {
             Self::Int(_) => "an integer",
             Self::Float(_) => "a number with a fraction",
             Self::Range(..) => "a range",
+            Self::List(_) => "a list",
             Self::Tensor(_) => "a tensor",
             Self::Array(_) => "an array of tensors",
         }

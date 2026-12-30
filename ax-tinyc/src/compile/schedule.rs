@@ -355,8 +355,8 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
             let swaps: &[u32] = match format {
                 Format::Group128 { .. } => &[0x1b1, 0x1a0],
                 Format::Nvfp4 { .. } => &[0x1c7, 0x1b3, 0x1a1, 0x190],
-                Format::S8 { .. } | Format::Bf16 { .. } => {
-                    return Err("products of this format have no group scales".into())
+                Format::S8 { .. } | Format::Group16 { .. } | Format::Bf16 { .. } => {
+                    return Err("products of this format do not transpose group scales".into())
                 }
             };
             for index in 0..dau::SWAPS {
@@ -539,6 +539,17 @@ fn conv_fields(format: &Format) -> conv::Fields {
             batch: 0x4000_0000,
             compute: 0x8446_0000 | result(results),
             partial: 0x8646_0000,
+            buffer: 0,
+            input_block: 16,
+            output_block: 16,
+            weight_lut: values,
+        },
+        Format::Group16 { values, results } => conv::Fields {
+            load_shape: 0x1c80_0000,
+            load_params: 0xd02,
+            batch: 0x1000_0000,
+            compute: 0x9c46_0000 | result(results),
+            partial: 0x9e46_0000,
             buffer: 0,
             input_block: 16,
             output_block: 16,

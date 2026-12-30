@@ -43,6 +43,12 @@ pub enum Format {
         values: [u32; 8],
         results: FloatType,
     },
+    /// The same weights, and an FP8 scale for each 16 weights of an output. The scales are in the
+    /// order of the CONV units: `[outputs / 128, inputs / 16, 128]`.
+    Group16 {
+        values: [u32; 8],
+        results: FloatType,
+    },
     /// BF16 activations, FP4 weights, and an FP8 scale for each 16 weights of an output.
     Nvfp4 { results: FloatType },
     /// BF16 activations and weights.
@@ -61,19 +67,23 @@ impl Format {
     fn input(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { .. } | Self::Nvfp4 { .. } | Self::Bf16 { .. } => ElementType::BF16,
+            Self::Group128 { .. }
+            | Self::Group16 { .. }
+            | Self::Nvfp4 { .. }
+            | Self::Bf16 { .. } => ElementType::BF16,
         }
     }
 
     pub(super) fn output(&self) -> ElementType {
         match self {
             Self::S8 { .. } => ElementType::S8,
-            Self::Group128 { results, .. } | Self::Nvfp4 { results } | Self::Bf16 { results } => {
-                match results {
-                    FloatType::Bf16 => ElementType::BF16,
-                    FloatType::Fp32 => ElementType::FP32,
-                }
-            }
+            Self::Group128 { results, .. }
+            | Self::Group16 { results, .. }
+            | Self::Nvfp4 { results }
+            | Self::Bf16 { results } => match results {
+                FloatType::Bf16 => ElementType::BF16,
+                FloatType::Fp32 => ElementType::FP32,
+            },
         }
     }
 
@@ -81,9 +91,14 @@ impl Format {
         let (element, group) = match self {
             Self::S8 { .. } | Self::Bf16 { .. } => return None,
             Self::Group128 { .. } => (ElementType::FP32, 128),
-            Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, 16),
+            Self::Group16 { .. } | Self::Nvfp4 { .. } => (ElementType::FP8_E4M3, 16),
         };
         Some(Scales { element, group })
+    }
+
+    /// The scale argument has a row for each output, and not the order of the CONV units.
+    fn transposes_scales(&self) -> bool {
+        matches!(self, Self::Group128 { .. } | Self::Nvfp4 { .. })
     }
 
     /// Bytes of the scales for `inputs` channels of one output, in the parameters of a product.
@@ -122,7 +137,7 @@ const BANK_INPUTS: u32 = 1536;
 pub(super) const LINE_INPUTS: u32 = 64;
 /// The CONV registers are known for passes of this many input channels or more.
 pub(super) const MIN_PASS_INPUTS: u32 = 512;
-/// Input channels of a pass with group scales, and of a row in the transpose of the scales. The
+/// Input channels of a row in the transpose of group scales, and of a pass that uses it. The
 /// last pass can have fewer channels, and then uses only the first scales of each row.
 const GROUP_PASS_INPUTS: u32 = 512;
 /// Rows that the batch field of the CONV registers can hold.
@@ -224,7 +239,7 @@ struct BankScales {
 /// The scales of one pass after each DAU job.
 struct PassScales {
     packed: Option<Tensor>,
-    transposed: Tensor,
+    transposed: Option<Tensor>,
     params: Tensor,
 }
 
@@ -348,9 +363,12 @@ impl MatMul {
         }
     }
 
-    /// Input channels that the scale argument has space for. Each pass has a complete row.
+    /// Input channels that the scale argument has space for. A transpose reads complete rows.
     fn scale_inputs(&self) -> u32 {
-        self.inputs.next_multiple_of(GROUP_PASS_INPUTS)
+        match self.format.transposes_scales() {
+            true => self.inputs.next_multiple_of(GROUP_PASS_INPUTS),
+            false => self.inputs,
+        }
     }
 
     /// The argument for the group scales, if the format has them.
@@ -358,7 +376,10 @@ impl MatMul {
         self.format.scales().map(|scales| Argument {
             name: name.into(),
             element: scales.element,
-            shape: vec![self.outputs, self.scale_inputs() / scales.group],
+            shape: match (self.outputs, self.scale_inputs() / scales.group) {
+                (outputs, groups) if self.format.transposes_scales() => vec![outputs, groups],
+                (outputs, groups) => vec![outputs / JOB_OUTPUTS, groups, JOB_OUTPUTS],
+            },
         })
     }
 
@@ -373,9 +394,13 @@ impl MatMul {
     /// Start and width of the input channels of each pass.
     fn passes(&self) -> Vec<(u32, u32)> {
         if self.has_scales() {
-            let starts = (0..self.inputs).step_by(GROUP_PASS_INPUTS as usize);
+            let most = match self.format.transposes_scales() {
+                true => GROUP_PASS_INPUTS,
+                false => BANK_INPUTS,
+            };
+            let starts = (0..self.inputs).step_by(most as usize);
             return starts
-                .map(|start| (start, GROUP_PASS_INPUTS.min(self.inputs - start)))
+                .map(|start| (start, most.min(self.inputs - start)))
                 .collect();
         }
         let mut passes = Vec::new();
@@ -479,7 +504,10 @@ impl MatMul {
                 let params = Self::params(scale);
                 Some(load_constant(kernel, constants, constants_at, &params)?)
             }
-            Format::Group128 { .. } | Format::Nvfp4 { .. } | Format::Bf16 { .. } => None,
+            Format::Group128 { .. }
+            | Format::Group16 { .. }
+            | Format::Nvfp4 { .. }
+            | Format::Bf16 { .. } => None,
         };
         let weights = place(kernel, SDMA_UNITS[0], places.weights)?;
         let scales = match places.scales {
@@ -666,10 +694,12 @@ impl MatMul {
             sizes.push(JOB_OUTPUTS * Self::scale_row_bytes(scales, self.scale_inputs()));
             let row = Self::scale_row_bytes(scales, GROUP_PASS_INPUTS);
             for (_, inputs) in self.passes() {
-                if row < BEAT_BYTES {
+                if self.format.transposes_scales() {
+                    if row < BEAT_BYTES {
+                        sizes.push(JOB_OUTPUTS * row);
+                    }
                     sizes.push(JOB_OUTPUTS * row);
                 }
-                sizes.push(JOB_OUTPUTS * row);
                 sizes.push(self.params_bytes(inputs));
             }
         }
@@ -751,10 +781,13 @@ impl MatMul {
                 let loaded = next()?;
                 let mut passes = Vec::new();
                 let row = Self::scale_row_bytes(format, GROUP_PASS_INPUTS);
+                let transposes = self.format.transposes_scales();
                 for _ in self.passes() {
                     passes.push(PassScales {
-                        packed: (row < BEAT_BYTES).then(&mut next).transpose()?,
-                        transposed: next()?,
+                        packed: (transposes && row < BEAT_BYTES)
+                            .then(&mut next)
+                            .transpose()?,
+                        transposed: transposes.then(&mut next).transpose()?,
                         params: next()?,
                     });
                 }
@@ -821,7 +854,16 @@ impl MatMul {
                 };
                 kernel.push(unit, Job::Arrange(job));
             };
-            let at = loaded.address + Self::scale_row_bytes(scales, start);
+            let used = JOB_OUTPUTS * Self::scale_row_bytes(scales, inputs);
+            let params = View::line(step.params.address, self.params_bytes(inputs));
+            let params = (step.params, params);
+            let before = Self::scale_row_bytes(scales, start);
+            let Some(to) = step.transposed else {
+                let at = loaded.address + JOB_OUTPUTS * before;
+                arrange(Arrange::AddZeros, (loaded, View::line(at, used)), params);
+                continue;
+            };
+            let at = loaded.address + before;
             let mut data = (loaded, View::rows(at, row, stride, JOB_OUTPUTS));
             if let Some(packed) = step.packed {
                 let rows = View::rows(packed.address, row, row, JOB_OUTPUTS);
@@ -832,7 +874,7 @@ impl MatMul {
             let block = NEXT_OUTPUTS.min(BEAT_BYTES / bytes_of(scales.element));
             let blocks = JOB_OUTPUTS / block;
             let transposed = View {
-                address: step.transposed.address,
+                address: to.address,
                 line_bytes: BEAT_BYTES,
                 loops: vec![
                     Loop {
@@ -845,12 +887,9 @@ impl MatMul {
                     },
                 ],
             };
-            let to = (step.transposed, transposed);
-            arrange(Arrange::Transpose(self.format), data, to);
-            let used = JOB_OUTPUTS * Self::scale_row_bytes(scales, inputs);
-            let data = (step.transposed, View::line(step.transposed.address, used));
-            let params = View::line(step.params.address, self.params_bytes(inputs));
-            arrange(Arrange::AddZeros, data, (step.params, params));
+            arrange(Arrange::Transpose(self.format), data, (to, transposed));
+            let data = (to, View::line(to.address, used));
+            arrange(Arrange::AddZeros, data, params);
         }
     }
 

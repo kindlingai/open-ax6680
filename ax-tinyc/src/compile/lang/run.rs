@@ -202,11 +202,17 @@ fn constant_bytes(constants: &[Constant]) -> Vec<u8> {
 fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
     let mut out = HashMap::new();
     for text in texts {
-        let bad = || format!("{text} is not <name>=<number>");
+        let bad = || format!("{text} is not <name>=<number> or <name>=[<number>, ...]");
         let (name, number) = text.split_once('=').ok_or_else(bad)?;
-        let value = match (number.parse(), number.parse()) {
-            (Ok(value), _) => Value::Int(value),
-            (_, Ok(value)) => Value::Float(value),
+        let list = number.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+        let value = match (list, number.parse(), number.parse()) {
+            (Some(list), _, _) => {
+                let numbers: std::result::Result<_, _> =
+                    list.split(',').map(|n| n.trim().parse()).collect();
+                Value::List(numbers.map_err(|_| bad())?)
+            }
+            (_, Ok(value), _) => Value::Int(value),
+            (_, _, Ok(value)) => Value::Float(value),
             _ => return Err(bad()),
         };
         if out.insert(name.to_string(), value).is_some() {
@@ -270,6 +276,10 @@ fn number_text(value: &Value) -> Result<String> {
     match value {
         Value::Int(value) => Ok(value.to_string()),
         Value::Float(value) => Ok(value.to_string()),
+        Value::List(values) => {
+            let texts: Vec<String> = values.iter().map(f32::to_string).collect();
+            Ok(format!("[{}]", texts.join(", ")))
+        }
         _ => Err(format!("expected a number, not {}", value.kind())),
     }
 }
@@ -646,6 +656,12 @@ impl<'a> Machine<'a> {
         let value = match (&default, self.definitions.get(name)) {
             (_, None) => default,
             (Value::Float(_), Some(value)) => Value::Float(number(value)? as f32),
+            (Value::List(values), Some(Value::List(new))) if values.len() == new.len() => {
+                Value::List(new.clone())
+            }
+            (Value::List(values), Some(_)) => {
+                return Err(format!("{name} must be a list of {} numbers", values.len()))
+            }
             (_, Some(value)) => Value::Int(value.int()?),
         };
         let wrong = |domain: &str| {
@@ -921,6 +937,17 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// The numbers of an operand that is a list.
+    pub fn list(&mut self, value: &Expr) -> Result<Option<Vec<f32>>> {
+        match value.kind {
+            ExprKind::Job(_) => Ok(None),
+            _ => match self.eval(value)? {
+                Value::List(values) => Ok(Some(values)),
+                _ => Ok(None),
+            },
+        }
+    }
+
     fn job_result(&mut self, value: &Expr, keep: bool) -> Result<Slice> {
         let ExprKind::Job(job) = &value.kind else {
             return Err("only a job makes a tensor: use let for other values".into());
@@ -944,6 +971,13 @@ impl<'a> Machine<'a> {
                     value.ok_or_else(|| format!("no value has the name {name}"))
                 }
             },
+            ExprKind::List(values) => {
+                let mut numbers = Vec::new();
+                for value in values {
+                    numbers.push(number(&self.eval(value)?)? as f32);
+                }
+                Ok(Value::List(numbers))
+            }
             ExprKind::Negative(value) => {
                 let value = self.eval(value)?;
                 binary("-", Value::Int(0), value)

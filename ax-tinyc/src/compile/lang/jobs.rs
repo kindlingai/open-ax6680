@@ -16,7 +16,7 @@ use crate::compile::matmul::{
     TENG_UNITS,
 };
 use crate::compile::vector::function_table;
-use crate::DEFAULT_S4_LUT_FP8_E4M3;
+use crate::{pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -133,11 +133,18 @@ fn expect_shape(name: &str, slice: &Slice, element: Element, shape: &[u32]) -> R
 impl Machine<'_> {
     /// Add one job. Its results go to `target`, or to a new tensor.
     pub fn job(&mut self, call: &Call, target: Option<Slice>, keep: bool) -> Result<Slice> {
+        let op = call.op.as_str();
+        let (tensors, values) = match call.operands.split_last() {
+            Some((last, tensors)) if op.starts_with("conv.") => match self.list(last)? {
+                Some(values) => (tensors, Some(weight_values(op, &values)?)),
+                None => (call.operands.as_slice(), None),
+            },
+            _ => (call.operands.as_slice(), None),
+        };
         let mut operands = Vec::new();
-        for operand in &call.operands {
+        for operand in tensors {
             operands.push(self.operand(operand)?);
         }
-        let op = call.op.as_str();
         match (op, operands.as_slice()) {
             ("load", [from]) => self.load(call, from, target, keep),
             ("store", [from]) => {
@@ -182,7 +189,7 @@ impl Machine<'_> {
             _ => match op.strip_prefix("conv.") {
                 Some(kind) => {
                     let target = target.ok_or("a product needs a target, such as y[..] = ...")?;
-                    self.conv(call, kind, &operands, target)
+                    self.conv(call, kind, &operands, values, target)
                 }
                 None => Err(format!("no job {op} has {} operands", operands.len())),
             },
@@ -563,6 +570,7 @@ impl Machine<'_> {
         call: &Call,
         kind: &str,
         operands: &[Slice],
+        values: Option<[u32; 8]>,
         target: Slice,
     ) -> Result<Slice> {
         let (format, position) = match kind.split_once('.') {
@@ -593,10 +601,19 @@ impl Machine<'_> {
             FP32 => FloatType::Fp32,
             _ => FloatType::Bf16,
         };
+        // Without a list, the weights have the values of s4.
+        let values = values.unwrap_or(DEFAULT_S4_LUT_FP8_E4M3);
         let s8 = Element::Whole(ElementType::S8);
         let (format, input_type, weight_type, output_type) = match format {
             "s8" => (Format::S8 { scale: 1.0 }, s8, Element::S4, s8),
-            "g128" => (group128(results), BF16, Element::S4, target.element),
+            "g128" => {
+                let format = Format::Group128 { values, results };
+                (format, BF16, Element::S4, target.element)
+            }
+            "g16" => {
+                let format = Format::Group16 { values, results };
+                (format, BF16, Element::S4, target.element)
+            }
             "nvfp4" => (nvfp4(results), BF16, Element::Fp4, target.element),
             "bf16" => (Format::Bf16 { results }, BF16, BF16, target.element),
             _ => return Err(format!("{format} is not a format of a product")),
@@ -604,7 +621,9 @@ impl Machine<'_> {
         let (least, most, step) = match format {
             Format::S8 { .. } => (MIN_PASS_INPUTS, BANK_INPUTS, LINE_INPUTS),
             Format::Group128 { .. } => (128, TRANSPOSE_INPUTS, 128),
-            Format::Nvfp4 { .. } => (LINE_INPUTS, BANK_INPUTS, LINE_INPUTS),
+            Format::Group16 { .. } | Format::Nvfp4 { .. } => {
+                (LINE_INPUTS, BANK_INPUTS, LINE_INPUTS)
+            }
             // An input has 4 times the bits of the other formats.
             Format::Bf16 { .. } => (16, BANK_INPUTS / 4, 16),
         };
@@ -706,6 +725,14 @@ fn float(slice: &Slice) -> Result<FloatType> {
         FP32 => Ok(FloatType::Fp32),
         other => Err(format!("a vector job cannot use {}", other.name())),
     }
+}
+
+/// The table for the 16 values of the weights of a product, from the code -8 to the code 7.
+fn weight_values(op: &str, values: &[f32]) -> Result<[u32; 8]> {
+    if !op.starts_with("conv.g128") && !op.starts_with("conv.g16") {
+        return Err(format!("{op} does not use a list of weight values"));
+    }
+    pack_lut_fp8_e4m3(values)
 }
 
 fn group128(results: FloatType) -> Format {

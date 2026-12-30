@@ -70,6 +70,8 @@ pub enum ExprKind {
     /// The start and the length.
     Span(Box<Expr>, Box<Expr>),
     Index(Box<Expr>, Vec<Item>),
+    /// Numbers in brackets.
+    List(Vec<Expr>),
     /// Data in DRAM, and the tensor in OCM with its address.
     At(Type, Box<Expr>),
     /// A function of integers.
@@ -405,6 +407,10 @@ impl Parser {
                 let value = self.expr()?;
                 self.expect(")")?;
                 return Ok(value);
+            }
+            Token::Symbol("[") => {
+                self.at += 1;
+                ExprKind::List(self.list("]")?)
             }
             Token::Name(name) => {
                 self.at += 1;
