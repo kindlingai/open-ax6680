@@ -2,6 +2,7 @@
 
 use super::jobs::S32;
 use super::parse::Element;
+use crate::asm::ChipAddress;
 use crate::compile::kernel::{Loop, TensorId, View};
 
 /// Elements at equal distances.
@@ -15,6 +16,8 @@ pub struct Dim {
 pub enum Place {
     /// An input or output, with its index.
     Dram(usize),
+    /// The input or output with this index in the memory of another chip.
+    OnChip(usize, u8),
     /// A constant, with its index.
     Constant(usize),
     /// Data in DRAM. Its pointer is in a tensor, at this OCM address.
@@ -70,7 +73,7 @@ impl Slice {
     pub fn ocm(&self) -> Result<TensorId, String> {
         match self.place {
             Place::Ocm(id) => Ok(id),
-            Place::Dram(_) | Place::Constant(_) | Place::At(..) => {
+            Place::Dram(_) | Place::OnChip(..) | Place::Constant(_) | Place::At(..) => {
                 Err("a unit can use only data in OCM: use load or store".into())
             }
         }
@@ -144,8 +147,8 @@ impl Slice {
     }
 }
 
-/// Views for a copy. Both have the longest lines that are possible.
-pub fn copy_views(from: &Slice, to: &Slice) -> Result<(View, View), String> {
+/// Give an error if a copy from one part to the other is not possible.
+pub fn same_sizes(from: &Slice, to: &Slice) -> Result<(), String> {
     let sizes = |slice: &Slice| -> Vec<u32> { slice.used_dims().iter().map(|d| d.count).collect() };
     if sizes(from) != sizes(to) || from.element != to.element {
         return Err(format!(
@@ -156,6 +159,12 @@ pub fn copy_views(from: &Slice, to: &Slice) -> Result<(View, View), String> {
             to.shape()
         ));
     }
+    Ok(())
+}
+
+/// Views for a copy. Both have the longest lines that are possible.
+pub fn copy_views(from: &Slice, to: &Slice) -> Result<(View, View), String> {
+    same_sizes(from, to)?;
     let joined = from.joined().min(to.joined());
     Ok((from.view(joined)?, to.view(joined)?))
 }
@@ -167,6 +176,9 @@ pub enum Value {
     Range(i64, i64),
     List(Vec<f32>),
     Tensor(Slice),
+    Signal(ChipAddress),
+    /// Signals with one name, and the number of them.
+    Signals(String, u32),
     /// Tensors with one name. An empty position has no tensor yet.
     Array(Vec<Option<Slice>>),
 }
@@ -191,6 +203,13 @@ impl Value {
         }
     }
 
+    pub fn signal(self) -> Result<ChipAddress, String> {
+        match self {
+            Self::Signal(signal) => Ok(signal),
+            _ => Err(format!("expected a signal, not {}", self.kind())),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Int(_) => "an integer",
@@ -199,6 +218,8 @@ impl Value {
             Self::List(_) => "a list",
             Self::Tensor(_) => "a tensor",
             Self::Array(_) => "an array of tensors",
+            Self::Signal(_) => "a signal",
+            Self::Signals(..) => "an array of signals",
         }
     }
 }

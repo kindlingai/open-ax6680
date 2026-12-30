@@ -1,0 +1,17 @@
+# All chips get the sum of the data of all chips.
+kernel all_reduce
+
+param chips = 4 in 2..=256
+param rank = 0 in 0..=chips - 1
+param channels = 2 in 1..=2
+# The data has `chips * channels * lines * width` elements. A line is `width` elements.
+param lines = 1
+param width = 5120
+
+input data bf16[chips * channels, lines, width]
+chip rank
+include "ring.axk"
+
+for c in 0..channels {
+    ring(c, 1)
+}

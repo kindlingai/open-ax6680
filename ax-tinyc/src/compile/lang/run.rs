@@ -1,9 +1,11 @@
 //! Runs the statements of a kernel for each core, and collects its jobs.
 
+use super::channels::Channels;
 use super::parse::{parse, Domain, Element, Expr, ExprKind, Item, Stmt, StmtKind, Type};
 use super::resident::{Bound, Commands, Selected, FILES};
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ElementType, Module};
+use crate::compile::channel::connect;
 use crate::compile::fused::{exchange, exchange_registers, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
@@ -175,8 +177,17 @@ impl Source {
             );
             machine.commands = commands.as_ref();
             machine.block(&self.statements)?;
-            if machine.kernel.segments().is_empty() {
-                return Err("the kernel has no segment".into());
+            let channels = machine.channels.complete;
+            match (channels.is_empty(), machine.kernel.segments().is_empty()) {
+                (true, true) => return Err("the kernel has no segment and no channel".into()),
+                (true, false) => {}
+                (false, true) if cores == 1 => {
+                    connect(&mut module, channels)?;
+                    return Ok(module);
+                }
+                (false, _) => {
+                    return Err("a kernel with channels has one core and no segments".into())
+                }
             }
             constants = machine.header.constants;
             kernels.push(machine.kernel);
@@ -251,6 +262,7 @@ pub(super) struct Machine<'a> {
     pub agreed: HashSet<TensorId>,
     /// Outputs that this segment has stored.
     pub stored: HashSet<usize>,
+    pub channels: Channels,
 }
 
 fn element_of(element: Element) -> (ElementType, u32) {
@@ -368,6 +380,7 @@ impl<'a> Machine<'a> {
             exchanged: None,
             agreed: HashSet::new(),
             stored: HashSet::new(),
+            channels: Channels::default(),
         }
     }
 
@@ -480,7 +493,15 @@ impl<'a> Machine<'a> {
                 | StmtKind::If { .. }
                 | StmtKind::Run { .. }
         );
-        if !any {
+        let in_channel = self.channels.is_open() && matches!(statement, StmtKind::Write { .. });
+        let is_sync = matches!(
+            statement,
+            StmtKind::Post { .. } | StmtKind::Await { .. } | StmtKind::Fence(_)
+        );
+        if self.channels.is_open() && !any && !in_channel && !is_sync {
+            return Err("this statement must not be in a channel".into());
+        }
+        if !any && !in_channel && !is_sync {
             self.only_in_segment(in_segment)?;
         }
         match statement {
@@ -603,10 +624,19 @@ impl<'a> Machine<'a> {
                 let ExprKind::Job(job) = &value.kind else {
                     return Err("only a job can write a tensor".into());
                 };
+                if self.channels.is_open() {
+                    return self.link_job(job, &target);
+                }
                 self.job(job, Some(target), false)?;
                 Ok(())
             }
             StmtKind::Exchange => self.exchange(),
+            StmtKind::Chip(number) => self.chip(number),
+            StmtKind::Signal { name, count } => self.signal(name, count.as_ref()),
+            StmtKind::Channel { id, body } => self.channel(id, body),
+            StmtKind::Post { signal, value } => self.sync(signal, value, false),
+            StmtKind::Await { signal, value } => self.sync(signal, value, true),
+            StmtKind::Fence(memory) => self.fence(memory),
             StmtKind::Group {
                 name,
                 operands,
@@ -1010,6 +1040,10 @@ impl<'a> Machine<'a> {
                 let value = self.eval(value)?;
                 self.index(value, items)
             }
+            ExprKind::OnChip(value, chip) => {
+                let value = self.eval(value)?;
+                self.on_chip(value, chip)
+            }
             ExprKind::At(shape, address) => {
                 let sizes = self.shape(shape)?;
                 Ok(Value::Tensor(Slice {
@@ -1036,6 +1070,13 @@ impl<'a> Machine<'a> {
                 let tensor =
                     tensor.ok_or_else(|| format!("no tensor {index} in an array of {count}"))?;
                 (tensor, items)
+            }
+            Value::Signals(name, count) => {
+                let [Item::At(index)] = items else {
+                    return Err("an array of signals needs one number".into());
+                };
+                let index = self.eval(index)?.size()?;
+                return self.signal_at(&name, count, index);
             }
             other => return Err(format!("{} has no parts", other.kind())),
         };
