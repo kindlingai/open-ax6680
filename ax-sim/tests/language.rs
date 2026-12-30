@@ -302,3 +302,27 @@ fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
     let error = build("4 << 20", "4096, 512").expect_err("no space for the tensor");
     assert!(error.contains("bytes of OCM"), "{error}");
 }
+
+#[test]
+fn a_list_of_rows_must_be_in_ocm_and_have_full_beats() {
+    let build = |line: &str| {
+        let source = format!(
+            "kernel k\ninput x bf16[64, 64]\ninput order s32[16]\noutput y bf16[64, 64]\n\
+             segment {{\n    list = load order\n    {line}\n    y[..8, ..8] = store a[..8, ..8]\n}}\n"
+        );
+        let module = Source::parse(&source)?.module(&[])?;
+        write_axmodel(&module).map(|_| ())
+    };
+    build("a = load x[list, :]").expect("all rows of the list");
+    build("a = load x[list[8..], ..16]").expect("a part of the list and of the row");
+    for (line, error) in [
+        ("a = load x[order, :]", "use load or store"),
+        ("a = load x[list[..12], :]", "a multiple of 8"),
+        ("a = load x[list, ..8]", "full beats"),
+        ("a = load x[:, list]", "the first dimension"),
+        ("a = load x[list, :][..8, :]", "have no parts"),
+    ] {
+        let result = build(line).expect_err(line);
+        assert!(result.contains(error), "{line}: {result}");
+    }
+}

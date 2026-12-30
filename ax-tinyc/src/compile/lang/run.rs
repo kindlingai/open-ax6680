@@ -1124,7 +1124,11 @@ impl<'a> Machine<'a> {
         if items.len() > slice.dims.len() {
             return Err(format!("the tensor has {} dimensions", slice.dims.len()));
         }
+        if matches!(slice.place, Place::Selected(_)) && !items.is_empty() {
+            return Err("selected rows have no parts: use a part of the list".into());
+        }
         let mut dims = Vec::new();
+        let mut selection = None;
         for (at, dim) in slice.dims.iter().enumerate() {
             let all = i64::from(dim.count);
             let position = match items.get(at) {
@@ -1136,6 +1140,13 @@ impl<'a> Machine<'a> {
             let (start, end) = match position {
                 Value::Int(at) => (at, at + 1),
                 Value::Range(start, end) => (start, end),
+                Value::Tensor(order) if dims.is_empty() && selection.is_none() => {
+                    let count = order.elements();
+                    dims.push(super::value::Dim { count, ..*dim });
+                    selection = Some((order, dim.count));
+                    continue;
+                }
+                Value::Tensor(_) => return Err("a list must select the first dimension".into()),
                 other => return Err(format!("{} is not a position", other.kind())),
             };
             if start < 0 || start >= end || end > all {
@@ -1148,6 +1159,9 @@ impl<'a> Machine<'a> {
             }
         }
         slice.dims = dims;
+        if let Some((order, total)) = selection {
+            slice = slice.select(&order, total)?;
+        }
         Ok(Value::Tensor(slice))
     }
 
