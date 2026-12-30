@@ -199,6 +199,12 @@ impl Source {
             kernels.push(machine.kernel);
         }
         module.constants = constant_bytes(&constants);
+        for kernel in &kernels {
+            module.ocm.start = kernel.start();
+            if kernel.start() != kernels[0].start() {
+                return Err("program_bytes must be the same for all cores".into());
+            }
+        }
         if !programs.is_empty() {
             module.link = Some(link(programs));
         }
@@ -551,6 +557,13 @@ impl<'a> Machine<'a> {
                 };
                 self.kernel.set_stored(stored);
                 Ok(())
+            }
+            StmtKind::ProgramBytes(bytes) => {
+                if self.bound.is_some() {
+                    return Err("a command cannot set program_bytes".into());
+                }
+                let bytes = self.eval(bytes)?.size()?;
+                self.kernel.set_program_bytes(bytes)
             }
             StmtKind::Repeat { times, flag } => self.repeat(times, flag),
             StmtKind::Const {

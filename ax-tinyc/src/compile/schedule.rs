@@ -4,7 +4,7 @@ use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
     Pass, Read, Repeat, TensorId, VectorJob, View, When, Write,
 };
-use super::kernel::{OCM_START, POINTER_BYTES};
+use super::kernel::{POINTER_BYTES, PROGRAMS_START};
 use super::matmul::{Format, Group, ScaleType, Weights};
 use super::stream::Stream;
 use super::vector::{function_core, vector_core};
@@ -43,10 +43,8 @@ pub(super) const SLOTS: usize = 5;
 const IO: u8 = 0;
 const COMPUTE: u8 = 1;
 
-/// OCM ranges for the microcode of the two dispatcher programs. The IO microcode starts after
-/// the DRAM pointers.
-const IO_CODE: Range<u32> = 0x800..0xbc00;
-const COMPUTE_CODE: Range<u32> = 0xbc00..OCM_START;
+/// OCM range for the microcode of the IO program. It starts after the DRAM pointers.
+const IO_CODE: Range<u32> = 0x800..PROGRAMS_START;
 
 struct Unit {
     streams: [Stream; SLOTS],
@@ -678,7 +676,8 @@ fn section(
     let used: usize = streams.iter().map(|s| s.lines() * LINE_BYTES).sum();
     if used > range.len() {
         return Err(format!(
-            "the {name} streams have {used} bytes, but their OCM range has {}",
+            "the {name} streams have {used} bytes, but their OCM range has {}. For compute streams, \
+             program_bytes sets the size",
             range.len()
         ));
     }
@@ -984,7 +983,7 @@ impl Scheduler {
     fn end_segment(
         &mut self,
         index: usize,
-        io_code: Range<u32>,
+        [io_code, compute_code]: [Range<u32>; 2],
         stored: bool,
     ) -> Result<Segment, String> {
         let mut compute = Vec::new();
@@ -1011,7 +1010,7 @@ impl Scheduler {
         }
         Ok(Segment {
             io: section(&format!("io{index}"), io_code, io, stored)?,
-            compute: section(&format!("compute{index}"), COMPUTE_CODE, compute, stored)?,
+            compute: section(&format!("compute{index}"), compute_code, compute, stored)?,
         })
     }
 }
@@ -1023,6 +1022,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     let pointers = pointer_names(module).len() as u32;
     let pointers_end = (pointers * POINTER_BYTES).next_multiple_of(LINE_BYTES as u32);
     let io_code = IO_CODE.start.max(pointers_end)..IO_CODE.end;
+    let compute_code = PROGRAMS_START..kernel.start();
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
     let mut counts = vec![Counts::new()];
@@ -1034,7 +1034,8 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             }
             scheduler.job(*eu, job)?;
         }
-        segments.push(scheduler.end_segment(index, io_code.clone(), kernel.stored())?);
+        let code = [io_code.clone(), compute_code.clone()];
+        segments.push(scheduler.end_segment(index, code, kernel.stored())?);
         let done = scheduler.units.iter();
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);
