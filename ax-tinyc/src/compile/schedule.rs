@@ -39,8 +39,8 @@ const DAU_OUTPUT: usize = 2;
 pub(super) const SLOTS: usize = 5;
 
 /// Virtual NPUs of a core. Each one runs a dispatcher program.
-const IO: u8 = 0;
-const COMPUTE: u8 = 1;
+pub(super) const IO: u8 = 0;
+pub(super) const COMPUTE: u8 = 1;
 
 /// OCM ranges for the microcode of the two dispatcher programs. The IO microcode starts after
 /// the DRAM pointers.

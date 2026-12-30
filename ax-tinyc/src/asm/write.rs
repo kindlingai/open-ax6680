@@ -223,6 +223,10 @@ fn assemble_core(core: &Core) -> Result<CoreCode, String> {
         bytes.extend(&packed.data);
     }
     bytes.resize(bytes.len().next_multiple_of(LINE_BYTES), 0);
+    // The driver rejects a core with fewer programs.
+    if core.programs.len() < 2 {
+        return Err("a core needs two programs".into());
+    }
     let mut programs = Vec::new();
     for program in &core.programs {
         let ends = program.statements.iter().filter(|s| s.inst == Inst::exit());

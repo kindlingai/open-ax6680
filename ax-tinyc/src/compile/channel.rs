@@ -2,6 +2,7 @@
 
 use super::fused::shared_regions;
 use super::kernel::View;
+use super::schedule::{COMPUTE, IO};
 use crate::asm::{
     AddressHalf, Channel, ChipAddress, Core, Link, LinkStatement, Module, Program, Statement,
     CORE_SHARED_MEMORY,
@@ -247,14 +248,16 @@ pub fn connect(module: &mut Module, channels: Vec<Channel>) -> Result<(), String
     for channel in &channels {
         insts.push(Inst::sync(0, 1, channel.id.into(), BASE, 0, 0, false, 1));
     }
-    insts.push(Inst::exit());
-    let program = Program {
-        vnpu: 1,
+    insts.extend([Inst::barrier(), Inst::exit()]);
+    let program = |vnpu, insts: Vec<Inst>| Program {
+        vnpu,
         statements: insts.into_iter().map(Statement::from).collect(),
     };
+    // The driver needs two programs and one interrupt for each core.
+    let interrupt = vec![Inst::barrier(), Inst::interrupt(), Inst::exit()];
     module.cores = vec![Core {
         code: Vec::new(),
-        programs: vec![program],
+        programs: vec![program(COMPUTE, insts), program(IO, interrupt)],
     }];
     module.link = Some(Link {
         sync_base: SYNC_BASE,
