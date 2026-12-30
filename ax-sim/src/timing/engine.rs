@@ -4,8 +4,8 @@ use super::cost::{Costs, BEAT_BYTES};
 use super::dram::Dram;
 use super::stream::{check_sync, Action, Gprs, Local, Ocm, Stream};
 use super::unit::{
-    core_job, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD,
-    SLOTS, UNITS,
+    core_job, is_selected, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES,
+    LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
 };
 use ax_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
@@ -616,6 +616,9 @@ impl<'a> Engine<'a> {
         if slot.port == Port::Core {
             let job = core_job(unit.kind, value, regs, costs)?;
             unit.lanes[job.lane].queue.push_back(job);
+            return Ok(());
+        }
+        if is_selected(slot.port, value, regs)? {
             return Ok(());
         }
         let beats = transfer_beats(slot.port, regs)?;

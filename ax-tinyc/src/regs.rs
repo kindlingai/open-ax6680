@@ -96,6 +96,18 @@ registers! {
         DRAM_BEATS_M1 = 0x3,
         OCM_BEATS_M1 = 0x4,
         OUT_BEATS_M1 = 0x5,
+        ROW_BYTES_M1 = 0x8,
+        ROWS_BASE_LO = 0x9,
+        ROWS_BASE_HI = 0xa,
+        ROWS_ADDRESS = 0xb,
+        LINE_STRIDE = 0xc,
+        INDEX_STRIDE = 0xd,
+        LINES_M1 = 0xe,
+        PADDING = 0xf,
+        INDEX_MAX = 0x10,
+        INDEX_MIN = 0x11,
+        LINE_MAX = 0x12,
+        LINE_MIN = 0x13,
     }
     conv_core {
         START = 0x0,

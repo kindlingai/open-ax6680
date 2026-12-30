@@ -5,7 +5,8 @@ pub const BEAT_BYTES: u64 = 32;
 
 /// Constants of the timing model, in cycles.
 ///
-/// All values except `inst` are a least-squares fit to kernel times measured on an AX8860P.
+/// The values are a least-squares fit to kernel times measured on an AX8860P, except `inst` and
+/// `selected_row`. The value of `selected_row` is from the times for 32 and 512 rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Costs {
     /// One dispatcher or stream instruction.
@@ -20,6 +21,8 @@ pub struct Costs {
     pub dram_latency: f64,
     /// DRAM rate that all cores share, in bytes for each cycle.
     pub dram_bytes: f64,
+    /// Time to load or store one row that a list selects, if this is longer than its data needs.
+    pub selected_row: f64,
     /// Time to launch a kernel on one core and see its completion.
     pub launch_first_core: f64,
     /// More launch time for each other core.
@@ -36,6 +39,7 @@ impl Costs {
         idma_bytes: 4.4,
         dram_latency: 84.0,
         dram_bytes: 209.4,
+        selected_row: 290.0,
         launch_first_core: 106_300.0,
         launch_next_core: 4_000.0,
         launch_buffer: 540.0,
@@ -48,7 +52,7 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 9] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 10] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
@@ -56,6 +60,7 @@ impl Costs {
             ("idma_bytes", &mut self.idma_bytes),
             ("dram_latency", &mut self.dram_latency),
             ("dram_bytes", &mut self.dram_bytes),
+            ("selected_row", &mut self.selected_row),
             ("launch_first_core", &mut self.launch_first_core),
             ("launch_next_core", &mut self.launch_next_core),
             ("launch_buffer", &mut self.launch_buffer),

@@ -3,7 +3,7 @@
 use super::jobs::S32;
 use super::parse::Element;
 use crate::asm::ChipAddress;
-use crate::compile::kernel::{Loop, TensorId, View};
+use crate::compile::kernel::{Loop, TensorId, View, BEAT_BYTES};
 
 /// Elements at equal distances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,22 @@ pub enum Place {
     Constant(usize),
     /// Data in DRAM. Its pointer is in a tensor, at this OCM address.
     At(TensorId, u32),
+    /// Rows of an input or output that a list in OCM selects.
+    Selected(Selection),
     Ocm(TensorId),
+}
+
+/// The first dimension of the slice is the list of `order`. Its stride is from one row of the
+/// DRAM tensor to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    /// Index of the input or output.
+    pub argument: usize,
+    pub order: TensorId,
+    pub order_at: u32,
+    pub count: u32,
+    /// Rows of the DRAM tensor.
+    pub total: u32,
 }
 
 /// A tensor, or a part of it.
@@ -73,7 +88,11 @@ impl Slice {
     pub fn ocm(&self) -> Result<TensorId, String> {
         match self.place {
             Place::Ocm(id) => Ok(id),
-            Place::Dram(_) | Place::OnChip(..) | Place::Constant(_) | Place::At(..) => {
+            Place::Dram(_)
+            | Place::OnChip(..)
+            | Place::Constant(_)
+            | Place::At(..)
+            | Place::Selected(_) => {
                 Err("a unit can use only data in OCM: use load or store".into())
             }
         }
@@ -102,6 +121,49 @@ impl Slice {
             return Err("an address must be two s32 elements, such as addresses[0, :]".into());
         }
         Ok(Place::At(self.ocm()?, view.address))
+    }
+
+    /// The rows of this DRAM tensor with the numbers in `order`. The first dimension has them.
+    pub fn select(mut self, order: &Slice, total: u32) -> Result<Self, String> {
+        let Place::Dram(argument) = self.place else {
+            return Err("a list can select rows only from an input or output".into());
+        };
+        let list = order.line()?;
+        if order.element != S32 || !list.address.is_multiple_of(BEAT_BYTES) {
+            return Err("the numbers of rows must be a loaded s32 tensor".into());
+        }
+        if !list.line_bytes.is_multiple_of(BEAT_BYTES) {
+            return Err("the number of selected rows must be a multiple of 8".into());
+        }
+        let selection = Selection {
+            argument,
+            order: order.ocm()?,
+            order_at: list.address,
+            count: order.elements(),
+            total,
+        };
+        self.place = Place::Selected(selection);
+        let (_, row_bytes, stride) = self.selected_row()?;
+        let all_full = [self.address()?, row_bytes, stride]
+            .iter()
+            .all(|bytes| bytes.is_multiple_of(BEAT_BYTES));
+        if !all_full {
+            return Err(format!(
+                "a selected row must have full beats of {BEAT_BYTES} bytes"
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The address of row 0, the bytes of a row, and the bytes from one row to the next.
+    pub fn selected_row(&self) -> Result<(u32, u32, u32), String> {
+        let (rows, row) = self.dims.split_first().ok_or("a selection has no rows")?;
+        let row = Self {
+            dims: row.to_vec(),
+            ..self.clone()
+        };
+        let stride = whole_bytes(rows.stride_bits)?;
+        Ok((self.address()?, row.line()?.line_bytes, stride))
     }
 
     /// Dimensions that have more than one element.

@@ -2,13 +2,13 @@
 
 use super::parse::{Element, Job as Call};
 use super::run::Machine;
-use super::value::{copy_views, Place, Slice};
+use super::value::{copy_views, Place, Selection, Slice};
 use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Join, LookupJob, Loop, Pass, Read,
-    TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
+    SelectedRows, TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
@@ -260,6 +260,7 @@ impl Machine<'_> {
         let module = self.module.ok_or("a load must be in a segment")?;
         let argument = match from.place {
             Place::Dram(argument) => Some(argument),
+            Place::Selected(selection) => Some(selection.argument),
             Place::At(..) => None,
             Place::Constant(index) => {
                 let whole = self.constant_type(index);
@@ -284,17 +285,26 @@ impl Machine<'_> {
             return Err("a segment cannot load an output that it stores".into());
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
-        let (address, loaded) = self.dram_address(from)?;
         // Another core can write the data at a loaded address.
         let after = self.exchanged.filter(|_| is_output || argument.is_none());
         let to = self.target(target, from.element, &from.shape(), keep)?;
         let (source, view) = copy_views(from, &to)?;
-        let job = Job::Load {
-            from: address,
-            offset: Some(loaded),
-            after,
-            source,
-            to: write(&to, view)?,
+        let to_view = write(&to, view)?;
+        let job = if let Place::Selected(selection) = from.place {
+            Job::Gather {
+                rows: self.selected_rows(from, selection)?,
+                after,
+                to: to_view,
+            }
+        } else {
+            let (address, loaded) = self.dram_address(from)?;
+            Job::Load {
+                from: address,
+                offset: Some(loaded),
+                after,
+                source,
+                to: to_view,
+            }
         };
         self.kernel.push(unit, job);
         if is_output && self.exchanged.is_some() {
@@ -307,21 +317,50 @@ impl Machine<'_> {
         let module = self.module.ok_or("a store must be in a segment")?;
         let argument = match target.place {
             Place::Dram(argument) if argument >= module.inputs.len() => Some(argument),
+            Place::Selected(s) if s.argument >= module.inputs.len() => Some(s.argument),
             Place::At(..) => None,
             _ => return Err("the target of a store must be a part of an output".into()),
         };
         let unit = self.unit("store", &SDMA_UNITS, call.unit.as_ref())?;
-        let (address, loaded) = self.dram_address(&target)?;
         let (source, view) = copy_views(from, &target)?;
-        let job = Job::Store {
-            from: read(from, source)?,
-            to: address,
-            offset: Some(loaded),
-            target: view,
+        let from = read(from, source)?;
+        let job = if let Place::Selected(selection) = target.place {
+            let rows = self.selected_rows(&target, selection)?;
+            Job::Scatter { from, rows }
+        } else {
+            let (address, loaded) = self.dram_address(&target)?;
+            Job::Store {
+                from,
+                to: address,
+                offset: Some(loaded),
+                target: view,
+            }
         };
         self.kernel.push(unit, job);
         self.stored.extend(argument);
         Ok(target)
+    }
+
+    fn selected_rows(&mut self, slice: &Slice, selection: Selection) -> Result<SelectedRows> {
+        let placed = self.placed(selection.argument)?;
+        let (first, row_bytes, stride) = slice.selected_row()?;
+        let order = View {
+            address: selection.order_at,
+            line_bytes: selection.count * S32.bits() / 8,
+            loops: Vec::new(),
+        };
+        Ok(SelectedRows {
+            order: Read {
+                tensor: selection.order,
+                view: order,
+            },
+            base: placed.address(),
+            offset: placed.offset.id,
+            first,
+            row_bytes,
+            stride,
+            total: selection.total,
+        })
     }
 
     /// The address of data in DRAM. Also returns the tensor that the address depends on.

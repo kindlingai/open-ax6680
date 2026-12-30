@@ -238,6 +238,33 @@ pub struct ArrangeJob {
     pub output: Write,
 }
 
+/// Rows of a DRAM tensor. A list in OCM has the number of each row as a 32-bit integer.
+#[derive(Clone, Debug)]
+pub struct SelectedRows {
+    pub order: Read,
+    pub base: DramAddress,
+    /// The tensor that holds the loaded byte offset of `base`.
+    pub offset: TensorId,
+    /// Address of row 0. It adds to `base`.
+    pub first: u32,
+    pub row_bytes: u32,
+    /// Bytes from one row to the next.
+    pub stride: u32,
+    /// Rows of the DRAM tensor.
+    pub total: u32,
+}
+
+impl SelectedRows {
+    pub fn count(&self) -> u32 {
+        self.order.view.bytes() / size_of::<u32>() as u32
+    }
+
+    /// Bytes of all selected rows.
+    pub fn bytes(&self) -> u32 {
+        self.count() * self.row_bytes
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Job {
     /// `offset` is the tensor that holds the loaded byte offset of `from`.
@@ -254,6 +281,17 @@ pub enum Job {
         to: DramAddress,
         offset: Option<TensorId>,
         target: View,
+    },
+    /// Loads the rows in the order of the list, after `after` is complete.
+    Gather {
+        rows: SelectedRows,
+        after: Option<TensorId>,
+        to: Write,
+    },
+    /// Stores to the rows in the order of the list.
+    Scatter {
+        from: Read,
+        rows: SelectedRows,
     },
     Conv(ConvJob),
     Lookup(LookupJob),

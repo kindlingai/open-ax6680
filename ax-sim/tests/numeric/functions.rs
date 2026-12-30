@@ -185,3 +185,36 @@ segment {
         assert_eq!(all[row * OUTPUTS..][..OUTPUTS], [sum; OUTPUTS]);
     }
 }
+
+#[test]
+fn a_list_selects_rows_of_a_tensor_in_dram() {
+    let source = "kernel k
+input x bf16[8, 128]
+output taken fp32[8, 128]
+output put fp32[1, 8, 128]
+const from = sdma.words(6, 1, 1, 0, 7, 3, 2, 6)
+const to = sdma.words(3, 0, 7, 1, 6, 2, 5, 4)
+const unity32 = teng.fp32(1.0)
+segment {
+    source = load from
+    target = load to
+    one = load unity32
+    rows = load x[source, :]
+    buffer exact fp32[8, 128]
+    exact[:] = teng.mul(rows, one)
+    taken[:] = store exact
+    put[0, target, :] = store exact
+}
+";
+    let x: Vec<f32> = (0..8 * 128).map(|i| (i % 251) as f32).collect();
+    let row = |r: usize| &x[128 * r..][..128];
+    let taken = [6, 1, 1, 0, 7, 3, 2, 6].map(row).concat();
+    // Row 3 of `put` is row 0 of the selected rows, and so on.
+    let put = [1, 3, 5, 0, 7, 6, 4, 2].map(|r| &taken[128 * r..][..128]);
+    let module = Source::parse(source).and_then(|source| source.module(&[]));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    simulator.set("x", &bf16(&x));
+    simulator.run();
+    assert_eq!(simulator.fp32("taken"), taken);
+    assert_eq!(simulator.fp32("put"), put.concat());
+}

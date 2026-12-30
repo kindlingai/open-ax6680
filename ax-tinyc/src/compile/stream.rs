@@ -1,14 +1,20 @@
 //! Instruction stream of one port or one compute core.
 
-use super::kernel::{DramAddress, Exchange, View, BEAT_BYTES, OCM_START, POINTER_BYTES};
+use super::kernel::{
+    DramAddress, Exchange, SelectedRows, View, BEAT_BYTES, OCM_START, POINTER_BYTES,
+};
 use super::schedule::SLOTS;
 use crate::isa::{AddType, EuId, Inst, SyncOp};
-use crate::regs::{ocm_dma, system_dma};
+use crate::regs::{ocm_dma, sdma_core, system_dma};
 use std::collections::HashMap;
 
 const TARGET_OCM: u32 = 0;
 const TARGET_DRAM: u32 = 0x40;
 const LOOPS: u8 = 4;
+/// Starts a transfer that gets its addresses from the core of the unit.
+const START_SELECTED: u32 = 2;
+/// The SDMA core reads the selected rows from DRAM. Without it, a gather does not complete.
+const ROWS_FROM_DRAM: u32 = 1 << 24;
 /// How a CONV output stream combines its data with the data in OCM.
 const REPLACE: u32 = 0;
 const ADD_PARTIAL_SUMS: u32 = 0xb;
@@ -105,7 +111,7 @@ impl Stream {
 
     /// Wait until a sync register is at least `value`. Sync registers only increase.
     pub fn wait_for(&mut self, reg: u16, value: u16) {
-        if self.awaited.get(&reg).is_some_and(|&last| last >= value) {
+        if self.has_waited_for(reg, value) {
             return;
         }
         self.awaited.insert(reg, value);
@@ -181,23 +187,71 @@ impl Stream {
     /// One transfer of an SDMA system stream in DRAM. `view.address` adds to the pointer.
     pub fn dram_transfer(&mut self, from: &DramAddress, view: &View) -> Result<(), String> {
         self.set(system_dma::LINE_BYTES_M1, view.line_bytes - 1);
-        let pointer = self.load_cached(Cached::Pointer(from.pointer_at), from.pointer_at, 2);
-        self.move_gprs(pointer, system_dma::BASE_LO, 2);
-        match from.offset_at {
-            Some(scalar) => {
-                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1);
-                let (sum, _) = self.gpr(Cached::Sum, 1);
-                let imm = view.address as i32;
-                self.insts
-                    .push(Inst::add(AddType::SetGprAndImm, sum, offset, imm));
-                self.move_gprs(sum, system_dma::ADDRESS, 1);
-            }
-            None => self.set(system_dma::ADDRESS, view.address),
-        }
+        self.dram_address(from, view.address, system_dma::BASE_LO, system_dma::ADDRESS);
         self.loops(system_dma::STRIDE0, view)?;
         self.set(system_dma::TARGET, TARGET_DRAM);
         self.run_transfer(from.crc);
         Ok(())
+    }
+
+    /// Set the registers for a pointer and for the address that adds to it.
+    fn dram_address(&mut self, from: &DramAddress, address: u32, base_reg: u8, address_reg: u8) {
+        let pointer = self.load_cached(Cached::Pointer(from.pointer_at), from.pointer_at, 2);
+        self.move_gprs(pointer, base_reg, 2);
+        match from.offset_at {
+            Some(scalar) => {
+                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1);
+                let (sum, _) = self.gpr(Cached::Sum, 1);
+                self.insts.push(Inst::add(
+                    AddType::SetGprAndImm,
+                    sum,
+                    offset,
+                    address as i32,
+                ));
+                self.move_gprs(sum, address_reg, 1);
+            }
+            None => self.set(address_reg, address),
+        }
+    }
+
+    /// A transfer of an SDMA system stream in DRAM. The core of the unit supplies the addresses.
+    pub fn selected_transfer(&mut self) {
+        self.set(system_dma::TARGET, TARGET_DRAM);
+        self.set(system_dma::CRC, 0);
+        self.start(START_SELECTED);
+        self.wait_idle();
+    }
+
+    /// The registers of an SDMA core that give the address of each selected row.
+    pub fn selected_rows(&mut self, rows: &SelectedRows, reads: bool) {
+        let from_dram = if reads { ROWS_FROM_DRAM } else { 0 };
+        let last = rows.count() - 1;
+        self.set(sdma_core::ROW_BYTES_M1, from_dram | (rows.row_bytes - 1));
+        self.dram_address(
+            &rows.base,
+            rows.first,
+            sdma_core::ROWS_BASE_LO,
+            sdma_core::ROWS_ADDRESS,
+        );
+        self.set(sdma_core::LINE_STRIDE, 0);
+        self.set(sdma_core::INDEX_STRIDE, rows.stride);
+        self.set(sdma_core::LINES_M1, last);
+        self.set(sdma_core::PADDING, 0);
+        self.set(sdma_core::INDEX_MAX, rows.total - 1);
+        self.set(sdma_core::INDEX_MIN, 0);
+        self.set(sdma_core::LINE_MAX, last);
+        self.set(sdma_core::LINE_MIN, 0);
+    }
+
+    /// Whether the stream waited for this value of a sync register.
+    pub fn has_waited_for(&self, reg: u16, value: u16) -> bool {
+        self.awaited.get(&reg).is_some_and(|&last| last >= value)
+    }
+
+    /// Record that a sync register has this value when the next instruction runs.
+    pub fn knows(&mut self, reg: u16, value: u16) {
+        let last = self.awaited.entry(reg).or_insert(value);
+        *last = value.max(*last);
     }
 
     fn run_transfer(&mut self, crc: u32) {

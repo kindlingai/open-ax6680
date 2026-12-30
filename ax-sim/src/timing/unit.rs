@@ -52,6 +52,38 @@ pub fn uses_dram(port: Port, regs: &Regs) -> Result<bool, String> {
     }
 }
 
+/// Whether a write of `value` to the start register of a DMA stream begins a transfer that gets
+/// its addresses from the core of the unit. The job of the core includes this transfer.
+pub fn is_selected(port: Port, value: u32, regs: &Regs) -> Result<bool, String> {
+    const START_SELECTED: u32 = 2;
+    if value != START_SELECTED {
+        return Ok(false);
+    }
+    match uses_dram(port, regs)? {
+        true => Ok(true),
+        false => Err("the core of the unit can select rows only in DRAM".into()),
+    }
+}
+
+/// How an SDMA core uses a list of row numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select {
+    Gather,
+    Scatter,
+}
+
+impl Select {
+    pub fn from_flags(flags: u32) -> Option<Self> {
+        const GATHER: u32 = 0x23;
+        const SCATTER: u32 = 0x43;
+        match flags {
+            GATHER => Some(Self::Gather),
+            SCATTER => Some(Self::Scatter),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     /// Stream index and beats of each port.
@@ -82,6 +114,21 @@ fn sdma_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
     /// The job fills the decoder table and writes no data.
     const LOADS_TABLE: u32 = 1 << 8;
     let flags = regs.get(sdma_core::FLAGS)?;
+    if let Some(select) = Select::from_flags(flags) {
+        let system = regs.count(sdma_core::DRAM_BEATS_M1)?;
+        let ocm = regs.count(sdma_core::OCM_BEATS_M1)?;
+        let (ports, data) = match select {
+            Select::Gather => (vec![(1, ocm), (3, system)], system),
+            Select::Scatter => (vec![(0, system), (1, ocm)], ocm),
+        };
+        let rows = regs.count(sdma_core::LINES_M1)? as f64;
+        return Ok(Job {
+            ports,
+            cycles: (data as f64).max(rows * costs.selected_row),
+            latency: costs.unit + costs.dram_latency,
+            lane: LANE_COMPUTE,
+        });
+    }
     let mut ports = Vec::new();
     let mut cycles = 0u64;
     if flags & FROM_DRAM != 0 {
