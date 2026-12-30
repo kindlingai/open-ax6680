@@ -4,6 +4,13 @@ kernel resident_layer
 
 param n_cores = 4 in [4]
 param batch = 4 in 1..=32
+param hidden = 5120 in 1024..=1048576 step 1024
+param heads = 16 in 4..=128 step 4
+param width = 512 in 64..=1024 step 64
+param rank_of_query = 1280 in 256..=1536 step 256
+param groups = 2 in 1..=1024
+param rank_of_group = 1024 in 128..=8192 step 128
+param epsilon = 0.00000000000000000001
 param window = 512 in 0..=8192 step 512
 param selected = 512 in 0..=8192 step 512
 param total = 8192 in 1..=1048576
@@ -15,12 +22,12 @@ cores n_cores
 # The kernel does the selected commands in this order. Thus one doorbell can start `attention`,
 # `outputs` and `hyper`, or `hyper` and `inputs`.
 resident {
-    run attention = "selected_attention.axk" (n_cores = n_cores, batch = 1, window = window, selected = selected, total = total)
-    run attention_rows = "selected_attention.axk" (n_cores = n_cores, batch = batch, window = window, selected = selected, total = total)
-    run outputs = "attention_out.axk" (n_cores = n_cores, batch = 1, rounds = rounds, rank = rank, channels = channels)
-    run output_rows = "attention_out.axk" (n_cores = n_cores, batch = batch, rounds = rounds, rank = rank, channels = channels)
-    run hyper = "hyper_step.axk" (n_cores = n_cores, batch = 1)
-    run hyper_rows = "hyper_step.axk" (n_cores = n_cores, batch = batch)
-    run inputs = "attention_in.axk" (n_cores = n_cores, batch = 1)
-    run input_rows = "attention_in.axk" (n_cores = n_cores, batch = batch)
+    run attention = "selected_attention.axk" (n_cores = n_cores, heads = heads, width = width, batch = 1, window = window, selected = selected, total = total)
+    run attention_rows = "selected_attention.axk" (n_cores = n_cores, heads = heads, width = width, batch = batch, window = window, selected = selected, total = total)
+    run outputs = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = 1, rounds = rounds, rank = rank, channels = channels)
+    run output_rows = "attention_out.axk" (n_cores = n_cores, heads = heads, width = width, groups = groups, rank_of_group = rank_of_group, outputs = hidden, batch = batch, rounds = rounds, rank = rank, channels = channels)
+    run hyper = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = 1)
+    run hyper_rows = "hyper_step.axk" (n_cores = n_cores, hidden = hidden, epsilon = epsilon, batch = batch)
+    run inputs = "attention_in.axk" (n_cores = n_cores, inputs = hidden, rank_of_query = rank_of_query, heads = heads, width = width, epsilon = epsilon, batch = 1)
+    run input_rows = "attention_in.axk" (n_cores = n_cores, inputs = hidden, rank_of_query = rank_of_query, heads = heads, width = width, epsilon = epsilon, batch = batch)
 }

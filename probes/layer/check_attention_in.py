@@ -1,5 +1,5 @@
 import numpy as np,sys,os,subprocess
-T,R,root,batch=sys.argv[1:5]; B=int(batch); H,W,P,N,K=16,576,64,6144,1536
+T,R,root,batch=sys.argv[1:5]; B=int(batch); H,W,P,N,K=16,512,64,5120,1280
 D=f'{root}/b{B}'; os.makedirs(D,exist_ok=True); g=np.random.default_rng(B)
 def b16(x):
     b=np.asarray(x,np.float32).view(np.uint32).astype(np.uint64); return ((b+0x7fff+((b>>16)&1))>>16).astype(np.uint16)
@@ -19,6 +19,6 @@ def turn(v):
 q=turn((norm(f(x)@va.T,qn)@vb.T).reshape(B,H,W)).reshape(B,-1); kv=turn(norm(f(x)@vk.T,kn))
 q.astype(np.float32).tofile(D+'/want_q.f32.bin'); kv.astype(np.float32).tofile(D+'/want_kv.f32.bin')
 if T=='-': sys.exit()
-subprocess.run([T,'build',root+'/attention_in.axk',D+'/k.axmodel','-D',f'batch={B}'],check=True); subprocess.run([R,D+'/k.axmodel',D],check=True)
+subprocess.run([T,'build',root+'/attention_in.axk',D+'/k.axmodel','-D',f'batch={B}','-D','inputs=5120','-D','rank_of_query=1280','-D','width=512','-D','epsilon=1e-20'],check=True); subprocess.run([R,D+'/k.axmodel',D],check=True)
 for n,w in (('q',q),('kv',kv)):
     got=f(np.fromfile(f'{D}/sim_{n}.bin',np.uint16)).reshape(w.shape); e=got-w; print(B,n,'rel rms',round(np.sqrt((e**2).mean()/(w**2).mean()),5),'bad',(~np.isfinite(got)).sum())

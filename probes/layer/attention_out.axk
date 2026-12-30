@@ -5,7 +5,7 @@
 #   middle[g] = z[heads of group g] * wa[g]
 #   out = the sum over all chips of middle * wb
 #
-# Each core has some of the groups, and then some of the outputs.
+# Each core has some of the outputs of each product.
 kernel attention_out
 
 param n_cores = 4 in [1, 2, 4]
@@ -29,7 +29,7 @@ cores n_cores
 let group_inputs = heads / groups * width
 let middles = groups * rank_of_group
 let parts = channels << rounds
-assert groups % cores == 0, "each core must have the same number of groups"
+assert groups % cores == 0 || cores % groups == 0, "the cores must divide the groups, or the groups the cores"
 assert batch * outputs % (parts * 16) == 0, "the chips cannot divide the output into full beats"
 
 input x bf16[batch, heads * width]
@@ -53,7 +53,9 @@ if rounds > 0 {
 
 const unity = conv.scale(1.0)
 
-let own_groups = groups / cores
+# If there are more cores than groups, some cores have the same group, and different outputs of it.
+let own_groups = max(1, groups / cores)
+let first_group = core * groups / cores
 let own_a = middles / cores / 128
 let own_b = outputs / cores / 128
 
@@ -67,8 +69,8 @@ segment {
     change = load swap on sdma[1]
     c = load cosines on sdma[1]
     s = load sines on sdma[1]
-    let own_heads = heads / cores
-    z = load x[:, core * own_heads * width..+own_heads * width] on sdma[0]
+    let own_heads = heads / groups * own_groups
+    z = load x[:, first_group * group_inputs..+own_groups * group_inputs] on sdma[0]
     buffer a_w[own_a] fp8[128, group_inputs]
     buffer a_s[own_a] u8[group_inputs / 16, 128]
     # The weights of the second product have time to load during the first product.
