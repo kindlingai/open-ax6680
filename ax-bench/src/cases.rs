@@ -127,10 +127,11 @@ macro_rules! files {
 }
 
 /// The kernels of the cases, and the files that they include.
-const FILES: [(&str, &str); 6] = files![
+const FILES: [(&str, &str); 7] = files![
     "echo.axk",
     "experts.axk",
     "experts_nvfp4.axk",
+    "matmul.axk",
     "matmul_nvfp4.axk",
     "nvfp4.axk",
     "silu_gate_nvfp4.axk"

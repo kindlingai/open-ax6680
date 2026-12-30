@@ -1,6 +1,7 @@
 use ax_sim::link::Fabric;
 use ax_tinyc::asm::{self, LinkStatement, Module};
 use ax_tinyc::compile::Source;
+use ax_tinyc::isa::{Decoded, SyncOp};
 use ax_tinyc::link::LinkInst;
 
 /// A xorshift generator, so that a failure occurs again with the same seed.
@@ -25,8 +26,11 @@ const FILES: &[(&str, &str)] = files![
     "pairs.axk",
     "all_gather_ring.axk",
     "all_reduce_ring.axk",
+    "halving.axk",
     "all_reduce_halving.axk",
-    "all_reduce_exchange.axk"
+    "all_reduce_exchange.axk",
+    "matmul.axk",
+    "matmul_all_reduce.axk"
 ];
 
 fn read(name: &str) -> Result<String, String> {
@@ -34,16 +38,26 @@ fn read(name: &str) -> Result<String, String> {
     Ok(file.ok_or_else(|| format!("no file {name}"))?.1.into())
 }
 
-/// The modules of all chips. `size` is the parameter that sets the number of chips.
-fn modules(file: &str, chips: usize, size: &str, channels: u32) -> Vec<Module> {
-    let source = Source::with_files(&read(file).expect(file), &read).expect(file);
+fn source(text: &str) -> Source {
+    Source::with_files(text, &read).expect("a source")
+}
+
+/// The modules of `chips` chips with the same parameters.
+fn on_chips(source: &Source, chips: usize, definitions: &[&str]) -> Vec<Module> {
     let mut out = Vec::new();
     for rank in 0..chips {
-        let (rank, channels) = (format!("rank={rank}"), format!("channels={channels}"));
-        let module = source.module(&[size, &rank, &channels, "lines=3", "width=2"]);
-        out.push(module.unwrap_or_else(|e| panic!("{file} {size} {rank}: {e}")));
+        let rank = format!("rank={rank}");
+        let module = source.module(&[definitions, &[&rank]].concat());
+        out.push(module.unwrap_or_else(|e| panic!("{definitions:?} {rank}: {e}")));
     }
     out
+}
+
+/// The modules of all chips. `size` is the parameter that sets the number of chips.
+fn modules(file: &str, chips: usize, size: &str, channels: u32) -> Vec<Module> {
+    let source = source(&read(file).expect(file));
+    let channels = format!("channels={channels}");
+    on_chips(&source, chips, &[size, &channels, "lines=3", "width=2"])
 }
 
 fn bf16(value: usize) -> [u8; 2] {
@@ -67,7 +81,7 @@ fn check_sum(modules: &[Module], seed: u64) -> Result<(), String> {
         let sum: usize = (0..chips).map(|chip| element % 5 + chip).sum();
         expected.extend(bf16(chips * sum));
     }
-    run(&mut fabric, modules, seed, name, &expected)
+    run(&mut fabric, modules.len(), seed, name, &expected)
 }
 
 /// Run an all-gather two times and compare the memory of all chips with the correct result.
@@ -84,18 +98,18 @@ fn check_gather(modules: &[Module], seed: u64) -> Result<(), String> {
         let data = fabric.buffer(chip, name).ok_or("no data")?;
         data[own.clone()].copy_from_slice(&expected[own]);
     }
-    run(&mut fabric, modules, seed, name, &expected)
+    run(&mut fabric, modules.len(), seed, name, &expected)
 }
 
 fn run(
     fabric: &mut Fabric,
-    modules: &[Module],
+    chips: usize,
     seed: u64,
     name: &str,
     expected: &[u8],
 ) -> Result<(), String> {
-    fabric.run(modules, 2, &mut random(seed))?;
-    for chip in 0..modules.len() {
+    fabric.run(2, &mut random(seed))?;
+    for chip in 0..chips {
         if *fabric.buffer(chip, name).ok_or("no data")? != expected {
             return Err(format!("chip {chip} has incorrect data"));
         }
@@ -175,6 +189,124 @@ fn the_model_finds_missing_synchronization() {
     }
 }
 
+/// Each core gives its data to the next core two times, and after each time, the chips add their
+/// data.
+const TWO_SUMS: &str = "kernel two_sums
+param n_cores = 4 in [1, 4]
+param rank = 0
+let rounds = 1
+let channels = 2
+cores n_cores
+input x bf16[cores, 64]
+output y bf16[cores, 64]
+output z bf16[cores, 64]
+chip rank
+include \"halving.axk\"
+let next = (core + 1) % cores
+segment {
+    a = load x[core]
+    y[next, :] = store a
+}
+all_reduce(bf16[4, 1, 16 * cores] of y)
+segment {
+    b = load y[core]
+    z[next, :] = store b
+}
+all_reduce(bf16[4, 1, 16 * cores] of z)
+";
+
+fn check_two_sums(modules: &[Module], cores: usize, seed: u64) -> Result<(), String> {
+    const ROW: usize = 64;
+    let mut fabric = Fabric::new(modules)?;
+    let mut want = vec![0; cores * ROW];
+    for chip in 0..2 {
+        let data = fabric.buffer(chip, "x").ok_or("no data")?;
+        for (element, bytes) in data.chunks_exact_mut(2).enumerate() {
+            let value = element % 7 + 3 * chip;
+            bytes.copy_from_slice(&bf16(value));
+            // The second sum adds the same data from both chips.
+            want[(element + 2 * ROW) % (cores * ROW)] += 2 * value;
+        }
+    }
+    let want: Vec<u8> = want.into_iter().flat_map(bf16).collect();
+    run(&mut fabric, 2, seed, "z", &want)
+}
+
+#[test]
+fn cores_and_channels_run_in_turn() {
+    let source = source(TWO_SUMS);
+    for cores in [1, 4] {
+        let mut modules = on_chips(&source, 2, &[&format!("n_cores={cores}")]);
+        for seed in 0..200 {
+            let result = check_two_sums(&modules, cores, seed);
+            result.unwrap_or_else(|e| panic!("{cores} {seed}: {e}"));
+        }
+        // The cores must wait for the channels.
+        for core in modules.iter_mut().flat_map(|m| &mut m.cores) {
+            for program in &mut core.programs {
+                program.statements.retain(|s| {
+                    let sync = s.inst.decode().expect("an instruction");
+                    !matches!(sync, Decoded::Sync(op) if op.wait && op.group == SyncOp::SHARED_GROUP)
+                });
+            }
+        }
+        assert!((0..200).any(|seed| check_two_sums(&modules, cores, seed).is_err()));
+    }
+}
+
+#[test]
+fn a_product_and_the_sum_of_all_chips_run_in_one_launch() {
+    const ROWS: usize = 3;
+    const INPUTS: usize = 512;
+    const OUTPUTS: usize = 1024;
+    /// FP4 codes and FP8 scales for the values that this test uses.
+    const VALUES: [f32; 4] = [0.0, 0.5, 1.0, 1.5];
+    const ONE: u8 = 0x38;
+    let source = source(&read("matmul_all_reduce.axk").expect("a file"));
+    let sizes = [
+        format!("batch={ROWS}"),
+        format!("inputs={INPUTS}"),
+        format!("outputs={OUTPUTS}"),
+    ];
+    for (rounds, cores) in [(1, 4), (2, 1), (2, 4)] {
+        let chips = 1 << rounds;
+        let machine = [format!("rounds={rounds}"), format!("n_cores={cores}")];
+        let all: Vec<&str> = sizes.iter().chain(&machine).map(String::as_str).collect();
+        let modules = on_chips(&source, chips, &all);
+        let mut fabric = Fabric::new(&modules).expect("chips");
+        let mut next = random(rounds + cores);
+        let mut want = vec![0.0; ROWS * OUTPUTS];
+        for chip in 0..chips {
+            let codes: Vec<usize> = (0..INPUTS * OUTPUTS).map(|_| next(VALUES.len())).collect();
+            // Each row has few inputs that are not 0, so the sums are exact.
+            let inputs: Vec<usize> = (0..ROWS * INPUTS)
+                .map(|_| usize::from(next(64) == 0))
+                .collect();
+            for (at, want) in want.iter_mut().enumerate() {
+                let x = &inputs[at / OUTPUTS * INPUTS..][..INPUTS];
+                let w = &codes[at % OUTPUTS * INPUTS..][..INPUTS];
+                *want += x
+                    .iter()
+                    .zip(w)
+                    .map(|(&x, &w)| x as f32 * VALUES[w])
+                    .sum::<f32>();
+            }
+            let packed = codes.chunks_exact(2).map(|w| (w[0] | w[1] << 4) as u8);
+            *fabric.buffer(chip, "w").expect("w") = packed.collect();
+            *fabric.buffer(chip, "x").expect("x") = inputs.into_iter().flat_map(bf16).collect();
+            fabric.buffer(chip, "scales").expect("scales").fill(ONE);
+        }
+        let want: Vec<u8> = want
+            .iter()
+            .flat_map(|v| v.to_le_bytes()[2..].to_vec())
+            .collect();
+        for seed in 0..5 {
+            let result = run(&mut fabric, chips, seed, "out", &want);
+            result.unwrap_or_else(|e| panic!("{rounds} {cores} {seed}: {e}"));
+        }
+    }
+}
+
 /// The assembler keeps the names of the addresses in the text, and needs values for the kernel.
 #[test]
 fn channels_convert_both_ways() {
@@ -193,7 +325,7 @@ fn channels_convert_both_ways() {
 fn incorrect_channels_give_the_reason() {
     for (lines, reason) in [
         ("channel 2 {\n}", "NeuLink has 2 channels"),
-        ("channel 0 {\n}\nchannel 0 {\n}", "has channel 0 already"),
+        ("channel 0 {\n}\nchannel 0 {\n}", "has a block here already"),
         ("channel 0 {\nawait s@1 >= 1\n}", "chip 0 cannot wait"),
         ("channel 0 {\npost s = 65536\n}", "cannot hold 65536"),
         ("channel 0 {\na = load x\n}", "must not be in a channel"),
@@ -204,9 +336,17 @@ fn incorrect_channels_give_the_reason() {
         ("channel 0 {\nx[:]@1 = teng.add(x, x)\n}", "no job teng.add"),
         ("post s = 1", "must be in a channel"),
         ("segment {\na = load x@1\n}", "only a channel"),
-        ("segment {\na = load x\n}\nchannel 0 {\n}", "no segments"),
+        (
+            "segment {\nkeep a = load y\n}\nwhen a[0] {\nsegment {\nb = load x\n}\nchannel 0 {\n}\n}",
+            "not be in a when",
+        ),
+        (
+            "segment {\nkeep a = load y\n}\nchannel 0 {\n}\nrepeat 2 while a[0]",
+            "cannot have a repeat",
+        ),
+        ("let a = bf16[64] of x", "is not all data of bf16[2, 64]"),
     ] {
-        let source = format!("kernel k\ninput x bf16[2, 64]\nchip 0\nsignal s\n{lines}\n");
+        let source = format!("kernel k\ninput x bf16[2, 64]\ninput y s32[8]\nchip 0\nsignal s\n{lines}\n");
         let error = Source::parse(&source).and_then(|s| s.module(&[]));
         let error = error.expect_err(lines);
         assert!(error.contains(reason), "{lines}: {error}");

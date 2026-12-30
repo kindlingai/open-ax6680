@@ -1,15 +1,16 @@
 //! Turns jobs into instruction streams, and streams into dispatcher programs.
 
 use super::kernel::{
-    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Kernel, LookupJob, Pass, Read,
-    Repeat, TensorId, VectorJob, View, When, Write,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
+    Pass, Read, Repeat, TensorId, VectorJob, View, When, Write,
 };
 use super::kernel::{OCM_START, POINTER_BYTES};
 use super::matmul::{FloatType, Format};
 use super::stream::Stream;
 use super::vector::{function_core, vector_core};
 use crate::asm::{
-    pointer_names, Code, Copy, Core, Module, Program, Statement, StreamCode, Symbol, LINE_BYTES,
+    pointer_names, Code, Copy, Core, Module, Program, Statement, StreamCode, Symbol,
+    CORE_SHARED_MEMORY, LINE_BYTES,
 };
 use crate::isa::{AddType, EuId, Inst, SyncOp};
 use crate::regs::{
@@ -39,8 +40,8 @@ const DAU_OUTPUT: usize = 2;
 pub(super) const SLOTS: usize = 5;
 
 /// Virtual NPUs of a core. Each one runs a dispatcher program.
-pub(super) const IO: u8 = 0;
-pub(super) const COMPUTE: u8 = 1;
+const IO: u8 = 0;
+const COMPUTE: u8 = 1;
 
 /// OCM ranges for the microcode of the two dispatcher programs. The IO microcode starts after
 /// the DRAM pointers.
@@ -723,6 +724,7 @@ struct ProgramCode<'a> {
     repeat: Option<Repeat>,
     until: &'a BTreeMap<usize, u32>,
     when: &'a [When],
+    channels: &'a BTreeMap<usize, Vec<Handshake>>,
     /// Values of the sync registers before each segment, and after the last one.
     counts: &'a [Counts],
 }
@@ -756,6 +758,32 @@ impl ProgramCode<'_> {
             .map(|r| Inst::sync(0, 0, *r, 0, 0, 0, false, value(to, r)).into())
             .collect()
     }
+
+    /// Run the channels that are after this number of segments. All units are idle here, so the
+    /// data of the segments is in DRAM.
+    fn run_channels(&self, segments: usize) -> Vec<Statement> {
+        let Some(channels) = self.channels.get(&segments) else {
+            return Vec::new();
+        };
+        let mut statements = Vec::new();
+        if self.vnpu == COMPUTE {
+            let sync = |wait, register, value| {
+                let group = SyncOp::SHARED_GROUP;
+                Statement::from(Inst::sync(
+                    wait, group, register, SHARED_GPR, 0, 0, false, value,
+                ))
+            };
+            for channel in channels {
+                statements.push(sync(0, channel.start, 1));
+            }
+            for channel in channels {
+                statements.push(sync(1, channel.complete, 1));
+                statements.push(sync(0, channel.complete, 0));
+            }
+        }
+        statements.push(Inst::barrier().into());
+        statements
+    }
 }
 
 /// Go to a label if the value of a dispatcher register is 0.
@@ -773,6 +801,8 @@ fn with_label(inst: Inst, label: String) -> Statement {
 const LEFT_GPR: u8 = 4;
 const RUN_GPR: u8 = 5;
 const WORD_GPR: u8 = 6;
+/// The base of the shared sync registers, in a kernel with channels.
+const SHARED_GPR: u8 = 7;
 /// The value of this register is always 0, so a jump goes only to its offset.
 const ZERO_GPR: u8 = 63;
 const LOOP_START: &str = "repeat";
@@ -842,6 +872,7 @@ fn program(code: &ProgramCode) -> Program {
     let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
+        statements.extend(code.run_channels(number));
         let whens = code.when.iter().enumerate();
         let mut tested = false;
         for (index, when) in whens.clone().rev() {
@@ -906,6 +937,7 @@ fn program(code: &ProgramCode) -> Program {
             }
         }
     }
+    statements.extend(code.run_channels(code.segments.len()));
     if let Some(looped) = code.repeat {
         statements.extend(repeat(code, looped));
     }
@@ -1001,17 +1033,23 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             0,
         )
     };
+    let mut first: Vec<Inst> = shared_registers.into_iter().map(clear).collect();
+    if !kernel.channels().is_empty() {
+        let pointer_at = module.pointer(CORE_SHARED_MEMORY)? * POINTER_BYTES;
+        first.push(Inst::ldm_dispatcher(SHARED_GPR, 0, 0, pointer_at / 4));
+    }
     let dram_bytes = scheduler.dram_bytes;
     let traffic = Inst::ldi(EuId::Dispatcher, dispatcher::DRAM_BYTES, dram_bytes);
     let programs = vec![
         program(&ProgramCode {
             vnpu: COMPUTE,
             segments: segments.iter().map(|s| s.compute.as_slice()).collect(),
-            first: shared_registers.into_iter().map(clear).collect(),
+            first,
             before_streams: None,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
+            channels: kernel.channels(),
             counts: &counts,
         }),
         program(&ProgramCode {
@@ -1022,6 +1060,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
+            channels: kernel.channels(),
             counts: &counts,
         }),
     ];

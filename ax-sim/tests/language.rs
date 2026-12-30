@@ -6,6 +6,7 @@ use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
 use ax_tinyc::isa::Decoded;
 use std::collections::HashSet;
 
+const MATMUL: &str = include_str!("../../ax-bench/kernels/matmul.axk");
 const MATMUL_NVFP4: &str = include_str!("../../ax-bench/kernels/matmul_nvfp4.axk");
 const ECHO: &str = include_str!("../../ax-bench/kernels/echo.axk");
 const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"];
@@ -13,6 +14,10 @@ const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"
 fn time(module: &Module) -> f64 {
     let axmodel = write_axmodel(module).expect("a kernel");
     simulate(&axmodel, &Costs::AX8860P).expect("a time").total
+}
+
+fn matmul_nvfp4() -> Source {
+    Source::with_files(MATMUL_NVFP4, &|_| Ok(MATMUL.into())).expect("a source")
 }
 
 #[test]
@@ -27,7 +32,7 @@ fn a_matmul_is_as_fast_as_the_built_in_one() {
         },
         codes: None,
     };
-    let source = Source::parse(MATMUL_NVFP4).expect("a source");
+    let source = matmul_nvfp4();
     let ratio =
         time(&source.module(&SIZES).expect("a module")) / time(&matmul.module().expect("a module"));
     assert!(ratio < 1.01, "{ratio}");
@@ -67,7 +72,7 @@ fn incorrect_sources_give_the_line_and_the_reason() {
 
 #[test]
 fn a_definition_must_have_a_name_and_a_valid_value() {
-    let source = Source::parse(MATMUL_NVFP4).expect("a source");
+    let source = matmul_nvfp4();
     for definition in ["batch=0", "inputs=1000", "n_cores=2", "rows=4", "batch"] {
         assert!(source.params(&[definition]).is_err(), "{definition}");
     }

@@ -3,9 +3,12 @@
 use super::parse::{Expr, Job as Call, Stmt};
 use super::run::Machine;
 use super::value::{same_sizes, Place, Slice, Value};
-use crate::asm::{Channel, ChipAddress, ElementType};
+use crate::asm::{ChipAddress, ElementType};
 use crate::compile::channel::{ChannelBuilder, Lines};
+use crate::compile::fused::exchange_registers;
+use crate::compile::kernel::Handshake;
 use crate::link::CHANNELS;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -14,9 +17,11 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) struct Channels {
     /// The number of this chip.
     chip: Option<u8>,
-    /// The program of the channel block that is open.
-    open: Option<ChannelBuilder>,
-    pub complete: Vec<Channel>,
+    /// The channel that has an open block.
+    open: Option<u8>,
+    pub programs: BTreeMap<u8, ChannelBuilder>,
+    /// Channels with a block after this number of segments.
+    current: (usize, BTreeSet<u8>),
 }
 
 impl Channels {
@@ -27,12 +32,25 @@ impl Channels {
 
     fn builder(&mut self) -> Result<&mut ChannelBuilder> {
         let text = "this statement must be in a channel";
-        self.open.as_mut().ok_or_else(|| text.into())
+        let program = self.open.and_then(|id| self.programs.get_mut(&id));
+        program.ok_or_else(|| text.into())
     }
 
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
+}
+
+/// The shared register of a core for the start of a channel, or for its end. The first registers
+/// are for the exchanges between cores.
+fn register(cores: u32, channel: u8, end: bool, core: u32) -> u16 {
+    let position = 2 * u32::from(channel) + u32::from(end);
+    (exchange_registers(cores) + position * cores + core) as u16
+}
+
+/// Shared registers of a kernel that uses the channels before `channels`.
+pub(super) fn shared_registers(cores: u32, channels: u8) -> u32 {
+    exchange_registers(cores) + 2 * u32::from(channels) * cores
 }
 
 fn chip_number(value: &Value) -> Result<u8> {
@@ -96,21 +114,38 @@ impl Machine<'_> {
         if self.bound.is_some() {
             return Err("a command cannot have channels".into());
         }
+        if self.in_when || self.kernel.repeat().is_some() {
+            return Err("a channel must not be in a when or after a repeat".into());
+        }
+        let id = id as u8;
+        self.header.channels = self.header.channels.max(id + 1);
         if self.module.is_none() {
             return Ok(());
         }
-        let id = id as u8;
-        if self.channels.complete.iter().any(|c| c.id == id) {
-            return Err(format!("the kernel has channel {id} already"));
+        let segments = self.kernel.segments().len();
+        let current = &mut self.channels.current;
+        if current.0 != segments {
+            *current = (segments, BTreeSet::new());
         }
-        let mut builder = ChannelBuilder::new(self.channels.chip()?);
-        builder.wait_for_core(id.into());
-        self.channels.open = Some(builder);
-        let result = self.inner_block(body);
-        let builder = self.channels.open.take();
-        result?;
-        let channel = builder.ok_or("no channel is open")?.finish(id);
-        self.channels.complete.push(channel);
+        if !current.1.insert(id) {
+            return Err(format!("channel {id} has a block here already"));
+        }
+        let (core, cores) = (self.core, self.cores());
+        self.kernel.run_channel(Handshake {
+            start: register(cores, id, false, core),
+            complete: register(cores, id, true, core),
+        });
+        let chip = self.channels.chip()?;
+        let programs = &mut self.channels.programs;
+        let program = programs
+            .entry(id)
+            .or_insert_with(|| ChannelBuilder::new(chip));
+        program.wait_for_cores((0..cores).map(|core| register(cores, id, false, core)));
+        self.channels.open = Some(id);
+        self.inner_block(body)?;
+        let program = self.channels.builder()?;
+        program.start_cores((0..cores).map(|core| register(cores, id, true, core)));
+        self.channels.open = None;
         Ok(())
     }
 

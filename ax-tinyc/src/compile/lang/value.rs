@@ -79,6 +79,21 @@ impl Slice {
         }
     }
 
+    /// The same data with another shape.
+    pub fn reshape(self, element: Element, shape: &[u32]) -> Result<Self, String> {
+        self.line()?;
+        if element != self.element || shape.iter().product::<u32>() != self.elements() {
+            return Err(format!(
+                "{}{shape:?} is not all data of {}{:?}",
+                element.name(),
+                self.element.name(),
+                self.shape()
+            ));
+        }
+        let dims = dense(element, shape);
+        Ok(Self { dims, ..self })
+    }
+
     /// The place of data with this address. An address is two s32 elements in OCM, with the low
     /// half first. As in the pointers of the runtime, it is the physical address divided by 32.
     pub fn pointer(&self) -> Result<Place, String> {

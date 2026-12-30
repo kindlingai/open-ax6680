@@ -84,6 +84,8 @@ pub enum ExprKind {
     List(Vec<Expr>),
     /// Data in DRAM, and the tensor in OCM with its address.
     At(Type, Box<Expr>),
+    /// All data of a tensor, with another shape.
+    Of(Type, Box<Expr>),
     /// A function of integers.
     Call(String, Vec<Expr>),
     /// The bytes of a tensor with this type.
@@ -474,8 +476,11 @@ impl Parser {
         if self.is("[") && Element::NAMES.iter().any(|(n, _)| *n == name) {
             self.at -= 1;
             let shape = self.shape()?;
+            if self.take_word("of") {
+                return Ok(ExprKind::Of(shape, Box::new(self.unary()?)));
+            }
             if !self.take_word("at") {
-                return self.unexpected("at");
+                return self.unexpected("at or of");
             }
             return Ok(ExprKind::At(shape, Box::new(self.unary()?)));
         }

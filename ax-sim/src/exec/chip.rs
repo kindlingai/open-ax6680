@@ -23,7 +23,7 @@ const OCM_POISON: u8 = 0xa5;
 const GPRS: usize = 64;
 /// The first shared sync register of a kernel. The value on a device is not known. It is not 0
 /// here, so a kernel that does not use the base from the runtime does not work.
-const SHARED_BASE: u32 = 0x40;
+pub const SHARED_BASE: u32 = 0x40;
 const SHARED_BASE_GPR: usize = 3;
 
 /// A kernel in DRAM.
@@ -111,7 +111,7 @@ impl Kernel {
     }
 }
 
-type SyncRegisters = HashMap<u32, u16>;
+pub type SyncRegisters = HashMap<u32, u16>;
 
 /// State of the chip that stays between kernels.
 #[derive(Default)]
@@ -128,6 +128,28 @@ impl Chip {
         arguments: &[u64],
         tensors: &mut dyn Dram,
     ) -> Result<(), String> {
+        let mut launch = Launch::new(kernel, arguments, tensors)?;
+        while !launch.is_done() {
+            if !launch.step(&mut self.shared, tensors)? {
+                return Err(format!("the kernel never ends: {}", launch.stops()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A kernel that runs on the cores of a chip.
+pub struct Launch<'a> {
+    kernel: &'a Kernel,
+    cores: Vec<Core<'a>>,
+}
+
+impl<'a> Launch<'a> {
+    pub fn new(
+        kernel: &'a Kernel,
+        arguments: &[u64],
+        tensors: &mut dyn Dram,
+    ) -> Result<Self, String> {
         let regions = || kernel.inputs().iter().chain(kernel.outputs());
         if regions().count() != arguments.len() {
             return Err(format!(
@@ -156,27 +178,38 @@ impl Chip {
                 programs: programs.iter().map(|p| Dispatcher::new(p)).collect(),
             });
         }
+        Ok(Self { kernel, cores })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.cores.iter().all(Core::is_done)
+    }
+
+    /// Run each core until it must wait. Gives false if no core can continue.
+    pub fn step(
+        &mut self,
+        shared: &mut SyncRegisters,
+        tensors: &mut dyn Dram,
+    ) -> Result<bool, String> {
         let mut memory = AddressSpace {
-            kernel: &kernel.memory,
+            kernel: &self.kernel.memory,
             tensors,
         };
-        loop {
-            let mut progress = false;
-            for (index, core) in cores.iter_mut().enumerate() {
-                let step = core.step(&mut self.shared, &mut memory);
-                progress |= step.map_err(|e| format!("core {index} {e}"))?;
-            }
-            if cores.iter().all(Core::is_done) {
-                return Ok(());
-            }
-            if !progress {
-                let mut stops = Vec::new();
-                for (index, core) in cores.iter().enumerate() {
-                    core.describe_stop(index, &mut stops);
-                }
-                return Err(format!("the kernel never ends: {}", stops.join("; ")));
-            }
+        let mut progress = false;
+        for (index, core) in self.cores.iter_mut().enumerate() {
+            let step = core.step(shared, &mut memory);
+            progress |= step.map_err(|e| format!("core {index} {e}"))?;
         }
+        Ok(progress)
+    }
+
+    /// The instructions at which the cores wait.
+    pub fn stops(&self) -> String {
+        let mut stops = Vec::new();
+        for (index, core) in self.cores.iter().enumerate() {
+            core.describe_stop(index, &mut stops);
+        }
+        stops.join("; ")
     }
 }
 
