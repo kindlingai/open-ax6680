@@ -633,7 +633,8 @@ impl Unit {
         const IGNORE_COMPUTE: u32 = 2;
         let stream = &self.streams[index];
         if stream.port != Port::Core {
-            return Ok(stream.data.len() == 0 && stream.writes.is_empty());
+            // A read is complete at its start. Data without a write is for a later transfer.
+            return Ok(stream.writes.is_empty());
         }
         let ignored = match self.kind {
             UnitKind::Conv => stream.regs.get(conv_core::IDLE_MASK)?,

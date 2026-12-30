@@ -110,6 +110,23 @@ fn a_matmul_uses_a_table_and_a_scale_for_each_16_inputs() {
     example(3, 2048, 1024).check(&matmul.module().expect("a module"));
 }
 
+/// The weights of the core do not fit in OCM together, so loads wait for products.
+#[test]
+fn a_matmul_can_use_its_weight_buffers_again() {
+    let matmul = MatMul {
+        cores: 1,
+        batch: 1,
+        inputs: 1024,
+        outputs: 16384,
+        format: Format::Group16 {
+            values: pack_lut_fp8_e4m3(&VALUES).expect("a table"),
+            results: FloatType::Fp32,
+        },
+        codes: None,
+    };
+    example(1, 1024, 16384).check(&matmul.module().expect("a module"));
+}
+
 const PRODUCT: &str = "kernel product
 param table = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
 input a bf16[2, 1536]
