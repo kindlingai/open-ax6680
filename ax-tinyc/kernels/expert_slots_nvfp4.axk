@@ -4,8 +4,12 @@
 #   expert(slot, x) = down(silu(s * gate(x)) * s * up(x)), with s = scales[slot, 0, 0]
 #
 # The host puts the experts in the slots of the groups that it selects with `used`, in the same
-# order for all commands. The groups have 1, 2, 4 slots and so on. After `small_groups` groups,
-# all groups have the same number of slots. The last group has the other slots. The factor 0 removes a slot from the sum of a row.
+# order for all commands. Each group is one segment:
+#   groups 0..7 have the first 1, 2, ... 7 of slots 0..7
+#   groups 7..10 have the first 8, 16 or 24 of slots 7..31
+#   all other groups have the next 32 slots each, from slot 31
+# Select one of groups 0..7 or none, one of groups 7..10 or none, and as many of the others as
+# necessary. The factor 0 removes a slot from the sum of a row.
 #
 # Each core adds the results of its slots in fp32. The slot of an expert can depend on the other
 # rows, so the order of the additions must have almost no effect on the bf16 result.
@@ -13,7 +17,8 @@ kernel expert_slots_nvfp4
 
 param n_cores = 4 in [1, 4]
 param batch = 1 in 1..=1024
-param experts = 65 in 1..=1048576
+# The largest number of different experts in one command.
+param experts = 64 in 1..=1048576
 param hidden = 2048 in 512..=1048576 step 512
 param inner = 512 in 512..=1048576 step 512
 
@@ -22,9 +27,11 @@ include "nvfp4.axk"
 include "experts.axk"
 
 input x bf16[batch, hidden]
+let blocks = experts / 32
+let slots = 31 + 32 * blocks
 # Only the first of the 16 elements is used.
-input scales bf16[experts, 1 + batch, 16]
-for e in 0..experts {
+input scales bf16[slots, 1 + batch, 16]
+for e in 0..slots {
     input gate_up[e] fp4[2 * inner, hidden]
     input gate_up_scales[e] fp8[2 * inner, hidden / 16]
     input down[e] fp4[hidden, inner]
@@ -37,12 +44,7 @@ const silu = teng.silu_table()
 const zero32 = teng.fp32(0.0)
 const unity32 = teng.fp32(1.0)
 
-# The microcode of a group must fit in on-chip memory with its buffers.
-param small_groups = 5 in 0..=16
-
-let largest_group = 1 << small_groups
-let small_slots = largest_group - 1
-let groups = small_groups + div_ceil(max(experts - small_slots, 0), largest_group)
+let groups = 10 + blocks
 flag used[groups]
 
 # Buffers of a group for the loads of its weights, and for the activations of its experts. With
@@ -125,11 +127,9 @@ segment {
     total[:, :] = teng.mul(nothing, nothing)
 }
 for g in 0..groups {
-    let large = max(g - small_groups, 0)
-    let size = min(1 << g, largest_group)
-    let first = size - 1 + large * largest_group
-    let count = min(size, experts - first)
-    if count > 0 {
+    let first = (g >= 7) * 7 + (g >= 10) * (24 + 32 * (g - 10))
+    let count = (g < 7) * (g + 1) + (g >= 7 && g < 10) * 8 * (g - 6) + (g >= 10) * 32
+    if count <= experts {
         when used[g] {
             segment {
                 expert_group(total, first, count)
