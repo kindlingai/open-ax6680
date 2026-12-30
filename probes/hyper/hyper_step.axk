@@ -1,0 +1,221 @@
+# One step of hyper-connections with mixed streams. For each row r of the batch:
+#
+#   hyper[r, s] = post[r, s] * last[r] + sum over j of comb[r, s, j] * hyper[r, j]
+#   mixes[r] = (hyper[r] * proj) / sqrt(mean(hyper[r]^2) + epsilon) * factor + base
+#   x[r] = sum over s of (sigmoid(mixes[r, s]) + gate_epsilon) * hyper[r, s]
+#   y[r] = x[r] / sqrt(mean(x[r]^2) + epsilon) * norm
+#
+# The host calculates `post` and `comb` for the next step from `mixes`, while the chip does the
+# next block. Each core has a part of the channels of all streams.
+kernel hyper_step
+
+param n_cores = 4 in [1, 2, 4]
+param batch = 1 in 1..=1024
+param streams = 4 in [2, 4, 8]
+param hidden = 6144 in 1024..=1048576 step 1024
+param epsilon = 0.000001
+param gate_epsilon = 0.000001
+
+cores n_cores
+
+let mix_count = (2 + streams) * streams
+# A core has two rows of channels for each row of the batch, because a sum needs two rows.
+let half = hidden / cores / 2
+let pieces = div_ceil(half, 384)
+
+input last bf16[batch, hidden]
+input post fp32[batch, streams]
+input comb fp32[batch, streams, streams]
+input proj bf16[mix_count, streams * hidden]
+input factor fp32[mix_count]
+input base fp32[mix_count]
+input norm fp32[hidden]
+output y bf16[batch, hidden]
+output mixes fp32[batch, mix_count]
+output hyper fp32[batch, streams, hidden]
+# Results of each core for its part of the channels.
+output raw_parts fp32[cores, batch, mix_count]
+output square_parts fp32[cores, batch, 1]
+output x_parts fp32[cores, batch, 1]
+
+const unity = conv.scale(1.0)
+const unity32 = teng.fp32(1.0)
+const exp2_table = teng.exp2_table()
+const minus_log2e = teng.fp32(-1.4426950408889634)
+const mean_all = teng.fp32(1.0 / (streams * hidden))
+const mean_one = teng.fp32(1.0 / hidden)
+const small = teng.fp32(epsilon)
+const gate_small = teng.fp32(gate_epsilon)
+
+# rate = 1 / sqrt(total * mean + small)
+def rate_of(rate, total, mean, eps) {
+    buffer level fp32[batch, 1]
+    buffer root fp32[batch, 1]
+    level[:] = teng.mul_add(total, mean, eps) on teng[0]
+    root[:] = teng.sqrt(level) on teng[0]
+    rate[:] = teng.reciprocal(root) on teng[0]
+}
+
+# The unit adds 8 rows or less in one job.
+def squares_of(to, from, unit) {
+    let rows = 2 * batch
+    for g in 0..div_ceil(rows, 8) {
+        let at = 8 * g..min(8 * g + 8, rows)
+        to[at, :] = teng.sum_squares(from[at, :]) on teng[(unit + g) % 4]
+    }
+}
+
+# Sum of `n` tensors of the same shape. The sum is in the first one.
+def add_all(parts, n) {
+    for i in 1..n {
+        parts[0][:] = teng.add(parts[0], parts[i]) on teng[0]
+    }
+}
+
+segment {
+    one = load unity
+    one32 = load unity32
+    posts = load post on sdma[0]
+    combs = load comb on sdma[1]
+    keep buffer next[streams] fp32[2 * batch, half]
+    buffer old[streams] fp32[2 * batch, half]
+    buffer added bf16[2 * batch, half]
+    buffer w bf16[128, streams * 2 * half]
+    for k in 0..2 {
+        let at = (2 * core + k) * half..+half
+        added[k * batch..+batch, :] = load last[:, at] on sdma[k]
+        for s in 0..streams {
+            old[s][k * batch..+batch, :] = load hyper[:, s, at] on sdma[k]
+        }
+    }
+    # Only the first rows of `w` have data. The results of the others are not used.
+    for s in 0..streams {
+        for k in 0..2 {
+            w[..mix_count, (2 * s + k) * half..+half] = load proj[:, s * hidden + (2 * core + k) * half..+half] on sdma[k]
+        }
+    }
+    for j in 0..streams + 1 {
+        for s in 0..streams {
+            for k in 0..2 {
+                let unit = (2 * s + k) % 4
+                if j == 0 {
+                    next[s][k * batch..+batch, :] = teng.mul(added[k * batch..+batch, :], posts[:, s..+1]) on teng[unit]
+                }
+                if j > 0 {
+                    next[s][k * batch..+batch, :] = teng.mul_add(old[j - 1][k * batch..+batch, :], combs[:, s, j - 1..+1], next[s][k * batch..+batch, :]) on teng[unit]
+                }
+            }
+        }
+    }
+    buffer short[streams] bf16[2 * batch, half]
+    buffer squares[streams] fp32[2 * batch, 1]
+    for s in 0..streams {
+        for k in 0..2 {
+            short[s][k * batch..+batch, :] = teng.mul(next[s][k * batch..+batch, :], one32) on teng[(2 * s + k) % 4]
+        }
+        squares_of(squares[s], next[s], s)
+    }
+    let products = streams * 2 * pieces
+    buffer raw[products] fp32[batch, 128]
+    for i in 0..products {
+        let s = i / (2 * pieces)
+        let k = i / pieces % 2
+        let from = 384 * (i % pieces)
+        let size = min(384, half - from)
+        raw[i][:] = conv.bf16(short[s][k * batch..+batch, from..+size], w[:, (2 * s + k) * half + from..+size], one) on conv[i % 4]
+    }
+    for s in 0..streams {
+        for k in 0..2 {
+            hyper[:, s, (2 * core + k) * half..+half] = store next[s][k * batch..+batch, :] on sdma[k]
+        }
+    }
+    add_all(squares, streams)
+    buffer square fp32[batch, 1]
+    square[:] = teng.add(squares[0][..batch, :], squares[0][batch.., :]) on teng[0]
+    # Four units each add a part of the products.
+    for i in 4..products {
+        raw[i % 4][:, ..mix_count] = teng.add(raw[i % 4][:, ..mix_count], raw[i][:, ..mix_count]) on teng[i % 4]
+    }
+    raw[0][:, ..mix_count] = teng.add(raw[0][:, ..mix_count], raw[1][:, ..mix_count]) on teng[0]
+    raw[2][:, ..mix_count] = teng.add(raw[2][:, ..mix_count], raw[3][:, ..mix_count]) on teng[1]
+    raw[0][:, ..mix_count] = teng.add(raw[0][:, ..mix_count], raw[2][:, ..mix_count]) on teng[0]
+    raw_parts[core] = store raw[0][:, ..mix_count] on sdma[0]
+    square_parts[core] = store square on sdma[1]
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    exp2 = load exp2_table
+    to_exp2 = load minus_log2e
+    one32 = load unity32
+    eps = load small
+    gate_eps = load gate_small
+    mean = load mean_all
+    scales = load factor
+    offsets = load base
+    buffer raw[cores] fp32[batch, mix_count]
+    buffer square[cores] fp32[batch, 1]
+    for c in 0..cores {
+        raw[c][:] = load raw_parts[c] on sdma[0]
+        square[c][:] = load square_parts[c] on sdma[1]
+    }
+    add_all(square, cores)
+    add_all(raw, cores)
+    buffer rate fp32[batch, 1]
+    rate_of(rate, square[0], mean, eps)
+    buffer level fp32[batch, mix_count]
+    buffer mixed fp32[batch, mix_count]
+    level[:] = teng.mul(raw[0], rate) on teng[0]
+    mixed[:] = teng.mul_add(level, scales, offsets) on teng[0]
+    # gate = 1 / (1 + exp(-mixed)) + gate_epsilon
+    buffer gate fp32[batch, 8]
+    gate[:] = teng.exp2(exp2, mixed[:, ..8], to_exp2) on teng[0]
+    gate[:] = teng.add(gate, one32) on teng[0]
+    gate[:] = teng.reciprocal(gate) on teng[0]
+    gate[:] = teng.add(gate, gate_eps) on teng[0]
+    keep buffer x fp32[2 * batch, half]
+    for s in 0..streams {
+        for k in 0..2 {
+            if s == 0 {
+                x[k * batch..+batch, :] = teng.mul(next[s][k * batch..+batch, :], gate[:, s..+1]) on teng[k]
+            }
+            if s > 0 {
+                x[k * batch..+batch, :] = teng.mul_add(next[s][k * batch..+batch, :], gate[:, s..+1], x[k * batch..+batch, :]) on teng[k]
+            }
+        }
+    }
+    buffer squares fp32[2 * batch, 1]
+    buffer sum fp32[batch, 1]
+    squares_of(squares, x, 2)
+    sum[:] = teng.add(squares[..batch, :], squares[batch.., :]) on teng[2]
+    x_parts[core] = store sum
+    if core == 0 {
+        mixes[:] = store mixed
+    }
+}
+segment {
+    if cores > 1 {
+        exchange
+    }
+    eps = load small
+    mean = load mean_one
+    buffer sum[cores] fp32[batch, 1]
+    for c in 0..cores {
+        sum[c][:] = load x_parts[c] on sdma[c % 2]
+    }
+    add_all(sum, cores)
+    buffer rate fp32[batch, 1]
+    rate_of(rate, sum[0], mean, eps)
+    buffer level fp32[2 * batch, half]
+    buffer out bf16[2 * batch, half]
+    for k in 0..2 {
+        let at = (2 * core + k) * half..+half
+        weight = load norm[at] on sdma[k]
+        level[k * batch..+batch, :] = teng.mul(x[k * batch..+batch, :], rate) on teng[k]
+        out[k * batch..+batch, :] = teng.mul(level[k * batch..+batch, :], weight) on teng[k]
+    }
+    for k in 0..2 {
+        y[:, (2 * core + k) * half..+half] = store out[k * batch..+batch, :] on sdma[k]
+    }
+}

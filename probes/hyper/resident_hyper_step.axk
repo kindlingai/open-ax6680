@@ -1,0 +1,11 @@
+# Stays on the chip and does `hyper_step` with one input row or with `batch` rows.
+kernel resident_hyper_step
+
+param n_cores = 4 in [4]
+param batch = 4 in 1..=1024
+
+cores n_cores
+resident {
+    run one = "hyper_step.axk" (n_cores = n_cores, batch = 1)
+    run rows = "hyper_step.axk" (n_cores = n_cores, batch = batch)
+}
