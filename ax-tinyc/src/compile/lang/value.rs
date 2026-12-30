@@ -282,7 +282,12 @@ pub fn same_sizes(from: &Slice, to: &Slice) -> Result<(), String> {
 pub fn copy_views(from: &Slice, to: &Slice) -> Result<(View, View), String> {
     same_sizes(from, to)?;
     let joined = from.joined().min(to.joined());
-    Ok((from.view(joined)?, to.view(joined)?))
+    let (source, target) = (from.view(joined)?, to.view(joined)?);
+    // Each line starts a new beat, so the lines can be different only if they fill their beats.
+    if source.line_bytes.is_multiple_of(BEAT_BYTES) {
+        return Ok((from.view(from.joined())?, to.view(to.joined())?));
+    }
+    Ok((source, target))
 }
 
 #[derive(Clone, Debug)]
