@@ -9,7 +9,7 @@ use super::unit::{
 };
 use ax_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
-use ax_tinyc::regs::{conv_core, unit};
+use ax_tinyc::regs::{conv_core, ocm_dma, unit};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
@@ -59,7 +59,8 @@ enum Event {
     Stream(At),
     /// The active job of a lane finished its current part.
     Part(At),
-    DramStart(At, u64),
+    /// The beats of a transfer and its cost in bytes.
+    DramStart(At, u64, f64),
     DramDone(u64),
 }
 
@@ -393,8 +394,9 @@ impl<'a> Engine<'a> {
                     self.end_part(at)?;
                     self.settle(at.core)?;
                 }
-                Event::DramStart(at, beats) => {
-                    self.dram.add(self.now, at, (beats * BEAT_BYTES) as f64);
+                Event::DramStart(at, beats, cost) => {
+                    let bytes = (beats * BEAT_BYTES) as f64;
+                    self.dram.add(self.now, at, bytes, cost);
                     self.schedule_dram();
                 }
                 Event::DramDone(generation) => {
@@ -629,21 +631,23 @@ impl<'a> Engine<'a> {
         } else {
             DramState::None
         };
+        let line_bytes = regs.count(ocm_dma::LINE_BYTES_M1)?;
         slot.transfers.push_back(Transfer {
             beats,
             beats_left: beats,
             dram,
         });
         if reads_dram {
-            self.start_dram(at, beats);
+            let lines = beats / line_bytes.div_ceil(BEAT_BYTES);
+            self.start_dram(at, beats, costs.dram_load(lines, line_bytes));
         }
         Ok(())
     }
 
-    fn start_dram(&mut self, at: At, beats: u64) {
+    fn start_dram(&mut self, at: At, beats: u64, cost: f64) {
         let transfer = self.unit(at).slots[at.index].transfers.back_mut();
         transfer.expect("transfer exists").dram = DramState::Active;
-        self.schedule(self.costs.dram_latency, Event::DramStart(at, beats));
+        self.schedule(self.costs.dram_latency, Event::DramStart(at, beats, cost));
     }
 
     fn end_dram(&mut self, at: At) -> Result<(), String> {
@@ -729,7 +733,7 @@ impl<'a> Engine<'a> {
         }
         self.schedule(cycles, Event::Part(at));
         for (index, beats) in writes {
-            self.start_dram(At { index, ..at }, beats);
+            self.start_dram(At { index, ..at }, beats, (beats * BEAT_BYTES) as f64);
         }
         true
     }
@@ -975,9 +979,9 @@ mod tests {
         Inst::ldi(EuId::Dispatcher, addr, value)
     }
 
-    /// A transfer of `beats` lines of 32 bytes. `target` selects OCM or DRAM.
+    /// A transfer of one line of `beats`. `target` selects OCM or DRAM.
     fn transfer(beats: u32, target: u32) -> Vec<Inst> {
-        let mut out = vec![ldi(0x2, 31), ldi(0xa, beats - 1), ldi(0xe, target)];
+        let mut out = vec![ldi(0x2, beats * 32 - 1), ldi(0xa, 0), ldi(0xe, target)];
         out.extend([
             ldi(0xb, 0),
             ldi(0xc, 0),
