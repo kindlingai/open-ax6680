@@ -43,8 +43,8 @@ pub(super) const SLOTS: usize = 5;
 const IO: u8 = 0;
 const COMPUTE: u8 = 1;
 
-/// OCM range for the microcode of the IO program. It starts after the DRAM pointers.
-const IO_CODE: Range<u32> = 0x800..PROGRAMS_START;
+/// The microcode of the IO program starts here, or after the DRAM pointers.
+const IO_CODE_START: u32 = 0x800;
 
 struct Unit {
     streams: [Stream; SLOTS],
@@ -747,30 +747,48 @@ fn conv_core(stream: &mut Stream, job: &ConvJob, bank: u32) {
     stream.start(conv::START_COMPUTE);
 }
 
-/// Put streams in one section, one after the other from the start of `range`.
-fn section(
-    name: &str,
-    range: Range<u32>,
-    streams: Vec<StreamCode>,
-    stored: bool,
-) -> Result<Vec<Code>, String> {
-    let used: usize = streams.iter().map(|s| s.lines() * LINE_BYTES).sum();
-    if used > range.len() {
-        return Err(format!(
-            "the {name} streams have {used} bytes, but their OCM range has {}. For compute streams, \
-             program_bytes sets the size",
-            range.len()
-        ));
-    }
+/// Put streams in one section, one after the other. The section has no address yet.
+fn section(name: &str, streams: Vec<StreamCode>, stored: bool) -> Vec<Code> {
     if streams.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    Ok(vec![Code {
+    vec![Code {
         name: format!("{name}.0"),
-        ocm: vec![range.start],
+        ocm: Vec::new(),
         stored,
         streams,
-    }])
+    }]
+}
+
+fn code_bytes(code: &Code) -> u32 {
+    let lines: usize = code.streams.iter().map(StreamCode::lines).sum();
+    (lines * LINE_BYTES) as u32
+}
+
+/// Give the segments the same two addresses: one for the IO microcode, and one for the compute
+/// microcode. The second one is higher than `PROGRAMS_START` if a segment has more IO microcode.
+fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
+    let most = |codes: fn(&Segment) -> &Vec<Code>| {
+        let sizes = segments.iter().flat_map(codes).map(code_bytes);
+        sizes.fold(0, u32::max)
+    };
+    let (io, compute) = (most(|s| &s.io), most(|s| &s.compute));
+    let compute_start = PROGRAMS_START.max(range.start + io);
+    if compute_start + compute > range.end {
+        return Err(format!(
+            "a segment has {io} bytes of io microcode, and one has {compute} bytes of compute \
+             microcode, but they have the OCM range {range:#x?}. program_bytes sets the size"
+        ));
+    }
+    for segment in segments {
+        for code in &mut segment.io {
+            code.ocm = vec![range.start];
+        }
+        for code in &mut segment.compute {
+            code.ocm = vec![compute_start];
+        }
+    }
+    Ok(())
 }
 
 /// Copy a section of compressed microcode to OCM.
@@ -1071,21 +1089,15 @@ struct Segment {
 
 /// Give each segment OCM of its own for its microcode. Returns false if `range` is too small.
 fn place_all(segments: &mut [Segment], range: Range<u32>) -> bool {
-    let bytes = |code: &Code| {
-        code.streams
-            .iter()
-            .map(|s| s.lines() * LINE_BYTES)
-            .sum::<usize>()
-    };
     let sections = segments.iter().flat_map(|s| s.io.iter().chain(&s.compute));
-    if sections.map(bytes).sum::<usize>() > range.len() {
+    if sections.map(code_bytes).sum::<u32>() > range.end - range.start {
         return false;
     }
     let mut next = range.start;
     for segment in segments {
         for code in segment.io.iter_mut().chain(&mut segment.compute) {
             code.ocm = vec![next];
-            next += bytes(code) as u32;
+            next += code_bytes(code);
         }
     }
     true
@@ -1093,12 +1105,7 @@ fn place_all(segments: &mut [Segment], range: Range<u32>) -> bool {
 
 impl Scheduler {
     /// Take the streams of the segment `index`. The counts of completed writes continue.
-    fn end_segment(
-        &mut self,
-        index: usize,
-        [io_code, compute_code]: [Range<u32>; 2],
-        stored: bool,
-    ) -> Result<Segment, String> {
+    fn end_segment(&mut self, index: usize, stored: bool) -> Result<Segment, String> {
         let mut compute = Vec::new();
         let mut io = Vec::new();
         for (&unit_index, unit) in &mut self.units {
@@ -1122,8 +1129,8 @@ impl Scheduler {
             }
         }
         Ok(Segment {
-            io: section(&format!("io{index}"), io_code, io, stored)?,
-            compute: section(&format!("compute{index}"), compute_code, compute, stored)?,
+            io: section(&format!("io{index}"), io, stored),
+            compute: section(&format!("compute{index}"), compute, stored),
         })
     }
 }
@@ -1134,8 +1141,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     const SHARED_SYNC_GPR: u8 = 3;
     let pointers = pointer_names(module).len() as u32;
     let pointers_end = (pointers * POINTER_BYTES).next_multiple_of(LINE_BYTES as u32);
-    let io_code = IO_CODE.start.max(pointers_end)..IO_CODE.end;
-    let compute_code = PROGRAMS_START..kernel.start();
+    let code_range = IO_CODE_START.max(pointers_end)..kernel.start();
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
     let mut counts = vec![Counts::new()];
@@ -1147,14 +1153,16 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             }
             scheduler.job(*eu, job)?;
         }
-        let code = [io_code.clone(), compute_code.clone()];
-        segments.push(scheduler.end_segment(index, code, kernel.stored())?);
+        segments.push(scheduler.end_segment(index, kernel.stored())?);
         let done = scheduler.units.iter();
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);
     }
     let loops = kernel.repeat().is_some() && segments.len() > 1;
-    let stays = loops && place_all(&mut segments, io_code.start..kernel.start());
+    let stays = loops && place_all(&mut segments, code_range.clone());
+    if !stays {
+        place_in_turn(&mut segments, code_range)?;
+    }
     // A shared register keeps its value from the last kernel.
     let clear = |register| {
         Inst::sync(
