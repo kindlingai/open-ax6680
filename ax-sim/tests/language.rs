@@ -238,6 +238,22 @@ fn a_vector_operand_can_have_one_element_for_each_row() {
 }
 
 #[test]
+fn a_lookup_gives_four_weights_for_each_code() {
+    let build = |codes: &str, weights: &str| {
+        let source = format!(
+            "kernel k\ninput t u8[512]\ninput c u8[{codes}]\noutput y fp4[{weights}]\n\
+             segment {{\n table = load t\n codes = load c\n buffer w fp4[{weights}]\n \
+             w[:] = teng.lookup(table, codes)\n y[:] = store w\n}}"
+        );
+        Source::parse(&source)?.module(&[]).map(|_| ())
+    };
+    build("128, 512", "128, 2048").expect("one row for all codes");
+    build("256, 512", "256, 2048").expect("more codes than one row can have");
+    let error = build("128, 512", "128, 1024").expect_err("two weights for each code");
+    assert!(error.contains("the target is"), "{error}");
+}
+
+#[test]
 fn a_sum_gives_one_value_for_each_row() {
     let build = |rows: &str, shape: &str| {
         let source = format!(
