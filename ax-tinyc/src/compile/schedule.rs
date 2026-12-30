@@ -739,6 +739,8 @@ struct ProgramCode<'a> {
     first: Vec<Inst>,
     /// Runs before the first streams start.
     before_streams: Option<Inst>,
+    /// Each segment has OCM of its own for its microcode, so the core copies it only once.
+    stays: bool,
     repeat: Option<Repeat>,
     until: &'a BTreeMap<usize, u32>,
     when: &'a [When],
@@ -885,8 +887,14 @@ fn program(code: &ProgramCode) -> Program {
         statements.push(set.into());
     }
     statements.push(Inst::barrier().into());
-    // The microcode of a single segment stays in OCM.
-    let copy_again = code.segments.len() > 1;
+    if code.stays {
+        for section in code.segments.iter().copied().flatten() {
+            statements.extend(copy(section));
+            statements.push(Inst::wait_idle(WAIT_IDMA).into());
+        }
+    }
+    // The microcode of a single segment also stays in OCM.
+    let copy_again = !code.stays && code.segments.len() > 1;
     let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
@@ -904,19 +912,21 @@ fn program(code: &ProgramCode) -> Program {
             }
         }
         let segment_start = statements.len();
-        for (index, section) in sections.iter().enumerate() {
-            if index > 0 {
-                statements.push(Inst::wait_idle(WAIT_IDMA).into());
+        if !code.stays {
+            for (index, section) in sections.iter().enumerate() {
+                if index > 0 {
+                    statements.push(Inst::wait_idle(WAIT_IDMA).into());
+                }
+                statements.extend(copy(section));
+                if index == 0 {
+                    statements.push(Inst::barrier().into());
+                }
             }
-            statements.extend(copy(section));
-            if index == 0 {
+            if sections.is_empty() {
                 statements.push(Inst::barrier().into());
             }
+            statements.push(Inst::wait_idle(WAIT_IDMA).into());
         }
-        if sections.is_empty() {
-            statements.push(Inst::barrier().into());
-        }
-        statements.push(Inst::wait_idle(WAIT_IDMA).into());
         statements.extend(before_streams.take().map(Statement::from));
         let streams_start = statements.len();
         let mut enabled = 0u16;
@@ -976,6 +986,28 @@ fn program(code: &ProgramCode) -> Program {
 struct Segment {
     io: Vec<Code>,
     compute: Vec<Code>,
+}
+
+/// Give each segment OCM of its own for its microcode. Returns false if `range` is too small.
+fn place_all(segments: &mut [Segment], range: Range<u32>) -> bool {
+    let bytes = |code: &Code| {
+        code.streams
+            .iter()
+            .map(|s| s.lines() * LINE_BYTES)
+            .sum::<usize>()
+    };
+    let sections = segments.iter().flat_map(|s| s.io.iter().chain(&s.compute));
+    if sections.map(bytes).sum::<usize>() > range.len() {
+        return false;
+    }
+    let mut next = range.start;
+    for segment in segments {
+        for code in segment.io.iter_mut().chain(&mut segment.compute) {
+            code.ocm = vec![next];
+            next += bytes(code) as u32;
+        }
+    }
+    true
 }
 
 impl Scheduler {
@@ -1040,6 +1072,8 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);
     }
+    let loops = kernel.repeat().is_some() && segments.len() > 1;
+    let stays = loops && place_all(&mut segments, io_code.start..kernel.start());
     // A shared register keeps its value from the last kernel.
     let clear = |register| {
         Inst::sync(
@@ -1066,6 +1100,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             segments: segments.iter().map(|s| s.compute.as_slice()).collect(),
             first,
             before_streams: None,
+            stays,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
@@ -1077,6 +1112,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             segments: segments.iter().map(|s| s.io.as_slice()).collect(),
             first: Vec::new(),
             before_streams: Some(traffic),
+            stays,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
