@@ -1,0 +1,17 @@
+# The transfer microcode of this segment is larger than 45 KB.
+kernel many_transfers
+
+program_bytes 400 * 1024
+
+param blocks = 512 in 8..=4096 step 8
+
+input x bf16[8 * blocks, 64]
+output y bf16[8 * blocks, 64]
+
+segment {
+    for i in 0..blocks {
+        a = load x[8 * i..+8, :] on sdma[i % 2]
+        b = teng.add(a, a) on teng[i % 4]
+        y[8 * i..+8, :] = store b on sdma[i % 2]
+    }
+}
