@@ -7,7 +7,7 @@ use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
-    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, LookupJob, Loop, Pass, Read,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Join, LookupJob, Loop, Pass, Read,
     TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
@@ -128,6 +128,26 @@ fn expect_shape(name: &str, slice: &Slice, element: Element, shape: &[u32]) -> R
     Ok(())
 }
 
+/// The join that the last word of a job name gives.
+fn join(op: &str) -> Result<Join> {
+    match op.rsplit(['.', '_']).next() {
+        Some("add") => Ok(Join::Add),
+        Some("sub") => Ok(Join::Subtract),
+        Some("min") => Ok(Join::Minimum),
+        Some("max") => Ok(Join::Maximum),
+        _ => Err(format!("{op} does not join two values")),
+    }
+}
+
+/// The function between points that a job name starts with.
+fn curve(op: &str) -> Result<Function> {
+    match op.split(['.', '_']).nth(1) {
+        Some("silu") => Ok(Function::Silu),
+        Some("sigmoid") => Ok(Function::Sigmoid),
+        _ => Err(format!("{op} is not a function between points")),
+    }
+}
+
 impl Machine<'_> {
     /// Add one job. Its results go to `target`, or to a new tensor.
     pub fn job(&mut self, call: &Call, target: Option<Slice>, keep: bool) -> Result<Slice> {
@@ -153,23 +173,37 @@ impl Machine<'_> {
             ("dau.transpose", [input]) => self.transpose(call, input, target, keep),
             ("dau.add_zeros", [input]) => self.add_zeros(call, input, target, keep),
             ("teng.mul", _) => self.vector(call, VectorOp::Multiply, &operands, target, keep),
-            ("teng.add", _) => self.vector(call, VectorOp::Add, &operands, target, keep),
-            ("teng.mul_add", _) => {
-                self.vector(call, VectorOp::MultiplyAdd, &operands, target, keep)
+            ("teng.div", _) => self.vector(call, VectorOp::Divide, &operands, target, keep),
+            ("teng.add" | "teng.sub" | "teng.min" | "teng.max", _) => {
+                self.vector(call, VectorOp::Join(join(op)?), &operands, target, keep)
+            }
+            ("teng.mul_add" | "teng.mul_sub" | "teng.mul_min" | "teng.mul_max", _) => {
+                let op = VectorOp::MultiplyJoin(join(op)?);
+                self.vector(call, op, &operands, target, keep)
             }
             ("teng.sqrt", _) => self.vector(call, VectorOp::SquareRoot, &operands, target, keep),
             ("teng.reciprocal", _) => {
                 self.vector(call, VectorOp::Reciprocal, &operands, target, keep)
             }
-            ("teng.sum", _) => self.sum(call, VectorOp::Sum, &operands, target, keep),
+            ("teng.sum", _) => {
+                self.reduce(call, VectorOp::JoinRow(Join::Add), &operands, target, keep)
+            }
+            ("teng.row_min" | "teng.row_max", _) => {
+                self.reduce(call, VectorOp::JoinRow(join(op)?), &operands, target, keep)
+            }
             ("teng.sum_squares", _) => {
-                self.sum(call, VectorOp::SumSquares, &operands, target, keep)
+                self.reduce(call, VectorOp::SumSquares, &operands, target, keep)
             }
-            ("teng.silu", [table, input]) => {
-                self.function(call, Function::Silu, [table, input], None, target, keep)
+            ("teng.silu" | "teng.sigmoid", [table, input]) => {
+                self.function(call, curve(op)?, [table, input], [None; 2], target, keep)
             }
-            ("teng.sigmoid", [table, input]) => {
-                self.function(call, Function::Sigmoid, [table, input], None, target, keep)
+            // The bound is for the value of the function.
+            (
+                "teng.silu_min" | "teng.silu_max" | "teng.sigmoid_min" | "teng.sigmoid_max",
+                [table, input, bound],
+            ) => {
+                let more = [None, Some(bound)];
+                self.function(call, curve(op)?, [table, input], more, target, keep)
             }
             ("teng.lookup", [table, codes]) => self.look_up(call, [table, codes], target, keep),
             // The input of exp2 is the product of the last two operands.
@@ -177,13 +211,18 @@ impl Machine<'_> {
                 call,
                 Function::Exp2,
                 [table, input],
-                Some(factor),
+                [Some(factor), None],
                 target,
                 keep,
             ),
-            ("teng.log2", [table, input]) => {
-                self.function(call, Function::Log2, [table, input], None, target, keep)
-            }
+            ("teng.log2", [table, input]) => self.function(
+                call,
+                Function::Log2,
+                [table, input],
+                [None; 2],
+                target,
+                keep,
+            ),
             _ => match op.strip_prefix("conv.") {
                 Some(kind) => {
                     let target = target.ok_or("a product needs a target, such as y[..] = ...")?;
@@ -455,8 +494,8 @@ impl Machine<'_> {
         Ok(to)
     }
 
-    /// One sum for each row.
-    fn sum(
+    /// One value for each row.
+    fn reduce(
         &mut self,
         call: &Call,
         op: VectorOp,
@@ -474,7 +513,7 @@ impl Machine<'_> {
             count: view.line_bytes / BEAT_BYTES,
         };
         if view.loops.len() != 1 || beats.count == 0 {
-            return Err("a sum needs two rows or more of full beats".into());
+            return Err(format!("{} needs two rows or more of full beats", call.op));
         }
         view.line_bytes = BEAT_BYTES;
         view.loops.push(beats);
@@ -524,7 +563,7 @@ impl Machine<'_> {
         call: &Call,
         function: Function,
         [table, input]: [&Slice; 2],
-        factor: Option<&Slice>,
+        [factor, bound]: [Option<&Slice>; 2],
         target: Option<Slice>,
         keep: bool,
     ) -> Result<Slice> {
@@ -542,6 +581,9 @@ impl Machine<'_> {
         if factor.is_some_and(|factor| factor.elements() != 1) {
             return Err("the factor of a function must be one element".into());
         }
+        if bound.is_some_and(|bound| bound.elements() != 1) {
+            return Err("the bound of a function must be one element".into());
+        }
         let mut views = [input.rows()?, to.rows()?];
         // Data without gaps is one row, because the unit reads full beats.
         if let (true, Ok(from), Ok(into)) =
@@ -556,6 +598,13 @@ impl Machine<'_> {
             input: (float(input)?, read(input, from)?),
             factor: match factor {
                 Some(factor) => Some((float(factor)?, read(factor, factor.rows()?)?)),
+                None => None,
+            },
+            bound: match bound {
+                Some(bound) => Some((
+                    join(&call.op)?,
+                    (float(bound)?, read(bound, bound.rows()?)?),
+                )),
                 None => None,
             },
             output: (float(&to)?, write(&to, into)?),
