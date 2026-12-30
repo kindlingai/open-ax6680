@@ -1,0 +1,81 @@
+# Products with few rows, and vector jobs with 24 channels. Each output is one case.
+kernel small_rows
+cores 1
+input x bf16[16, 384]
+input w bf16[128, 3072]
+input t fp32[4, 24]
+input u fp32[24]
+input v fp32[24]
+input r fp32[4, 1]
+output a_rows1 fp32[1, 128]
+output b_rows1_stride fp32[1, 128]
+output c_rows4 fp32[4, 128]
+output d_rows8 fp32[8, 128]
+output e_rows16_stride fp32[16, 128]
+output f_rows1_bf16 bf16[1, 128]
+output g_rows1_part fp32[1, 128]
+output h_rows2 fp32[2, 128]
+output i_loaded bf16[24, 384]
+output j_mul fp32[1, 24]
+output k_add fp32[1, 24]
+output l_mul_add fp32[1, 24]
+output m_mul_add4 fp32[4, 24]
+output n_copy fp32[1, 24]
+output o_add_part fp32[1, 24]
+const unity = conv.scale(1.0)
+segment {
+    one = load unity
+    xs = load x
+    big = load w
+    buffer small bf16[128, 384]
+    buffer part bf16[128, 3072]
+    small[:] = load w[:, ..384]
+    part[..24, 384..768] = load w[..24, ..384]
+    buffer a fp32[1, 128]
+    buffer b fp32[1, 128]
+    buffer c fp32[4, 128]
+    buffer d fp32[8, 128]
+    buffer e fp32[16, 128]
+    buffer f bf16[1, 128]
+    buffer g fp32[1, 128]
+    buffer h fp32[2, 128]
+    a[:] = conv.bf16(xs[..1, :], small, one) on conv[0]
+    b[:] = conv.bf16(xs[..1, :], big[:, ..384], one) on conv[0]
+    c[:] = conv.bf16(xs[..4, :], small, one) on conv[0]
+    d[:] = conv.bf16(xs[..8, :], small, one) on conv[0]
+    e[:] = conv.bf16(xs, big[:, ..384], one) on conv[0]
+    f[:] = conv.bf16(xs[..1, :], small, one) on conv[0]
+    g[:] = conv.bf16(xs[..1, :], part[:, 384..768], one) on conv[0]
+    h[:] = conv.bf16(xs[..2, :], small, one) on conv[0]
+    a_rows1[:] = store a
+    b_rows1_stride[:] = store b
+    c_rows4[:] = store c
+    d_rows8[:] = store d
+    e_rows16_stride[:] = store e
+    f_rows1_bf16[:] = store f
+    g_rows1_part[:] = store g
+    h_rows2[:] = store h
+    i_loaded[:] = store part[..24, 384..768]
+    ts = load t
+    us = load u
+    vs = load v
+    rs = load r
+    buffer j fp32[1, 24]
+    buffer k fp32[1, 24]
+    buffer l fp32[1, 24]
+    buffer m fp32[4, 24]
+    buffer n fp32[1, 24]
+    buffer o fp32[1, 24]
+    j[:] = teng.mul(ts[..1, :], rs[..1, :]) on teng[0]
+    k[:] = teng.add(ts[..1, :], ts[1..2, :]) on teng[0]
+    l[:] = teng.mul_add(ts[..1, :], us, vs) on teng[0]
+    m[:] = teng.mul_add(ts, us, vs) on teng[0]
+    n[:] = teng.mul(ts[..1, :], us) on teng[0]
+    o[:] = teng.add(d[..1, ..24], e[..1, ..24]) on teng[0]
+    j_mul[:] = store j
+    k_add[:] = store k
+    l_mul_add[:] = store l
+    m_mul_add4[:] = store m
+    n_copy[:] = store n
+    o_add_part[:] = store o
+}
