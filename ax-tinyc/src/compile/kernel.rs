@@ -303,12 +303,12 @@ pub struct When {
     pub segments: Range<usize>,
 }
 
-/// Shared sync registers with which a core starts a channel and waits for it. The one that waits
-/// for a register sets it to 0 again.
+/// Shared sync registers with which a core starts a channel and then waits for it. The one that
+/// waits for a register sets it to 0 again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handshake {
-    pub start: u16,
-    pub complete: u16,
+    pub start: Option<u16>,
+    pub complete: Option<u16>,
 }
 
 /// Jobs in segments. A segment starts when all jobs of the segment before it are complete.

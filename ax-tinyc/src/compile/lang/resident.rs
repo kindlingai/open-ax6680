@@ -4,7 +4,7 @@
 use super::parse::{Domain, Expr, ExprKind, Item, Stmt};
 use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
-use crate::asm::Argument;
+use crate::asm::{Argument, ChipAddress};
 use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, String>;
@@ -42,12 +42,15 @@ pub struct Command {
     pub select: Vec<u32>,
     /// The first of two elements with the address of the table, low half first. An address is the
     /// physical address divided by 32. A row of the table is the address of one tensor, in the
-    /// same form. The rows are the inputs, and then the outputs.
+    /// same form. The rows are the inputs, the outputs, and then the data of other chips. The
+    /// addresses of other chips are those that NeuLink uses.
     pub table: u32,
     /// Rows of the table. Rows after the last tensor can have any value.
     pub rows: u32,
     pub inputs: Vec<Argument>,
     pub outputs: Vec<Argument>,
+    /// Inputs and outputs of other chips.
+    pub remote: Vec<ChipAddress>,
     pub flags: Vec<Flag>,
 }
 
@@ -60,6 +63,10 @@ pub struct Commands {
     /// Elements in a command.
     pub words: u32,
     pub commands: Vec<Command>,
+    /// The number of this chip, if a command has it.
+    pub chip: Option<u8>,
+    /// NeuLink channels that the commands use, from channel 0.
+    pub channels: u8,
 }
 
 /// A command before the compiler knows its kernel.
@@ -74,6 +81,9 @@ pub(super) struct Selected {
 pub(super) struct Bound {
     pub table: Slice,
     flags: Slice,
+    /// Inputs and outputs of the command. The rows for other chips are after them.
+    arguments: usize,
+    remote: Vec<ChipAddress>,
 }
 
 impl Bound {
@@ -84,12 +94,23 @@ impl Bound {
         address.dims.remove(0);
         address.pointer()
     }
+
+    /// The row of a tensor of the command.
+    pub fn row(&self, place: Place) -> Option<usize> {
+        (0..self.arguments).find(|&row| self.pointer(row as u64) == Ok(place))
+    }
+
+    /// The row for data of another chip.
+    pub fn remote_row(&self, of: &ChipAddress) -> Option<usize> {
+        let index = self.remote.iter().position(|r| r == of)?;
+        Some(self.arguments + index)
+    }
 }
 
 impl Commands {
     /// Gives the elements to the commands. The kernel tests one element for each group, and the
     /// elements of the commands only in the groups that the host selects.
-    fn new(headers: Vec<(String, Header)>, group: u32) -> Self {
+    fn new(headers: Vec<(String, Header)>, group: u32, chip: Option<u8>) -> Self {
         let count = headers.len() as u32;
         let groups = match count.div_ceil(group) {
             1 => 0,
@@ -100,6 +121,7 @@ impl Commands {
         let tables = (first + count).next_multiple_of(2);
         let mut words = tables + 2 * count;
         let mut commands = Vec::new();
+        let mut channels = 0;
         for (at, (name, header)) in (0..).zip(headers) {
             let mut select = vec![first + at];
             if groups > 0 {
@@ -114,20 +136,24 @@ impl Commands {
                 });
                 words += count;
             }
-            let rows = (header.inputs.len() + header.outputs.len()) as u32;
+            let rows = header.inputs.len() + header.outputs.len() + header.remote.len();
+            channels = channels.max(header.channels);
             commands.push(Command {
                 name,
                 select,
                 table: tables + 2 * at,
-                rows: rows.next_multiple_of(ROW_BEAT),
+                rows: (rows as u32).next_multiple_of(ROW_BEAT),
                 inputs: header.inputs,
                 outputs: header.outputs,
+                remote: header.remote,
                 flags,
             });
         }
         Self {
             words: words.next_multiple_of(WORD_BEAT),
             commands,
+            chip,
+            channels,
         }
     }
 }
@@ -195,6 +221,8 @@ impl Machine<'_> {
         let outer_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let outer_groups = std::mem::take(&mut self.groups);
         self.bound = bound;
+        let outer_whens = std::mem::take(&mut self.whens);
+        let outer_chip = self.channels.chip.take();
 
         let files = self.files;
         let result = self
@@ -206,12 +234,16 @@ impl Machine<'_> {
             });
 
         self.bound = None;
+        self.whens = outer_whens;
+        let chip = std::mem::replace(&mut self.channels.chip, outer_chip);
         self.groups = outer_groups;
         self.scopes = outer_scopes;
         self.definitions = outer_definitions;
         let mut header = std::mem::replace(&mut self.header, outer_header);
         self.header.constants = std::mem::take(&mut header.constants);
-        result.map_err(|e| format!("command {}: {e}", selected.name))?;
+        result
+            .and_then(|()| self.channels.agree(chip))
+            .map_err(|e| format!("command {}: {e}", selected.name))?;
         Ok(header)
     }
 
@@ -245,12 +277,14 @@ impl Machine<'_> {
                 for one in &selected {
                     headers.push((one.name.clone(), self.run_selected(one, None)?));
                 }
-                Commands::new(headers, group)
+                Commands::new(headers, group, self.channels.chip)
             }
         };
         self.define("command_words", Value::Int(commands.words.into()), 0)?;
         self.fixed_block(START)?;
+        self.header.channels = commands.channels;
         if self.module.is_some() {
+            self.start_loops(&commands)?;
             let all: Vec<_> = selected.iter().zip(&commands.commands).collect();
             for some in all.chunks(group as usize) {
                 let (_, first) = some[0];
@@ -265,6 +299,9 @@ impl Machine<'_> {
                     _ => run(self)?,
                 }
             }
+        }
+        if self.module.is_some() {
+            self.end_loops(&commands)?;
         }
         self.header.commands = Some(commands);
         self.fixed_block(END)
@@ -304,8 +341,15 @@ impl Machine<'_> {
             if let Some(first) = command.flags.first() {
                 flags.start_bits += u64::from(first.word * u32::BITS);
             }
-            machine.run_selected(selected, Some(Bound { table, flags }))?;
-            Ok(())
+            let positions = machine.channels.positions();
+            let bound = Bound {
+                table,
+                flags,
+                arguments: command.inputs.len() + command.outputs.len(),
+                remote: command.remote.clone(),
+            };
+            machine.run_selected(selected, Some(bound))?;
+            machine.channels.end_command(&positions, command.table)
         })
     }
 

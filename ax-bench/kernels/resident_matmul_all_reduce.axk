@@ -1,0 +1,17 @@
+# Stays on the chips and runs `matmul_all_reduce` with one input row or with `batch` rows. The host
+# of each chip selects the same commands.
+kernel resident_matmul_all_reduce
+
+param n_cores = 4 in [1, 4]
+param batch = 8 in 1..=1024
+param inputs = 1536 in 512..=1048576 step 512
+param outputs = 6144 in 256..=1048576 step 256
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+
+cores n_cores
+resident {
+    run one = "matmul_all_reduce.axk" (n_cores = n_cores, batch = 1, inputs = inputs, outputs = outputs, rounds = rounds, rank = rank, channels = channels)
+    run rows = "matmul_all_reduce.axk" (n_cores = n_cores, batch = batch, inputs = inputs, outputs = outputs, rounds = rounds, rank = rank, channels = channels)
+}

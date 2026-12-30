@@ -165,6 +165,10 @@ fn commands(args: &[String]) -> Result<(), String> {
                 tensor.name, tensor.element, tensor.shape
             );
         }
+        let arguments = command.inputs.len() + command.outputs.len();
+        for (row, remote) in (arguments..).zip(command.remote) {
+            println!("  row {row}: {} of chip {}", remote.name, remote.chip);
+        }
         for flag in command.flags {
             println!(
                 "  flag {}: {} words from {}",
