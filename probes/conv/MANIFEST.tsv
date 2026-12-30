@@ -31,3 +31,7 @@ order	probe	prediction	inputs	outputs	products	parameter bytes	note
 30	p30_table_g32_fp8	unknown	512	128	3	2560	table weights, an FP8 scale for each 32, one time
 31	p31_mxfp8_one_copy	unknown	512	128	3	2560	MXFP8 with each scale one time
 32	p32_weight_type_17	unknown	512	128	3	2560	weight type 17 with the settings of MXFP4: not in known kernels
+33	p33_params_14848	unknown	448	128	3	14848	28 blocks, 14848 bytes of parameters, no zeros after them
+34	p34_padded_12288	unknown	320	128	3	12288	control for the next two: 10752 bytes of parameters and 1536 zero bytes after them
+35	p35_padded_16384	pass	448	128	3	16384	14848 bytes of parameters and zeros up to 16384 bytes
+36	p36_padded_16416	fail	448	128	3	16416	the same with one more beat: 16416 bytes. A hang is expected

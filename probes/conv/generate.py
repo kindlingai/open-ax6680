@@ -4,8 +4,9 @@
 usage: generate.py <directory with ax-tinyc> <directory with the variants of ax-tinyc> <out>
 
 A variant is a build of ax-tinyc with other limits: `wide` has no bank limit, and `half` also has
-64 outputs in a product. Each row of the activations but the last 8 has one value that is not zero,
-so an output is one weight times its scale.
+64 outputs in a product. `pad` accepts parameters with more bytes than the product uses. Each row
+of the activations but the last 8 has one value that is not zero, so an output is one weight times
+its scale.
 """
 import os
 import struct
@@ -59,6 +60,8 @@ class Probe:
         self.s8 = op.startswith("s8")
         self.block = more.get("block", 32 if self.s8 or "fp4" in op else 16)
         self.copies = more.get("copies", 1)
+        # Zero bytes that the unit loads after the scales.
+        self.padding = more.get("padding", 0)
         self.bytes = "fp8" in op.split("_")[0]
         self.weight = signed_fp8 if self.bytes else fp4 if "fp4" in op else s4
         self.rows = max(16, inputs // self.block) + DENSE_ROWS
@@ -77,7 +80,7 @@ class Probe:
 
     def params_bytes(self):
         size = len(SCALES[self.scale](0)[0])
-        return self.outputs * (4 + self.inputs // self.group * self.copies * size)
+        return self.outputs * (4 + self.inputs // self.group * self.copies * size) + self.padding
 
     def params(self, product):
         groups = self.inputs // self.group
@@ -87,7 +90,7 @@ class Probe:
             for output in range(self.outputs):
                 for group in range(first, first + self.joined):
                     data.append(SCALES[self.scale](scale_code(output, group, product))[0])
-        return b"".join(data)
+        return b"".join(data) + bytes(self.padding)
 
     def source(self):
         rows, inputs, outputs, products = self.rows, self.inputs, self.outputs, self.products
@@ -238,13 +241,22 @@ PROBES = [
           "MXFP8 with each scale one time", patch=MXFP8_CODES),
     Probe("weight_type_17", "mxfp4", 512, 32, "e8m0", UNKNOWN,
           "weight type 17 with the settings of MXFP4: not in known kernels", patch=TYPE_17_CODES),
+    table("params_14848", 448, UNKNOWN, "28 blocks, 14848 bytes of parameters, no zeros after them",
+          "g16_fp32", 16, "fp32"),
+    table("padded_12288", 320, UNKNOWN,
+          "control for the next two: 10752 bytes of parameters and 1536 zero bytes after them",
+          "g16_fp32", 16, "fp32", padding=1536, compiler="pad"),
+    table("padded_16384", 448, PASS, "14848 bytes of parameters and zeros up to 16384 bytes",
+          "g16_fp32", 16, "fp32", padding=1536, compiler="pad"),
+    table("padded_16416", 448, FAIL, "the same with one more beat: 16416 bytes. A hang is expected",
+          "g16_fp32", 16, "fp32", padding=1568, compiler="pad"),
 ]
 
 
 def main():
     base, variants, root = sys.argv[1:]
     compilers = {"": base}
-    for name in ("wide", "half"):
+    for name in ("wide", "half", "pad"):
         compilers[name] = os.path.join(variants, name)
     lines = ["order\tprobe\tprediction\tinputs\toutputs\tproducts\tparameter bytes\tnote"]
     for index, probe in enumerate(PROBES, 1):
