@@ -7,8 +7,8 @@ use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
-    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Loop, Pass, Read, TensorId,
-    VectorJob, VectorOp, View, Write, BEAT_BYTES,
+    Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, LookupJob, Loop, Pass, Read,
+    TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
 };
 use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
@@ -31,6 +31,10 @@ const ZERO_BYTES: u32 = JOB_OUTPUTS * size_of::<f32>() as u32;
 const TRANSPOSE_INPUTS: u32 = 512;
 /// The largest number of input channels in one weight bank of a CONV unit.
 const BANK_INPUTS: u32 = 1536;
+/// Bytes of a table with 256 entries of 16 bits.
+const LOOKUP_TABLE_BYTES: u32 = 512;
+/// A TENG unit counts the codes of a row with 16 bits.
+const LOOKUP_ROW_BYTES: u32 = 1 << 16;
 
 /// The data of a constant, and the type of the tensor that a load of it gives.
 pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Element, Vec<u32>)> {
@@ -162,6 +166,7 @@ impl Machine<'_> {
             ("teng.sigmoid", [table, input]) => {
                 self.function(call, Function::Sigmoid, [table, input], None, target, keep)
             }
+            ("teng.lookup", [table, codes]) => self.look_up(call, [table, codes], target, keep),
             // The input of exp2 is the product of the last two operands.
             ("teng.exp2", [table, input, factor]) => self.function(
                 call,
@@ -474,6 +479,36 @@ impl Machine<'_> {
         };
         let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
         self.kernel.push(unit, Job::Vector(job));
+        Ok(to)
+    }
+
+    /// Replace each byte with the 4 weights of its entry in a table.
+    fn look_up(
+        &mut self,
+        call: &Call,
+        [table, codes]: [&Slice; 2],
+        target: Option<Slice>,
+        keep: bool,
+    ) -> Result<Slice> {
+        const WEIGHTS: u32 = 4;
+        expect_shape("the table", table, U8, &[LOOKUP_TABLE_BYTES])?;
+        let mut shape = codes.shape();
+        expect_shape("the codes", codes, U8, &shape)?;
+        let row = shape.last_mut().ok_or("the codes must have a row")?;
+        *row *= WEIGHTS;
+        let to = self.target(target, Element::Fp4, &shape, keep)?;
+        // Data without gaps is one row, because each row has a fixed cost.
+        let views = match (codes.line(), to.line()) {
+            (Ok(from), Ok(into)) if from.line_bytes <= LOOKUP_ROW_BYTES => (from, into),
+            _ => (codes.rows()?, to.rows()?),
+        };
+        let job = LookupJob {
+            table: read(table, table.line()?)?,
+            codes: read(codes, views.0)?,
+            output: write(&to, views.1)?,
+        };
+        let unit = self.unit("teng", &TENG_UNITS, call.unit.as_ref())?;
+        self.kernel.push(unit, Job::Lookup(job));
         Ok(to)
     }
 
