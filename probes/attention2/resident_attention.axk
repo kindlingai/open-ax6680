@@ -1,0 +1,14 @@
+# Stays on the chip and runs `selected_attention` with one input row or with `batch` rows.
+kernel resident_attention
+
+param n_cores = 4 in [4]
+param batch = 4 in 1..=32
+param window = 512 in 0..=8192 step 512
+param selected = 512 in 0..=8192 step 512
+param total = 8192 in 1..=1048576
+
+cores n_cores
+resident {
+    run one = "attn.axk" (n_cores = n_cores, batch = 1, window = window, selected = selected, total = total)
+    run rows = "attn.axk" (n_cores = n_cores, batch = batch, window = window, selected = selected, total = total)
+}

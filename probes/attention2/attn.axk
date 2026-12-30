@@ -1,0 +1,181 @@
+# Attention for a batch of rows on a window of the cache, and on rows of the cache that a list
+# selects. `cache` below is the window, then the selected rows. For each head h and row r:
+#
+#   s[t] = q[r, h] . cache[t] * scale + mask[r, t]
+#   m = max(max over t of s[t], sink[h])
+#   p[t] = exp(s[t] - m)
+#   out[r, h] = (sum over t of p[t] * cache[t]) / (sum over t of p[t] + exp(sink[h] - m))
+#
+# Each core calculates all heads for a part of the cache rows, with the maximum of that part. Then
+# each core adds the parts for its heads.
+kernel selected_attention
+
+param n_cores = 4 in [4]
+param batch = 1 in 1..=32
+param heads = 16 in 4..=128 step 4
+param width = 576 in 64..=1024 step 64
+param window = 512 in 0..=8192 step 512
+param selected = 512 in 0..=8192 step 512
+# Rows of the tensor with the selected rows.
+param total = 8192 in 1..=1048576
+
+cores n_cores
+
+let rows = heads * batch
+let context = window + selected
+assert context > 0, "there are no cache rows"
+# Cache rows of one core.
+let some = context / cores
+# A product has 128 results. The results after `width` are not used.
+let wide = div_ceil(width, 128) * 128
+
+input q bf16[batch, heads * width]
+input recent bf16[max(window, 1), width]
+input older bf16[total, width]
+# Row numbers in `older`. A position without a row can have any valid number, with its mask set.
+input order s32[max(selected, 8)]
+# 0 for a cache row that the row of the batch can use, and a large negative value for the others.
+input mask fp32[batch, context]
+# The value for each head, and for each row of the batch in the head.
+input sink fp32[rows, 1]
+input scale fp32[1]
+output out bf16[batch, heads * width]
+# Results of each core for its part of the cache rows.
+output parts fp32[cores, rows, width]
+output tops fp32[cores, rows, 1]
+output totals fp32[cores, rows, 1]
+
+const unity = conv.scale(1.0)
+const identity = conv.identity(64)
+const exp2_table = teng.exp2_table()
+const log2e = teng.fp32(1.4426950408889634)
+const unity32 = teng.fp32(1.0)
+
+segment {
+    one = load unity
+    eye = load identity
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    factor = load scale
+    buffer seen fp32[rows, some]
+    buffer queries bf16[rows, width]
+    for h in 0..heads {
+        let at = h * batch..+batch
+        queries[at, :] = load q[:, h * width..+width] on sdma[h % 2]
+        if window > 0 {
+            seen[at, ..window / cores] = load mask[:, core * (window / cores)..+window / cores] on sdma[h % 2]
+        }
+        if selected > 0 {
+            seen[at, window / cores..] = load mask[:, window + core * (selected / cores)..+selected / cores] on sdma[h % 2]
+        }
+    }
+    # A product has 384 inputs or less, so the unit adds parts of a sum.
+    let q_parts = div_ceil(width, 384)
+    let c_parts = div_ceil(some, 384)
+    buffer raw[q_parts] fp32[rows, some]
+    buffer columns bf16[wide, some]
+    buffer kv bf16[some, width]
+    for t in 0..some / 128 {
+        let to = t * 128..+128
+        # The parts of the window are first in each core.
+        let near = window / cores
+        if t * 128 < near {
+            kv[to, :] = load recent[core * near + t * 128..+128, :] on sdma[t % 2]
+        }
+        if t * 128 >= near {
+            let far = core * (selected / cores) + t * 128 - near
+            for half in 0..2 {
+                list = load order[far + 64 * half..+64] on sdma[half]
+                kv[t * 128 + 64 * half..+64, :] = load older[list, :] on sdma[half]
+            }
+        }
+        for part in 0..q_parts {
+            let of = 384 * part..min(384 * part + 384, width)
+            raw[part][:, to] = conv.bf16(queries[:, of], kv[to, of], one) on conv[(t * q_parts + part) % 4]
+        }
+        for c in 0..width / 64 {
+            columns[c * 64..+64, to] = conv.bf16(eye[..64, :], kv[to, c * 64..+64], one) on conv[(t + c) % 4]
+        }
+    }
+    buffer shares bf16[rows, some]
+    buffer top fp32[rows, 1]
+    buffer total fp32[rows, 1]
+    # The unit finds the largest value of 8 rows in one job.
+    for g in 0..div_ceil(rows, 8) {
+        let at = g * 8..min(g * 8 + 8, rows)
+        let n = min(8, rows - g * 8)
+        let unit = g % 4
+        buffer s fp32[n, some]
+        buffer d fp32[n, some]
+        buffer p fp32[n, some]
+        for part in 1..q_parts {
+            raw[0][at, :] = teng.add(raw[0][at, :], raw[part][at, :]) on teng[unit]
+        }
+        s[:] = teng.mul_add(raw[0][at, :], factor, seen[at, :]) on teng[unit]
+        top[at, :] = teng.row_max(s) on teng[unit]
+        d[:] = teng.sub(s, top[at, :]) on teng[unit]
+        p[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+        total[at, :] = teng.sum(p) on teng[unit]
+        shares[at, :] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+    }
+    buffer sums[c_parts] fp32[rows, wide]
+    for c in 0..wide / 128 {
+        for part in 0..c_parts {
+            let of = 384 * part..min(384 * part + 384, some)
+            sums[part][:, c * 128..+128] = conv.bf16(shares[:, of], columns[c * 128..+128, of], one) on conv[(c + part) % 4]
+        }
+    }
+    for h in 0..4 {
+        let at = h * rows / 4..+rows / 4
+        for part in 1..c_parts {
+            sums[0][at, ..width] = teng.add(sums[0][at, ..width], sums[part][at, ..width]) on teng[h]
+        }
+    }
+    parts[core, :, :] = store sums[0][:, ..width] on sdma[0]
+    tops[core, :, :] = store top on sdma[1]
+    totals[core, :, :] = store total on sdma[1]
+}
+segment {
+    exchange
+    let own = rows / cores
+    let mine = core * own..+own
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    one32 = load unity32
+    limit = load sink[mine, :] on sdma[1]
+    buffer top[cores] fp32[own, 1]
+    buffer most[cores + 1] fp32[own, 1]
+    buffer sum[cores + 1] fp32[own, 1]
+    most[0][:] = teng.mul(limit, one32) on teng[0]
+    for c in 0..cores {
+        top[c][:] = load tops[c, mine, :] on sdma[1]
+        most[c + 1][:] = teng.max(top[c], most[c]) on teng[0]
+    }
+    buffer rest fp32[own, 1]
+    rest[:] = teng.sub(limit, most[cores]) on teng[0]
+    sum[0][:] = teng.exp2(exp2, rest, to_exp2) on teng[0]
+    buffer acc[2] fp32[own, width]
+    for c in 0..cores {
+        part = load parts[c, mine, :] on sdma[0]
+        count = load totals[c, mine, :] on sdma[1]
+        buffer down fp32[own, 1]
+        buffer weight fp32[own, 1]
+        down[:] = teng.sub(top[c], most[cores]) on teng[0]
+        weight[:] = teng.exp2(exp2, down, to_exp2) on teng[0]
+        sum[c + 1][:] = teng.mul_add(count, weight, sum[c]) on teng[0]
+        if c == 0 {
+            acc[0][:] = teng.mul(part, weight) on teng[1]
+        }
+        if c > 0 {
+            acc[c % 2][:] = teng.mul_add(part, weight, acc[1 - c % 2]) on teng[1]
+        }
+    }
+    buffer rate fp32[own, 1]
+    rate[:] = teng.reciprocal(sum[cores]) on teng[0]
+    buffer y bf16[own, width]
+    y[:] = teng.mul(acc[(cores - 1) % 2], rate) on teng[1]
+    let own_heads = heads / cores
+    for h in 0..own_heads {
+        out[:, (core * own_heads + h) * width..+width] = store y[h * batch..+batch, :] on sdma[h % 2]
+    }
+}
