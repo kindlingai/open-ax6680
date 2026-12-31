@@ -1,0 +1,28 @@
+# y = silu(a) * b
+kernel swiglu
+
+param n_cores = 4 in [1, 4]
+param rows = 256 in 1..=65536
+param width = 2048 in 16..=8192 step 16
+param block = 16 in 1..=64    # rows in one load
+
+cores n_cores
+input a bf16[rows, width]
+input b bf16[rows, width]
+output y bf16[rows, width]
+const silu = teng.silu_table()
+
+let blocks = rows / (cores * block)
+assert blocks * cores * block == rows, "each core needs full blocks"
+
+segment {
+    table = load silu
+    for i in 0..blocks {
+        let here = (core * blocks + i) * block..+block
+        xa = load a[here, :] on sdma[0]
+        xb = load b[here, :] on sdma[1]
+        gate = teng.silu(table, xa)
+        result = teng.mul(gate, xb)
+        y[here, :] = store result
+    }
+}

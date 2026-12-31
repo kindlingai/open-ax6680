@@ -109,6 +109,38 @@ output largest fp32[4, 1]
     assert_eq!(run(&source, &x, &["sum", "largest"]), [sums, largest]);
 }
 
+#[test]
+fn the_kernels_of_the_readme_are_correct() {
+    const README: &str = include_str!("../../../README.md");
+    const SWIGLU: &str = include_str!("../../../ax-bench/kernels/swiglu.axk");
+    const PAIR_SUM: &str = include_str!("../../../ax-bench/kernels/pair_sum.axk");
+    const SERVER: &str = include_str!("../../../ax-bench/kernels/swiglu_server.axk");
+    for text in [SWIGLU, PAIR_SUM, SERVER] {
+        assert!(
+            README.contains(text),
+            "the README has a different text: {text}"
+        );
+    }
+    let server = Source::with_files(SERVER, &|_| Ok(SWIGLU.into())).expect("a source");
+    assert_eq!(server.commands(&[]).expect("commands").commands.len(), 2);
+
+    let sizes = ["rows=16", "width=64", "block=2"];
+    let module = Source::parse(SWIGLU).and_then(|source| source.module(&sizes));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    let a: Vec<f32> = (0..1024).map(|i| (i % 128) as f32 / 16.0 - 4.0).collect();
+    let b: Vec<f32> = (0..1024).map(|i| (i / 128) as f32 - 3.0).collect();
+    simulator.set("a", &bf16(&a));
+    simulator.set("b", &bf16(&b));
+    simulator.run();
+    for ((a, b), y) in a.iter().zip(&b).zip(simulator.bf16("y")) {
+        let want = a / (1.0 + (-a).exp()) * b;
+        assert!(
+            (y - want).abs() <= want.abs() / 64.0 + 0.02,
+            "{a} {b}: {y}, not {want}"
+        );
+    }
+}
+
 /// The unit needs full beats of a value that it repeats.
 #[test]
 fn one_value_applies_to_a_row_of_any_number_of_beats() {

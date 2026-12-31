@@ -1,0 +1,22 @@
+# Two chips: each one gets the sum of the data of both.
+kernel pair_sum
+
+param rank = 0 in 0..=1
+param size = 5120 in 16..=1048576 step 16
+
+input mine bf16[size]
+output sum bf16[size]
+chip rank
+signal ready
+signal done
+let peer = 1 - rank
+
+channel 0 {
+    post ready@peer = 1             # my data is ready
+    await ready >= 1                # wait for the data of the other chip
+    post ready = 0
+    sum[:] = link.add(mine@peer, mine)
+    post done@peer = 1              # I do not read your data any more
+    await done >= 1
+    post done = 0
+}

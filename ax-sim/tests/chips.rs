@@ -30,7 +30,8 @@ const FILES: &[(&str, &str)] = files![
     "all_reduce_halving.axk",
     "all_reduce_exchange.axk",
     "matmul.axk",
-    "matmul_all_reduce.axk"
+    "matmul_all_reduce.axk",
+    "pair_sum.axk"
 ];
 
 fn read(name: &str) -> Result<String, String> {
@@ -159,6 +160,27 @@ fn collectives_give_correct_data_in_all_orders() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn two_chips_add_their_data() {
+    let modules = on_chips(
+        &source(&read("pair_sum.axk").expect("a file")),
+        2,
+        &["size=48"],
+    );
+    for seed in 0..200 {
+        let mut fabric = Fabric::new(&modules).expect("two chips");
+        let mut expected = Vec::new();
+        for element in 0..48 {
+            for chip in 0..2 {
+                let data = fabric.buffer(chip, "mine").expect("an input");
+                data[2 * element..][..2].copy_from_slice(&bf16(element + 100 * chip));
+            }
+            expected.extend(bf16(2 * element + 100));
+        }
+        run(&mut fabric, 2, seed, "sum", &expected).unwrap_or_else(|e| panic!("{seed}: {e}"));
     }
 }
 
