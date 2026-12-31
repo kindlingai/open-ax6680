@@ -844,7 +844,7 @@ impl<'a> Engine<'a> {
 
     fn run_dispatcher(&mut self, core: usize, program: usize) -> Result<(), String> {
         let error = |pc: usize, e: String| format!("core {core} program {program} at {pc}: {e}");
-        let inst_cost = self.costs.inst;
+        let (inst_cost, jump_cost) = (self.costs.inst, self.costs.jump);
         let dispatcher = &mut self.cores[core].programs[program];
         let pc = dispatcher.pc;
         let inst = *dispatcher
@@ -909,7 +909,10 @@ impl<'a> Engine<'a> {
                     dispatcher.gprs.set(index, None);
                 }
             }
-            Decoded::BranchZ { gpr: ZERO_GPR, imm } => dispatcher.pc = pc + imm as usize,
+            Decoded::BranchZ { gpr: ZERO_GPR, imm } => {
+                dispatcher.pc = pc + imm as usize;
+                cycles = jump_cost;
+            }
             Decoded::BranchZ { imm, .. } => {
                 let target = pc + imm as usize;
                 if runs_again(&dispatcher.source.insts, target) {
@@ -917,6 +920,7 @@ impl<'a> Engine<'a> {
                     dispatcher.goes_back = f64::from(dispatcher.passes) < self.costs.until_passes;
                     if dispatcher.goes_back {
                         dispatcher.pc = target;
+                        cycles = jump_cost;
                     } else {
                         dispatcher.passes = 0;
                     }
@@ -931,6 +935,7 @@ impl<'a> Engine<'a> {
                     let target = pc.checked_sub(imm as usize);
                     dispatcher.pc =
                         target.ok_or_else(|| error(pc, "a jump goes out of the program".into()))?;
+                    cycles = jump_cost;
                 }
             }
             Decoded::Ldi { eu: 0, addr, .. } => {

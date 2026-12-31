@@ -20,6 +20,7 @@ pub enum Launch {
 /// of a resident kernel that needs no launch. These are not from the fit:
 ///
 /// - `inst` and `unit`.
+/// - `jump`: from the published times of a loop with and without eight jumps in each pass.
 /// - `until_passes`: the data of the kernel gives it, so the user must set it.
 /// - `selected_row`: from the times for 32 and 512 rows.
 /// - `dram_line_gap` and `dram_line_least`: from loads with lines of 64 bytes to 640 KiB.
@@ -29,6 +30,8 @@ pub enum Launch {
 pub struct Costs {
     /// One dispatcher or stream instruction.
     pub inst: f64,
+    /// One jump or branch of a dispatcher program to an instruction that is not the next one.
+    pub jump: f64,
     /// Time from the start of a unit job, or of a register load from OCM, to its first result.
     pub unit: f64,
     /// Time to load the weights of one pair of input and output channel blocks into CONV.
@@ -64,6 +67,7 @@ pub struct Costs {
 impl Costs {
     pub const MAIX2027: Costs = Costs {
         inst: 1.0,
+        jump: 435.0,
         unit: 96.0,
         conv_block_pair: 6.2,
         conv_latency: 750.0,
@@ -103,9 +107,10 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 16] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 17] {
         [
             ("inst", &mut self.inst),
+            ("jump", &mut self.jump),
             ("unit", &mut self.unit),
             ("conv_block_pair", &mut self.conv_block_pair),
             ("conv_latency", &mut self.conv_latency),

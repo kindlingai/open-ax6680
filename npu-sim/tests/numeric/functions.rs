@@ -498,7 +498,7 @@ segment until pass[3] {
         simulate(&axmodel, &costs).expect("a time").total
     };
     let pass = time(2.0) - time(1.0);
-    assert!(pass > 0.0 && ((time(5.0) - time(1.0)) / pass - 4.0).abs() < 0.1);
+    assert!(pass > Costs::MAIX2027.jump && ((time(5.0) - time(1.0)) / pass - 4.0).abs() < 0.1);
 
     let mut simulator = Simulator::new(&module);
     let x: Vec<f32> = (0..20 * 64).map(|i| i as f32).collect();
