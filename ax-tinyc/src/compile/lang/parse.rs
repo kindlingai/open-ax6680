@@ -2,6 +2,7 @@
 
 use super::token::{tokens, Token};
 use crate::asm::ElementType;
+use std::collections::HashSet;
 
 /// A type name of the language. The elements of `S4` and `Fp4` are in pairs in one `U8` element
 /// of the container.
@@ -576,6 +577,15 @@ impl Parser {
         let Token::Text(file) = self.next() else {
             return Err("expected the name of a file in quotes".into());
         };
+        Ok(StmtKind::Command {
+            name,
+            file,
+            definitions: self.definitions()?,
+        })
+    }
+
+    /// Values for parameters in parentheses, if there are any.
+    fn definitions(&mut self) -> Result<Vec<(String, Expr)>> {
         let mut definitions = Vec::new();
         if self.take("(") {
             while !self.take(")") {
@@ -593,11 +603,7 @@ impl Parser {
                 }
             }
         }
-        Ok(StmtKind::Command {
-            name,
-            file,
-            definitions,
-        })
+        Ok(definitions)
     }
 
     /// Parse one line, or a statement with a block.
@@ -802,13 +808,32 @@ impl Parser {
     }
 }
 
-/// The statements of a file. A kernel starts with its name, and an included file does not.
+/// Replace the default values of parameters.
+fn set_defaults(statements: &mut [Stmt], definitions: Vec<(String, Expr)>) -> Result<()> {
+    let mut defined = HashSet::new();
+    for (parameter, value) in definitions {
+        if !defined.insert(parameter.clone()) {
+            return Err(format!("{parameter} is defined more than once"));
+        }
+        let mut defaults = statements.iter_mut().filter_map(|s| match &mut s.kind {
+            StmtKind::Param { name, default, .. } if *name == parameter => Some(default),
+            _ => None,
+        });
+        let default = defaults.next();
+        *default.ok_or_else(|| format!("the file has no parameter {parameter}"))? = value;
+    }
+    Ok(())
+}
+
+/// The statements of a file. A kernel starts with its name, and an included file does not. The
+/// first line of a kernel can have values for its parameters.
 pub fn parse(source: &str, is_kernel: bool) -> Result<(String, Vec<Stmt>)> {
     let mut parser = Parser {
         tokens: tokens(source)?,
         at: 0,
     };
     let mut statements = Vec::new();
+    let mut definitions = Vec::new();
     let mut run = |parser: &mut Parser| {
         let mut name = String::new();
         if is_kernel {
@@ -819,6 +844,7 @@ pub fn parse(source: &str, is_kernel: bool) -> Result<(String, Vec<Stmt>)> {
                 return parser.unexpected("kernel");
             }
             name = parser.name()?;
+            definitions = parser.definitions()?;
             parser.end_line()?;
         }
         while *parser.peek() != Token::End {
@@ -827,5 +853,6 @@ pub fn parse(source: &str, is_kernel: bool) -> Result<(String, Vec<Stmt>)> {
         Ok(name)
     };
     let name = run(&mut parser).map_err(|e| format!("line {}: {e}", parser.line()))?;
+    set_defaults(&mut statements, definitions)?;
     Ok((name, statements))
 }

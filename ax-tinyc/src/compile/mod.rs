@@ -11,5 +11,5 @@ mod stream;
 mod vector;
 
 pub use fused::{Fused, Stage};
-pub use lang::{Command, Commands, Flag, Param, Source};
+pub use lang::{flatten, Command, Commands, Flag, Param, Source};
 pub use matmul::{CodeTable, FloatType, Format, Group, MatMul, ScaleOrder, ScaleType, Weights};
