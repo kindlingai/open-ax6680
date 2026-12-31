@@ -756,7 +756,7 @@ impl<'a> Machine<'a> {
     fn define_constant(&mut self, name: &str, function: &str, operands: &[Expr]) -> Result<()> {
         let mut numbers = Vec::new();
         for operand in operands {
-            numbers.push(number(&self.eval(operand)?)? as f32);
+            numbers.push(number(&self.eval(operand)?)?);
         }
         let (data, element, shape) = super::jobs::constant(function, &numbers)?;
         let constants = &mut self.header.constants;

@@ -337,3 +337,63 @@ segment {
     }
     assert_eq!(simulator.fp32("copies"), weights);
 }
+
+/// The words are exact also if fp32 cannot hold them.
+#[test]
+fn a_list_selects_rows_of_a_constant() {
+    const WORDS: [i32; 24] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7, //
+        16_777_217,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        -2_147_483_647, //
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        2_147_483_647,
+    ];
+    const IDS: [i32; 8] = [2, 0, 1, 1, 2, 0, 0, 1];
+    let words: Vec<_> = WORDS.iter().map(i32::to_string).collect();
+    let source = format!(
+        "kernel k
+input ids s32[8]
+output y s32[8, 8]
+const first = teng.fp32(1.0)
+const words = sdma.words({})
+segment {{
+    list = load ids
+    let table = s32[3, 8] of words
+    rows = load table[list, :]
+    y[:] = store rows
+}}",
+        words.join(", ")
+    );
+    let module = Source::parse(&source).and_then(|source| source.module(&[]));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    let bytes: Vec<u8> = IDS.iter().flat_map(|id| id.to_le_bytes()).collect();
+    simulator.set("ids", &bytes);
+    simulator.run();
+    let y: Vec<_> = simulator
+        .fp32("y")
+        .iter()
+        .map(|v| v.to_bits().cast_signed())
+        .collect();
+    for (row, &id) in y.chunks(8).zip(&IDS) {
+        assert_eq!(row, &WORDS[8 * id as usize..][..8]);
+    }
+}

@@ -8,7 +8,7 @@ use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Job, Join, LookupJob, Loop, Pass, Read,
-    SelectedRows, TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES,
+    SelectedRows, TensorId, VectorJob, VectorOp, View, Write, BEAT_BYTES, POINTER_BYTES,
 };
 use crate::compile::matmul::{
     load_constant, partial_bytes, place, weight_order, wide_weight_order, FloatType, Format,
@@ -35,14 +35,27 @@ const LOOKUP_TABLE_BYTES: u32 = 512;
 const LOOKUP_ROW_BYTES: u32 = 1 << 16;
 
 /// The data of a constant, and the type of the tensor that a load of it gives.
-pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Element, Vec<u32>)> {
+pub(super) fn constant(function: &str, operands: &[f64]) -> Result<(Vec<u8>, Element, Vec<u32>)> {
     let table = function
         .strip_prefix("teng.")
         .and_then(|name| name.strip_suffix("_table"));
     if let (Some(function), []) = (table.and_then(Function::parse), operands) {
         return Ok((function_table(function), U8, vec![TABLE_BYTES]));
     }
-    match (function, operands) {
+    if let ("sdma.words", [_, ..]) = (function, operands) {
+        let mut data = Vec::new();
+        for &operand in operands {
+            let word = operand as i32;
+            if f64::from(word) != operand {
+                return Err(format!("{operand} is not an s32 value"));
+            }
+            data.extend(word.to_le_bytes());
+        }
+        data.resize(data.len().next_multiple_of(BEAT_BYTES as usize), 0);
+        return Ok((data, S32, vec![operands.len() as u32]));
+    }
+    let operands: Vec<f32> = operands.iter().map(|&operand| operand as f32).collect();
+    match (function, &operands[..]) {
         // One element has the same value in a full beat.
         ("teng.value", [value]) => {
             let bits = (value.to_bits() >> 16) as u16;
@@ -55,20 +68,6 @@ pub(super) fn constant(function: &str, operands: &[f32]) -> Result<(Vec<u8>, Ele
         ("teng.fp32", [value]) => {
             let beat = BEAT_BYTES as usize / size_of::<f32>();
             Ok((value.to_le_bytes().repeat(beat), FP32, vec![1]))
-        }
-        ("sdma.words", [_, ..]) => {
-            let mut data = Vec::new();
-            for &operand in operands {
-                let word = operand as i32;
-                if word as f32 != operand {
-                    return Err(format!(
-                        "{operand} is not an s32 value that is exact in fp32"
-                    ));
-                }
-                data.extend(word.to_le_bytes());
-            }
-            data.resize(data.len().next_multiple_of(BEAT_BYTES as usize), 0);
-            Ok((data, S32, vec![operands.len() as u32]))
         }
         // Row r of the results of a product with this input is row r of the transposed weights.
         ("conv.identity", [size]) => square(*size, |row, column| row == column),
@@ -261,6 +260,8 @@ impl Machine<'_> {
         let argument = match from.whole().place {
             Place::Dram(argument) | Place::From(RowsOf::Dram(argument), ..) => Some(argument),
             Place::At(..) | Place::From(RowsOf::At(..), ..) => None,
+            Place::Constant(_) if matches!(from.place, Place::Selected(_)) => None,
+            Place::From(RowsOf::Constant(_), ..) => return Err("a constant has no start".into()),
             Place::Constant(index) => {
                 let whole = self.constant_type(index);
                 if (from.element, from.shape()) != whole || target.is_some() || keep {
@@ -285,7 +286,8 @@ impl Machine<'_> {
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
         // Another core can write the data at a loaded address.
-        let after = self.exchanged.filter(|_| is_output || argument.is_none());
+        let loaded = argument.is_none() && !matches!(from.whole().place, Place::Constant(_));
+        let after = self.exchanged.filter(|_| is_output || loaded);
         let to = self.target(target, from.element, &from.shape(), keep)?;
         let (source, view) = copy_views(from, &to)?;
         let to_view = write(&to, view)?;
@@ -344,8 +346,22 @@ impl Machine<'_> {
     }
 
     fn selected_rows(&mut self, slice: &Slice, selection: Selection) -> Result<SelectedRows> {
-        let (base, offset) = self.dram_address(&slice.whole())?;
-        let (first, row_bytes, stride) = slice.selected_row()?;
+        let whole = slice.whole();
+        let (mut first, row_bytes, stride) = slice.selected_row()?;
+        let (base, offset) = if let Place::Constant(index) = whole.place {
+            let module = self.module.ok_or("a load must be in a segment")?;
+            first += self.constant(index).start;
+            let address = DramAddress {
+                pointer_at: module.pointer(PARAMS)? * POINTER_BYTES,
+                offset_at: None,
+                start: None,
+                crc: 0,
+            };
+            (address, None)
+        } else {
+            let (address, offset) = self.dram_address(&whole)?;
+            (address, Some(offset))
+        };
         let order = View {
             address: selection.order_at,
             line_bytes: selection.count * S32.bits() / 8,
