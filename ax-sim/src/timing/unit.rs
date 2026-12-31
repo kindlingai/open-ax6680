@@ -1,6 +1,7 @@
 //! Execution units: which stream feeds which port, and the size of each job.
 
 use super::cost::{Costs, BEAT_BYTES};
+use super::dram::{Channels, DramTransfer};
 use ax_tinyc::regs::{conv_core, dau_core, ocm_dma, sdma_core, system_dma, teng_core};
 pub use ax_tinyc::unit::{Port, UnitKind};
 
@@ -36,6 +37,32 @@ pub fn transfer_beats(port: Port, regs: &Regs) -> Result<u64, String> {
         beats *= regs.count(addr)?;
     }
     Ok(beats)
+}
+
+/// The DRAM transfer that the registers of a system stream describe. The model does not have the
+/// addresses of the tensors. It uses the channels for tensors that start at a multiple of 4096.
+/// `address` is the part of the address that does not depend on the runtime.
+pub fn dram_transfer(
+    port: Port,
+    regs: &Regs,
+    address: u32,
+    costs: &Costs,
+) -> Result<DramTransfer, String> {
+    let line_bytes = regs.count(system_dma::LINE_BYTES_M1)?;
+    let (mut lines, mut loops) = (1, Vec::new());
+    for i in 0..4 {
+        let count = regs.count(system_dma::COUNT0_M1 + i)?;
+        lines *= count;
+        // The stride of a loop with one iteration has no effect.
+        if count > 1 {
+            loops.push((regs.get(system_dma::STRIDE0 + i)?.into(), count));
+        }
+    }
+    Ok(DramTransfer {
+        bytes: (transfer_beats(port, regs)? * BEAT_BYTES) as f64,
+        time: costs.dram_time(lines, line_bytes),
+        channels: Channels::of_lines(address.into(), line_bytes, &loops),
+    })
 }
 
 /// Whether the registers of a DMA stream select DRAM.

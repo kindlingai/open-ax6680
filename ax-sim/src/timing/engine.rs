@@ -1,15 +1,15 @@
 //! Event-driven run of all cores of one kernel.
 
-use super::cost::{Costs, BEAT_BYTES};
-use super::dram::Dram;
+use super::cost::Costs;
+use super::dram::{Dram, DramTransfer};
 use super::stream::{check_sync, Action, Gprs, Local, Ocm, Stream};
 use super::unit::{
-    core_job, is_selected, transfer_beats, uses_dram, Job, Port, Regs, UnitKind, LANES,
-    LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
+    core_job, dram_transfer, is_selected, transfer_beats, uses_dram, Job, Port, Regs, UnitKind,
+    LANES, LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
 };
 use ax_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
-use ax_tinyc::regs::{conv_core, ocm_dma, unit};
+use ax_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
@@ -59,8 +59,7 @@ enum Event {
     Stream(At),
     /// The active job of a lane finished its current part.
     Part(At),
-    /// The beats of a transfer and its cost in bytes.
-    DramStart(At, u64, f64),
+    DramStart(At, DramTransfer),
     DramDone(u64),
 }
 
@@ -91,18 +90,17 @@ impl Ord for Timed {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DramState {
     /// The transfer uses OCM only.
     None,
-    Waiting,
+    Waiting(DramTransfer),
     Active,
     Done,
 }
 
 #[derive(Clone, Debug)]
 struct Transfer {
-    beats: u64,
     beats_left: u64,
     dram: DramState,
 }
@@ -394,9 +392,8 @@ impl<'a> Engine<'a> {
                     self.end_part(at)?;
                     self.settle(at.core)?;
                 }
-                Event::DramStart(at, beats, cost) => {
-                    let bytes = (beats * BEAT_BYTES) as f64;
-                    self.dram.add(self.now, at, bytes, cost);
+                Event::DramStart(at, transfer) => {
+                    self.dram.add(self.now, at, &transfer);
                     self.schedule_dram();
                 }
                 Event::DramDone(generation) => {
@@ -624,30 +621,27 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let beats = transfer_beats(slot.port, regs)?;
-        let on_dram = uses_dram(slot.port, regs)?;
-        let reads_dram = on_dram && slot.port == Port::ReadSystem;
-        let dram = if on_dram {
-            DramState::Waiting
-        } else {
-            DramState::None
-        };
-        let line_bytes = regs.count(ocm_dma::LINE_BYTES_M1)?;
+        let mut dram = DramState::None;
+        let mut read = None;
+        if uses_dram(slot.port, regs)? {
+            let transfer = dram_transfer(slot.port, regs, slot.stream.address, costs)?;
+            dram = DramState::Waiting(transfer);
+            read = Some(transfer).filter(|_| slot.port == Port::ReadSystem);
+        }
         slot.transfers.push_back(Transfer {
-            beats,
             beats_left: beats,
             dram,
         });
-        if reads_dram {
-            let lines = beats / line_bytes.div_ceil(BEAT_BYTES);
-            self.start_dram(at, beats, costs.dram_load(lines, line_bytes));
+        if let Some(transfer) = read {
+            self.start_dram(at, transfer);
         }
         Ok(())
     }
 
-    fn start_dram(&mut self, at: At, beats: u64, cost: f64) {
-        let transfer = self.unit(at).slots[at.index].transfers.back_mut();
-        transfer.expect("transfer exists").dram = DramState::Active;
-        self.schedule(self.costs.dram_latency, Event::DramStart(at, beats, cost));
+    fn start_dram(&mut self, at: At, transfer: DramTransfer) {
+        let last = self.unit(at).slots[at.index].transfers.back_mut();
+        last.expect("transfer exists").dram = DramState::Active;
+        self.schedule(self.costs.dram_latency, Event::DramStart(at, transfer));
     }
 
     fn end_dram(&mut self, at: At) -> Result<(), String> {
@@ -727,13 +721,13 @@ impl<'a> Engine<'a> {
         let mut writes = Vec::new();
         for (slot, _) in &active.job.ports {
             let source = &unit.slots[*slot];
-            if front(source).dram == DramState::Waiting {
-                writes.push((*slot, front(source).beats));
+            if let DramState::Waiting(transfer) = front(source).dram {
+                writes.push((*slot, transfer));
             }
         }
         self.schedule(cycles, Event::Part(at));
-        for (index, beats) in writes {
-            self.start_dram(At { index, ..at }, beats, (beats * BEAT_BYTES) as f64);
+        for (index, transfer) in writes {
+            self.start_dram(At { index, ..at }, transfer);
         }
         true
     }
@@ -860,7 +854,7 @@ impl<'a> Engine<'a> {
             .copies
             .get(&pc)
             .ok_or("microcode copy without data")?;
-        let cycles = costs.dram_latency + raw.len() as f64 / costs.idma_bytes;
+        let cycles = costs.idma_latency + raw.len() as f64 / costs.idma_bytes;
         dispatcher.idma_active = true;
         dispatcher.idma_busy += cycles;
         self.schedule(
@@ -1031,10 +1025,11 @@ mod tests {
 
     #[test]
     fn cores_share_the_dram_rate() {
-        let one = core_time(vec![vec![copy(10_000, 10_000)]]);
-        let many = core_time(vec![vec![copy(10_000, 10_000)]; 16]);
-        let shared = 16.0 * 320_000.0 / Costs::AX8860P.dram_bytes;
-        assert!((10_000.0..10_500.0).contains(&one), "{one}");
+        let one = core_time(vec![vec![copy(12_800, 12_800)]]);
+        let many = core_time(vec![vec![copy(12_800, 12_800)]; 16]);
+        let costs = Costs::AX8860P;
+        let shared = costs.idma_latency + 16.0 * 409_600.0 / costs.dram_bytes;
+        assert!((15_300.0..15_800.0).contains(&one), "{one}");
         assert!((shared..shared + 500.0).contains(&many), "{many}");
     }
 
