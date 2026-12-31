@@ -1,6 +1,6 @@
 //! Event-driven run of all cores of one kernel.
 
-use super::cost::Costs;
+use super::cost::{Costs, BEAT_BYTES};
 use super::dram::{Dram, DramTransfer};
 use super::stream::{check_sync, Action, Gprs, Local, Ocm, Stream};
 use super::unit::{
@@ -63,6 +63,9 @@ enum Event {
     /// The active job of a lane finished its current part.
     Part(At),
     DramStart(At, DramTransfer),
+    /// SDMA gives a store to the buffer of the DRAM. The unit does not wait for the DRAM.
+    StoreStart(At, DramTransfer),
+    StoreDone(At),
     DramDone(u64),
 }
 
@@ -275,7 +278,7 @@ struct Engine<'a> {
     /// Sync registers that all cores share.
     shared_sync: HashMap<u16, u16>,
     shared_sync_changed: bool,
-    dram: Dram<At>,
+    dram: Dram<Option<At>>,
     /// A `DramDone` event is valid only if it has the current generation.
     dram_generation: u64,
 }
@@ -396,14 +399,24 @@ impl<'a> Engine<'a> {
                     self.settle(at.core)?;
                 }
                 Event::DramStart(at, transfer) => {
-                    self.dram.add(self.now, at, &transfer);
+                    self.dram.add(self.now, Some(at), &transfer);
                     self.schedule_dram();
+                }
+                Event::StoreStart(at, transfer) => {
+                    self.dram.add(self.now, None, &transfer);
+                    self.schedule_dram();
+                    let cycles = transfer.bytes / BEAT_BYTES as f64;
+                    self.schedule(cycles, Event::StoreDone(at));
+                }
+                Event::StoreDone(at) => {
+                    self.end_dram(at)?;
+                    self.settle(at.core)?;
                 }
                 Event::DramDone(generation) => {
                     if generation != self.dram_generation {
                         continue;
                     }
-                    for at in self.dram.take_done(self.now) {
+                    for at in self.dram.take_done(self.now).into_iter().flatten() {
                         self.end_dram(at)?;
                         self.settle(at.core)?;
                     }
@@ -416,7 +429,7 @@ impl<'a> Engine<'a> {
 
     fn schedule_dram(&mut self) {
         self.dram_generation += 1;
-        if let Some(time) = self.dram.next_done() {
+        if let Some(time) = self.dram.next_change() {
             let generation = self.dram_generation;
             self.schedule((time - self.now).max(0.0), Event::DramDone(generation));
         }
@@ -644,7 +657,13 @@ impl<'a> Engine<'a> {
     fn start_dram(&mut self, at: At, transfer: DramTransfer) {
         let last = self.unit(at).slots[at.index].transfers.back_mut();
         last.expect("transfer exists").dram = DramState::Active;
-        self.schedule(self.costs.dram_latency, Event::DramStart(at, transfer));
+        let writes = self.unit(at).slots[at.index].port == Port::WriteSystem;
+        let event = if writes && transfer.bytes <= self.costs.store_buffer {
+            Event::StoreStart(at, transfer)
+        } else {
+            Event::DramStart(at, transfer)
+        };
+        self.schedule(self.costs.dram_latency, event);
     }
 
     fn end_dram(&mut self, at: At) -> Result<(), String> {

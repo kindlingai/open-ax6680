@@ -7,6 +7,6 @@ mod engine;
 mod stream;
 pub(crate) mod unit;
 
-pub use cost::Costs;
+pub use cost::{Costs, Launch};
 pub use engine::{simulate, Report};
 pub use unit::UnitKind;

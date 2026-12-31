@@ -1,14 +1,18 @@
 use ax_client::protocol::DEFAULT_ADDRESS;
-use ax_sim::timing::{simulate, Costs, Report};
+use ax_sim::timing::{simulate, Costs, Launch, Report};
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: ax-sim [--set <cost>=<value>]... [--host-ms <ms>] <kernel.axmodel>...
+const USAGE: &str =
+    "usage: ax-sim [--launch <how>] [--set <cost>=<value>]... [--host-ms <ms>] <kernel.axmodel>...
        ax-sim serve [<address>:<port>]
 
 Predicts the time of each kernel. With --host-ms, the kernels are one pass of a model and
 the last lines give the wall time of a pass with that much host work.
+  --launch   how the program starts a kernel: engine or interpreter for synchronous runs through
+             these libraries, or queue for tasks that wait in the queue of the interpreter. The
+             default is interpreter.
   --set      replace a cost of the timing model, in cycles of 1 ns
 
 serve runs kernels on the CPU for programs that use the ax-client library in place of
@@ -41,6 +45,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .split_once('=')
                     .ok_or("--set needs <cost>=<value>")?;
                 out.costs.set(name, parse_number(number)?)?;
+            }
+            "--launch" => {
+                let launch = match value()?.as_str() {
+                    "engine" => Launch::Engine,
+                    "interpreter" => Launch::Interpreter,
+                    "queue" => Launch::Queue,
+                    other => return Err(format!("unknown launch: {other}")),
+                };
+                out.costs = out.costs.with_launch(launch);
             }
             "--host-ms" => out.host_ms = Some(parse_number(&value()?)?),
             option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
