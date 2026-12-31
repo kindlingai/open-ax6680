@@ -6,6 +6,7 @@ use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -52,6 +53,8 @@ pub struct Command {
     /// Inputs and outputs of other chips.
     pub remote: Vec<ChipAddress>,
     pub flags: Vec<Flag>,
+    /// Cores that run the command, from core 0. The other cores wait for them.
+    pub cores: u32,
 }
 
 /// The commands of a kernel, in the order in which they run. The host writes the tensor `command`:
@@ -67,6 +70,10 @@ pub struct Commands {
     pub chip: Option<u8>,
     /// NeuLink channels that the commands use, from channel 0.
     pub channels: u8,
+    /// The first of two elements with the address of the next command, in the form of a table
+    /// address. The kernel copies that command to `command` when this one is complete. A next
+    /// command with only zeros makes the kernel wait for the host. Only with `command_chain=1`.
+    pub next: Option<u32>,
 }
 
 /// A command before the compiler knows its kernel.
@@ -110,7 +117,7 @@ impl Bound {
 impl Commands {
     /// Gives the elements to the commands. The kernel tests one element for each group, and the
     /// elements of the commands only in the groups that the host selects.
-    fn new(headers: Vec<(String, Header)>, group: u32, chip: Option<u8>) -> Self {
+    fn new(headers: Vec<(String, Header)>, group: u32, chain: bool, chip: Option<u8>) -> Self {
         let count = headers.len() as u32;
         let groups = match count.div_ceil(group) {
             1 => 0,
@@ -118,7 +125,9 @@ impl Commands {
         };
         let first = FIRST_WORDS + groups;
         // An address starts at an even element.
-        let tables = (first + count).next_multiple_of(2);
+        let free = (first + count).next_multiple_of(2);
+        let next = chain.then_some(free);
+        let tables = free + 2 * u32::from(chain);
         let mut words = tables + 2 * count;
         let mut commands = Vec::new();
         let mut channels = 0;
@@ -147,6 +156,7 @@ impl Commands {
                 outputs: header.outputs,
                 remote: header.remote,
                 flags,
+                cores: header.cores.unwrap_or(1),
             });
         }
         Self {
@@ -154,6 +164,7 @@ impl Commands {
             commands,
             chip,
             channels,
+            next,
         }
     }
 }
@@ -230,7 +241,8 @@ impl Machine<'_> {
             .and_then(|()| self.check_definitions())
             .and_then(|()| match self.cores() {
                 own if own == cores => Ok(()),
-                own => Err(format!("cores = {own}, but the other kernels have {cores}")),
+                1 if self.channels.chip.is_none() => Ok(()),
+                own => Err(format!("cores = {own}, but the block has {cores}")),
             });
 
         self.bound = None;
@@ -269,7 +281,8 @@ impl Machine<'_> {
             );
         }
         let count = selected.len() as u32;
-        let group = self.commands_in_group(count)?;
+        let group = self.block_param("command_group", root_ceil(count), 1..=count)?;
+        let chain = self.block_param("command_chain", 0, 0..=1)? > 0;
         let commands = match self.commands {
             Some(commands) => commands.clone(),
             None => {
@@ -277,10 +290,13 @@ impl Machine<'_> {
                 for one in &selected {
                     headers.push((one.name.clone(), self.run_selected(one, None)?));
                 }
-                Commands::new(headers, group, self.channels.chip)
+                Commands::new(headers, group, chain, self.channels.chip)
             }
         };
         self.define("command_words", Value::Int(commands.words.into()), 0)?;
+        // Element 0 is the start, so it is never the address of the next command.
+        let next = commands.next.unwrap_or(0);
+        self.define("command_next", Value::Int(next.into()), 0)?;
         self.fixed_block(START)?;
         self.header.channels = commands.channels;
         if self.module.is_some() {
@@ -348,25 +364,28 @@ impl Machine<'_> {
                 arguments: command.inputs.len() + command.outputs.len(),
                 remote: command.remote.clone(),
             };
-            machine.run_selected(selected, Some(bound))?;
+            if machine.core < command.cores {
+                machine.run_selected(selected, Some(bound))?;
+            }
             machine.channels.end_command(&positions, command.table)
         })
     }
 
-    /// Commands in a group. The default gives the smallest number of tests for one command.
-    fn commands_in_group(&mut self, count: u32) -> Result<u32> {
+    /// A parameter of the block. The default of `command_group` gives the smallest number of
+    /// tests for one command.
+    fn block_param(&mut self, name: &str, value: u32, all: RangeInclusive<u32>) -> Result<u32> {
         let int = |value: u32| {
             Box::new(Expr {
                 kind: ExprKind::Int(value.into()),
             })
         };
         let domain = Domain::Range {
-            least: int(1),
-            most: int(count),
+            least: int(*all.start()),
+            most: int(*all.end()),
             step: None,
         };
-        self.param("command_group", &int(root_ceil(count)), &domain)?;
-        let group = self.find("command_group").cloned();
-        group.ok_or("no value has the name command_group")?.size()
+        self.param(name, &int(value), &domain)?;
+        let given = self.find(name).cloned();
+        given.ok_or(format!("no value has the name {name}"))?.size()
     }
 }

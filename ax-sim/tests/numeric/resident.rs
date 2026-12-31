@@ -162,7 +162,7 @@ fn incorrect_blocks_give_the_reason() {
         ("resident {", "if 1 {", "run must be in a resident block"),
         ("run second", "run first", "the name first is in use"),
         ("groups = 3", "groups = 3, width = 1", "no parameter width"),
-        ("n_cores = 4", "n_cores = 1", "command first: cores = 1"),
+        ("cores 4\nres", "cores 1\nres", "command first: cores = 4"),
         (
             "resident {",
             "input x s32[8]\nresident {",
@@ -189,4 +189,59 @@ fn incorrect_blocks_give_the_reason() {
         Source::parse(RESIDENT).is_err(),
         "a kernel without its files"
     );
+}
+
+#[test]
+fn the_kernel_starts_the_next_command() {
+    const VALUES: usize = 4 * 64;
+    const COMMANDS: usize = 5;
+    // The first kernel runs on one core, and the second one on four.
+    let source = RESIDENT.replace("n_cores = 4", "n_cores = 1");
+    let source = parse(&source).expect("a source");
+    let commands = source.commands(&["command_chain=1"]).expect("commands");
+    let module = source.module(&["command_chain=1"]).expect("a module");
+    let cores: Vec<_> = commands.commands.iter().map(|c| c.cores).collect();
+    assert_eq!(cores, [1, 4]);
+    let next = commands.next.expect("the address of the next command") as usize;
+    let mut simulator = Simulator::new(&module);
+    let bytes = 4 * u64::from(commands.words);
+    let records: Vec<u64> = (0..COMMANDS).map(|_| simulator.alloc(bytes)).collect();
+    let data: Vec<f32> = (0..VALUES).map(|i| i as f32 / 4.0).collect();
+    let rows: Vec<u64> = (0..=COMMANDS)
+        .map(|_| simulator.alloc(2 * VALUES as u64))
+        .collect();
+    simulator.write(rows[0], &bf16(&data));
+
+    // Each command doubles the output of the command before it.
+    let mut all = Vec::new();
+    for at in 0..COMMANDS {
+        let command = &commands.commands[at % 2];
+        let mut table = vec![0u64; command.rows as usize];
+        table[0] = rows[at] / ADDRESS_UNIT;
+        table[command.inputs.len()] = rows[at + 1] / ADDRESS_UNIT;
+        let place = simulator.alloc((8 * table.len()) as u64);
+        let table: Vec<u8> = table.iter().flat_map(|row| row.to_le_bytes()).collect();
+        simulator.write(place, &table);
+        let mut words = vec![0u32; commands.words as usize];
+        // The last command stops the kernel.
+        (words[0], words[1], words[2]) = (1, u32::from(at + 1 < COMMANDS), at as u32);
+        for &word in &command.select {
+            words[word as usize] = 1;
+        }
+        words[command.flags[0].word as usize] = 1;
+        let after = records[(at + 1) % COMMANDS] / ADDRESS_UNIT;
+        for (first, address) in [(command.table, place / ADDRESS_UNIT), (next as u32, after)] {
+            words[first as usize] = address as u32;
+            words[first as usize + 1] = (address >> 32) as u32;
+        }
+        let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        simulator.write(records[at], &words);
+        all.push(words);
+    }
+    simulator.set("command", &all[0]);
+
+    simulator.run();
+    let factor = f32::from(1u8 << COMMANDS);
+    let want: Vec<f32> = data.iter().map(|v| factor * v).collect();
+    assert_eq!(simulator.read(rows[COMMANDS], 2 * VALUES), bf16(&want));
 }

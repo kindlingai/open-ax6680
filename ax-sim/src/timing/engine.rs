@@ -8,7 +8,7 @@ use super::unit::{
     LANES, LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
 };
 use ax_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
-use ax_tinyc::isa::{Decoded, EuId, Inst, SyncOp};
+use ax_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use ax_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -27,6 +27,9 @@ pub struct Report {
     pub dram_bytes: f64,
     pub dram_busy: f64,
 }
+
+/// The compiler keeps 0 in this register, so a branch on it always occurs.
+const ZERO_GPR: u8 = 63;
 
 /// Instructions of one dispatcher program and the microcode that it copies to OCM.
 #[derive(Clone, Debug, Default)]
@@ -804,10 +807,14 @@ impl<'a> Engine<'a> {
                 gpr_y,
                 imm,
             } => {
-                dispatcher
-                    .gprs
-                    .add(kind, gpr_x, gpr_y, imm)
-                    .map_err(|e| error(pc, e))?;
+                // Only loops use the other types, for counts that the model does not need.
+                if kind == AddType::SetGprAndImm as u8 {
+                    let gprs = &mut dispatcher.gprs;
+                    gprs.add(kind, gpr_x, gpr_y, imm)
+                        .map_err(|e| error(pc, e))?;
+                } else {
+                    dispatcher.gprs.set(gpr_x, None);
+                }
             }
             Decoded::Mv {
                 eu,
@@ -821,6 +828,19 @@ impl<'a> Engine<'a> {
                     dispatcher.regs.insert((eu as usize, addr + i), value);
                 }
             }
+            // The model has no data. It runs all optional parts, and it runs each loop one time.
+            Decoded::Ldm {
+                gpr_start,
+                count_m1,
+                wr_start_en: false,
+                ..
+            } => {
+                for index in gpr_start..=gpr_start + count_m1 {
+                    dispatcher.gprs.set(index, None);
+                }
+            }
+            Decoded::BranchZ { gpr: ZERO_GPR, imm } => dispatcher.pc = pc + imm as usize,
+            Decoded::BranchZ { .. } | Decoded::Jump { inc_dec: false, .. } => {}
             Decoded::Ldi { eu: 0, addr, .. } => {
                 if addr == 0 {
                     self.start_idma(core, program, pc)
