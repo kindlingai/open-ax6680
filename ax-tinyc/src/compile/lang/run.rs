@@ -79,6 +79,15 @@ fn include(
     Ok(())
 }
 
+/// The files that the compiler adds.
+fn fixed_files() -> Result<Files> {
+    let mut files = Files::new();
+    for (name, text) in FILES {
+        files.insert(name.into(), parse(text, false)?.1);
+    }
+    Ok(files)
+}
+
 /// Declarations that do not depend on the core.
 #[derive(Default)]
 pub(super) struct Header {
@@ -114,14 +123,45 @@ impl Source {
     /// Parse a kernel. `read` gives the text of each file that the kernel includes or runs.
     pub fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
         let (name, statements) = parse(source, true)?;
-        let mut files = Files::new();
-        for (name, text) in FILES {
-            files.insert(name.into(), parse(text, false)?.1);
-        }
+        let mut files = fixed_files()?;
         include(&mut files, &statements, read)?;
         Ok(Self {
             name,
             statements,
+            files,
+        })
+    }
+
+    /// A kernel with a `resident` block that runs `kernels` in this order. No kernel uses other
+    /// files. The command of kernel `i` has the name `k<i>`.
+    pub fn resident(name: &str, kernels: &[&Self]) -> Result<Self> {
+        let mut files = fixed_files()?;
+        let mut cores = 1;
+        let mut commands = Vec::new();
+        for (i, kernel) in kernels.iter().enumerate() {
+            let name = format!("k{i}");
+            if kernel.files.len() > FILES.len() {
+                return Err(format!("{name} uses other files"));
+            }
+            cores = cores.max(kernel.header(&[])?.cores.unwrap_or(1));
+            files.insert(name.clone(), kernel.statements.clone());
+            commands.push(StmtKind::Command {
+                name: name.clone(),
+                file: name,
+                definitions: Vec::new(),
+            });
+        }
+        let statement = |kind| Stmt { line: 0, kind };
+        let cores = Expr {
+            kind: ExprKind::Int(cores.into()),
+        };
+        let block = commands.into_iter().map(statement).collect();
+        Ok(Self {
+            name: name.into(),
+            statements: vec![
+                statement(StmtKind::Cores(cores)),
+                statement(StmtKind::Resident(block)),
+            ],
             files,
         })
     }
