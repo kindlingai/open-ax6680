@@ -19,8 +19,9 @@ use ax_tinyc::regs::{conv_core, dispatcher, sdma_core, unit};
 use std::collections::{HashMap, VecDeque};
 
 const OCM_BYTES: usize = 0x70_0000;
-/// A kernel must not use the contents of OCM from before its start.
-const OCM_POISON: u8 = 0xa5;
+/// A kernel must not use the contents of OCM from before its start. This byte makes NaN in all
+/// float types, so a product with 0 does not hide it.
+const OCM_POISON: u8 = 0xff;
 const GPRS: usize = 64;
 /// The first shared sync register of a kernel. The value on a device is not known. It is not 0
 /// here, so a kernel that does not use the base from the runtime does not work.
