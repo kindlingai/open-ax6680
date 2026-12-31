@@ -15,9 +15,31 @@ cargo build --release
 
 ## Usage
 ```sh
-ax-tinyc <in.axmodel> <out.axmodel> <nf4-fp8|nf4-bf16>
+ax-tinyc build kernel.axk kernel.axmodel -D batch=8   # compile a kernel
+ax-tinyc params kernel.axk                            # list its parameters
+ax-sim kernel.axmodel                                 # predict its time
 ax-bench <model.axmodel> --iters 200 --warmup 20
 ```
+
+## Example Kernels
+Kernels are written in `.axk` files. The examples are in [`ax-bench/kernels/`](ax-bench/kernels/):
+
+| Kernel | Shows |
+|---|---|
+| [`silu_gate_nvfp4.axk`](ax-bench/kernels/silu_gate_nvfp4.axk) | The shortest complete kernel: load, product, activation, store |
+| [`matmul_nvfp4.axk`](ax-bench/kernels/matmul_nvfp4.axk) | A product with FP4 weights on 1 or 4 cores. [`matmul.axk`](ax-bench/kernels/matmul.axk) has its loops |
+| [`experts_nvfp4.axk`](ax-bench/kernels/experts_nvfp4.axk) | Gated experts that run on different cores, and the sum of their results |
+| [`echo.axk`](ax-bench/kernels/echo.axk) | A kernel that stays on the device and waits for the host |
+| [`all_reduce_exchange.axk`](ax-bench/kernels/all_reduce_exchange.axk) | A sum over several chips |
+| [`matmul_all_reduce.axk`](ax-bench/kernels/matmul_all_reduce.axk) | A product and a sum over several chips in one launch |
+| [`resident_matmul_all_reduce.axk`](ax-bench/kernels/resident_matmul_all_reduce.axk) | A `resident` block that keeps other kernels on the chips as commands |
+
+```sh
+ax-tinyc build ax-bench/kernels/matmul_nvfp4.axk matmul.axmodel -D n_cores=4 -D batch=8
+ax-sim matmul.axmodel
+```
+
+A kernel for several chips needs the addresses of the other chips. Build it to an `.asm` file, and give the addresses to `ax-tinyc asm`.
 
 ## Neutron v7 Dispatcher ISA (64-bit LE words)
 Opcodes (`bits[7:0]`):
