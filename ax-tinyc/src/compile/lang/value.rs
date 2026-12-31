@@ -159,6 +159,7 @@ impl Slice {
     pub fn after(&self, start: &Slice) -> Result<Place, String> {
         let rows_of = match self.place {
             Place::Dram(argument) => RowsOf::Dram(argument),
+            Place::Constant(index) => RowsOf::Constant(index),
             Place::At(tensor, pointer_at) => RowsOf::At(tensor, pointer_at),
             _ => return Err("a start can add only to data in DRAM".into()),
         };

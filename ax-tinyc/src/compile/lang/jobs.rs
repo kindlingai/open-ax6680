@@ -260,13 +260,16 @@ impl Machine<'_> {
         let argument = match from.whole().place {
             Place::Dram(argument) | Place::From(RowsOf::Dram(argument), ..) => Some(argument),
             Place::At(..) | Place::From(RowsOf::At(..), ..) => None,
-            Place::Constant(_) if matches!(from.place, Place::Selected(_)) => None,
-            Place::From(RowsOf::Constant(_), ..) => return Err("a constant has no start".into()),
+            Place::From(RowsOf::Constant(_), ..) => None,
+            Place::Constant(index)
+                if from.place != Place::Constant(index)
+                    || (from.element, from.shape()) != self.constant_type(index)
+                    || target.is_some()
+                    || keep =>
+            {
+                None
+            }
             Place::Constant(index) => {
-                let whole = self.constant_type(index);
-                if (from.element, from.shape()) != whole || target.is_some() || keep {
-                    return Err("a constant needs a load of its own, such as t = load table".into());
-                }
                 let constant = self.constant(index).clone();
                 let pointer = Some(module.pointer(PARAMS)?);
                 let loaded =
@@ -286,10 +289,13 @@ impl Machine<'_> {
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
         // Another core can write the data at a loaded address.
-        let loaded = argument.is_none() && !matches!(from.whole().place, Place::Constant(_));
+        let loaded = matches!(
+            from.whole().place,
+            Place::At(..) | Place::From(RowsOf::At(..), ..)
+        );
         let after = self.exchanged.filter(|_| is_output || loaded);
         let to = self.target(target, from.element, &from.shape(), keep)?;
-        let (source, view) = copy_views(from, &to)?;
+        let (mut source, view) = copy_views(from, &to)?;
         let to_view = write(&to, view)?;
         let job = if let Place::Selected(selection) = from.place {
             Job::Gather {
@@ -298,10 +304,11 @@ impl Machine<'_> {
                 to: to_view,
             }
         } else {
-            let (address, loaded) = self.dram_address(from)?;
+            let (address, offset, first) = self.dram_address(from)?;
+            source.address += first;
             Job::Load {
                 from: address,
-                offset: Some(loaded),
+                offset,
                 after,
                 source,
                 to: to_view,
@@ -332,11 +339,11 @@ impl Machine<'_> {
             let rows = self.selected_rows(&target, selection)?;
             Job::Scatter { from, rows }
         } else {
-            let (address, loaded) = self.dram_address(&target)?;
+            let (address, offset, _) = self.dram_address(&target)?;
             Job::Store {
                 from,
                 to: address,
-                offset: Some(loaded),
+                offset,
                 target: view,
             }
         };
@@ -346,22 +353,8 @@ impl Machine<'_> {
     }
 
     fn selected_rows(&mut self, slice: &Slice, selection: Selection) -> Result<SelectedRows> {
-        let whole = slice.whole();
-        let (mut first, row_bytes, stride) = slice.selected_row()?;
-        let (base, offset) = if let Place::Constant(index) = whole.place {
-            let module = self.module.ok_or("a load must be in a segment")?;
-            first += self.constant(index).start;
-            let address = DramAddress {
-                pointer_at: module.pointer(PARAMS)? * POINTER_BYTES,
-                offset_at: None,
-                start: None,
-                crc: 0,
-            };
-            (address, None)
-        } else {
-            let (address, offset) = self.dram_address(&whole)?;
-            (address, Some(offset))
-        };
+        let (row, row_bytes, stride) = slice.selected_row()?;
+        let (base, offset, first) = self.dram_address(&slice.whole())?;
         let order = View {
             address: selection.order_at,
             line_bytes: selection.count * S32.bits() / 8,
@@ -374,27 +367,28 @@ impl Machine<'_> {
             },
             base,
             offset,
-            first,
+            first: first + row,
             row_bytes,
             stride,
             total: selection.total,
         })
     }
 
-    /// The address of data in DRAM. Also returns the tensor that the address depends on.
-    fn dram_address(&mut self, slice: &Slice) -> Result<(DramAddress, TensorId)> {
+    /// The address of a tensor in DRAM, the tensor that the address depends on, and the number of
+    /// bytes from the address to the data.
+    fn dram_address(&mut self, slice: &Slice) -> Result<(DramAddress, Option<TensorId>, u32)> {
         match slice.place {
             Place::From(rows_of, start, start_at) => {
-                let (address, tensor) = self.dram_address(&Slice {
+                let (address, tensor, first) = self.dram_address(&Slice {
                     place: rows_of.place(),
                     ..slice.clone()
                 })?;
                 let start = Some((start, start_at));
-                Ok((DramAddress { start, ..address }, tensor))
+                Ok((DramAddress { start, ..address }, tensor, first))
             }
             Place::Dram(argument) => {
                 let placed = self.placed(argument)?;
-                Ok((placed.address(), placed.offset.id))
+                Ok((placed.address(), Some(placed.offset.id), 0))
             }
             Place::At(tensor, pointer_at) => {
                 let address = DramAddress {
@@ -403,7 +397,17 @@ impl Machine<'_> {
                     start: None,
                     crc: 0,
                 };
-                Ok((address, tensor))
+                Ok((address, Some(tensor), 0))
+            }
+            Place::Constant(index) => {
+                let module = self.module.ok_or("a load must be in a segment")?;
+                let address = DramAddress {
+                    pointer_at: module.pointer(PARAMS)? * POINTER_BYTES,
+                    offset_at: None,
+                    start: None,
+                    crc: 0,
+                };
+                Ok((address, None, self.constant(index).start))
             }
             _ => Err("the data is not in DRAM".into()),
         }

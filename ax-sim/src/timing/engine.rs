@@ -271,6 +271,10 @@ struct Dispatcher {
     idma_active: bool,
     idma_busy: f64,
     units: Vec<Option<Unit>>,
+    /// Completed passes of the current segment with `until`.
+    passes: u32,
+    /// The program is on its way back to the start of the segment.
+    goes_back: bool,
 }
 
 struct Core {
@@ -351,6 +355,8 @@ impl<'a> Engine<'a> {
                     idma_active: false,
                     idma_busy: 0.0,
                     units: (0..UNITS).map(|_| None).collect(),
+                    passes: 0,
+                    goes_back: false,
                 });
                 engine.schedule(0.0, Event::Dispatcher { core, program });
             }
@@ -892,7 +898,7 @@ impl<'a> Engine<'a> {
                     dispatcher.regs.insert((eu as usize, addr + i), value);
                 }
             }
-            // The model has no data. It runs all optional parts, and it runs each loop one time.
+            // The model has no data. It runs all optional parts, and each `repeat` one time.
             Decoded::Ldm {
                 gpr_start,
                 count_m1,
@@ -904,7 +910,29 @@ impl<'a> Engine<'a> {
                 }
             }
             Decoded::BranchZ { gpr: ZERO_GPR, imm } => dispatcher.pc = pc + imm as usize,
-            Decoded::BranchZ { .. } | Decoded::Jump { inc_dec: false, .. } => {}
+            Decoded::BranchZ { imm, .. } => {
+                let target = pc + imm as usize;
+                if runs_again(&dispatcher.source.insts, target) {
+                    dispatcher.passes += 1;
+                    dispatcher.goes_back = f64::from(dispatcher.passes) < self.costs.until_passes;
+                    if dispatcher.goes_back {
+                        dispatcher.pc = target;
+                    } else {
+                        dispatcher.passes = 0;
+                    }
+                }
+            }
+            Decoded::Jump {
+                inc_dec: false,
+                imm,
+                ..
+            } => {
+                if std::mem::take(&mut dispatcher.goes_back) {
+                    let target = pc.checked_sub(imm as usize);
+                    dispatcher.pc =
+                        target.ok_or_else(|| error(pc, "a jump goes out of the program".into()))?;
+                }
+            }
             Decoded::Ldi { eu: 0, addr, .. } => {
                 if addr == 0 {
                     self.start_idma(core, program, pc)
@@ -975,6 +1003,25 @@ impl<'a> Engine<'a> {
         }
         report
     }
+}
+
+/// Whether the instructions at `target` start a segment with `until` again: they set the sync
+/// registers, and then they go back.
+fn runs_again(insts: &[Decoded], target: usize) -> bool {
+    let is_reset = |inst: &&Decoded| match inst {
+        Decoded::Sync(op) => !op.wait,
+        Decoded::Wait { .. } => true,
+        _ => false,
+    };
+    let mut rest = insts.iter().skip(target).skip_while(is_reset);
+    let next = (rest.next(), rest.next());
+    matches!(
+        next,
+        (
+            Some(Decoded::Barrier),
+            Some(Decoded::Jump { inc_dec: false, .. })
+        )
+    )
 }
 
 fn place(at: At, error: String) -> String {

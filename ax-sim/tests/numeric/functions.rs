@@ -452,3 +452,62 @@ segment {
         }
     }
 }
+
+/// Each row of a constant has the starts of a pass, the start of the next row, and a flag that is
+/// not 0 after the last pass.
+#[test]
+fn a_segment_goes_through_a_table() {
+    const PASSES: usize = 5;
+    const SOURCE: &str = "kernel k
+input x fp32[20, 64]
+output y fp32[20, 64]
+include \"table\"
+segment {
+    keep buffer pass s32[8]
+    pass[:] = load steps[0, :]
+}
+segment until pass[3] {
+    let from = fp32[4, 64] at x + pass[0]
+    let to = fp32[4, 64] at y + pass[1]
+    let next = s32[8] at steps + pass[2]
+    one = load ones
+    a = load from
+    buffer b fp32[4, 64]
+    b[:] = teng.add(a, one)
+    to[:] = store b on sdma[0]
+    pass[:] = load next on sdma[1]
+}";
+    let row = |pass: usize| {
+        let from = pass % PASSES * 1024;
+        let to = (PASSES - 1 - pass % PASSES) * 1024;
+        let last = usize::from(pass == PASSES);
+        format!("{from}, {to}, {}, {last}, 0, 0, 0, 0", (pass + 1) * 32)
+    };
+    let rows: Vec<_> = (0..=PASSES).map(row).collect();
+    let table = format!(
+        "const ones = teng.fp32(1.0)\nconst words = sdma.words({})\nlet steps = s32[6, 8] of words",
+        rows.join(", ")
+    );
+    let read = |_: &str| Ok(table.clone());
+    let module = Source::with_files(SOURCE, &read).and_then(|source| source.module(&[]));
+    let module = module.expect("a module");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+    let time = |passes: f64| {
+        let mut costs = Costs::AX8860P;
+        costs.set("until_passes", passes).expect("a cost");
+        simulate(&axmodel, &costs).expect("a time").total
+    };
+    let pass = time(2.0) - time(1.0);
+    assert!(pass > 0.0 && ((time(5.0) - time(1.0)) / pass - 4.0).abs() < 0.1);
+
+    let mut simulator = Simulator::new(&module);
+    let x: Vec<f32> = (0..20 * 64).map(|i| i as f32).collect();
+    let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    simulator.set("x", &bytes);
+    simulator.run();
+    let y = simulator.fp32("y");
+    for (from, to) in x.chunks(256).zip(y.rchunks(256)) {
+        let expected: Vec<f32> = from.iter().map(|v| v + 1.0).collect();
+        assert_eq!(to, expected);
+    }
+}

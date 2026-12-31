@@ -65,10 +65,12 @@ impl Gprs {
     }
 
     pub fn add(&mut self, kind: u8, x: u8, y: u8, imm: u32) -> Result<(), String> {
+        const SET_IMM: u8 = AddType::SetImm as u8;
         const SET_GPR_AND_IMM: u8 = AddType::SetGprAndImm as u8;
         const ADD_GPR: u8 = AddType::AddGpr as u8;
         let constant_part = |index: u8| self.constant_parts[index as usize];
         let (value, constant) = match kind {
+            SET_IMM => (Some(imm), imm),
             SET_GPR_AND_IMM => (
                 self.get(y).map(|v| v.wrapping_add(imm)),
                 constant_part(y).wrapping_add(imm),
