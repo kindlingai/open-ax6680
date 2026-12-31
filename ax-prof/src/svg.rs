@@ -172,16 +172,16 @@ pub fn render_timeline_svg(samples: &[TaskSample], title: &str) -> String {
                     track_y - 10.0
                 );
             } else if gap_ms >= 1.0 {
-                let _ = writeln!(out, "  <title>idle gap {gap_ms:.2} ms</title>");
+                let _ = writeln!(
+                    out,
+                    "  <title>idle gap {gap_ms:.2} ms</title>"
+                );
             }
         }
 
         let x = x_of_ms(start_ms);
         let w = (x_of_ms(end_ms) - x).max(1.0);
-        let color = color_map
-            .get(s.model_name.as_str())
-            .copied()
-            .unwrap_or("#38bdf8");
+        let color = color_map.get(s.model_name.as_str()).copied().unwrap_or("#38bdf8");
         let _ = writeln!(
             out,
             "  <g><title>{}: start={start_ms:.3} ms, dur={dur_ms:.3} ms, wait={} us, gap={:.1} us</title><rect x=\"{x:.2}\" y=\"{bar_y:.1}\" width=\"{w:.2}\" height=\"{bar_h:.1}\" rx=\"3\" fill=\"{color}\" stroke=\"#0f172a\" stroke-width=\"0.75\"/></g>",
