@@ -119,6 +119,8 @@ pub struct Job {
     pub latency: f64,
     /// CONV loads weights and computes at the same time, on different lanes.
     pub lane: usize,
+    /// The rows that the job loads from DRAM with a list. `ports` does not have their stream.
+    pub selected: Option<DramTransfer>,
 }
 
 pub const LANES: usize = 2;
@@ -144,16 +146,29 @@ fn sdma_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
     if let Some(select) = Select::from_flags(flags) {
         let system = regs.count(sdma_core::DRAM_BEATS_M1)?;
         let ocm = regs.count(sdma_core::OCM_BEATS_M1)?;
-        let (ports, data) = match select {
-            Select::Gather => (vec![(1, ocm), (3, system)], system),
-            Select::Scatter => (vec![(0, system), (1, ocm)], ocm),
+        let rows = regs.count(sdma_core::LINES_M1)?;
+        let (ports, data, latency, selected) = match select {
+            Select::Gather => {
+                let bytes = system * BEAT_BYTES;
+                let transfer = DramTransfer {
+                    bytes: bytes as f64,
+                    time: costs.dram_time(rows, bytes.div_ceil(rows)),
+                    channels: Channels::EVEN,
+                };
+                let ports = vec![(1, ocm), (3, system)];
+                (ports, system, costs.unit, Some(transfer))
+            }
+            Select::Scatter => {
+                let ports = vec![(0, system), (1, ocm)];
+                (ports, ocm, costs.unit + costs.dram_latency, None)
+            }
         };
-        let rows = regs.count(sdma_core::LINES_M1)? as f64;
         return Ok(Job {
             ports,
-            cycles: (data as f64).max(rows * costs.selected_row),
-            latency: costs.unit + costs.dram_latency,
+            cycles: (data as f64).max(rows as f64 * costs.selected_row),
+            latency,
             lane: LANE_COMPUTE,
+            selected,
         });
     }
     let mut ports = Vec::new();
@@ -178,6 +193,7 @@ fn sdma_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
         cycles: cycles as f64,
         latency: costs.unit,
         lane: LANE_COMPUTE,
+        selected: None,
     })
 }
 
@@ -201,6 +217,7 @@ fn conv_job(value: u32, regs: &Regs, costs: &Costs) -> Result<Job, String> {
                 cycles,
                 latency: costs.unit,
                 lane: LANE_LOAD,
+                selected: None,
             })
         }
         START_COMPUTE => {
@@ -219,6 +236,7 @@ fn conv_job(value: u32, regs: &Regs, costs: &Costs) -> Result<Job, String> {
                 cycles: cycles as f64,
                 latency: costs.conv_latency,
                 lane: LANE_COMPUTE,
+                selected: None,
             })
         }
         _ => Err(format!("CONV start value {value} is not supported")),
@@ -248,6 +266,7 @@ fn teng_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
         cycles: cycles as f64,
         latency: costs.unit,
         lane: LANE_COMPUTE,
+        selected: None,
     })
 }
 
@@ -259,5 +278,6 @@ fn dau_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
         cycles: input.max(output) as f64,
         latency: costs.unit,
         lane: LANE_COMPUTE,
+        selected: None,
     })
 }
