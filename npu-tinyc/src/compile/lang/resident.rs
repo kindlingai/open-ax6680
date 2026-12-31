@@ -5,6 +5,7 @@ use super::parse::{Domain, Expr, ExprKind, Item, Stmt};
 use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
+use crate::compile::kernel::PROGRAM_BYTES;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
@@ -288,7 +289,10 @@ impl Machine<'_> {
             None => {
                 let mut headers = Vec::new();
                 for one in &selected {
-                    headers.push((one.name.clone(), self.run_selected(one, None)?));
+                    let header = self.run_selected(one, None)?;
+                    let bytes = header.program_bytes.unwrap_or(PROGRAM_BYTES);
+                    self.header.program_bytes = self.header.program_bytes.max(Some(bytes));
+                    headers.push((one.name.clone(), header));
                 }
                 Commands::new(headers, group, chain, self.channels.chip)
             }
