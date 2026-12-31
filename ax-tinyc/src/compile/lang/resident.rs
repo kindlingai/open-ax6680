@@ -90,7 +90,7 @@ impl Bound {
     /// The place of a tensor. Its address is in this row of the table.
     pub fn pointer(&self, row: u64) -> Result<Place> {
         let mut address = self.table.clone();
-        address.start_bits += row * u64::from(address.dims[0].stride_bits);
+        address.start_bits += row * address.dims[0].stride_bits;
         address.dims.remove(0);
         address.pointer()
     }
@@ -202,7 +202,7 @@ impl Machine<'_> {
         let bound = self.bound.as_ref();
         let bound = bound.ok_or("only a kernel in a resident block can have flags")?;
         let mut flags = bound.flags.clone();
-        flags.start_bits += u64::from(first * flags.dims[0].stride_bits);
+        flags.start_bits += u64::from(first) * flags.dims[0].stride_bits;
         flags.dims[0].count = count;
         self.define(name, Value::Tensor(flags), 0)
     }
@@ -336,7 +336,7 @@ impl Machine<'_> {
             // The flags are next to each other from the first one.
             flags.dims = vec![Dim {
                 count: 1,
-                stride_bits: u32::BITS,
+                stride_bits: u32::BITS.into(),
             }];
             if let Some(first) = command.flags.first() {
                 flags.start_bits += u64::from(first.word * u32::BITS);
