@@ -1,11 +1,46 @@
-# tessera-ax6680
+# open-ax8860
 
-Pure-Rust descriptor encoder, patcher, simulator, and benchmark harness for Axera AX8860P (Neutron v7).
+A kernel language, compiler and simulator for the Axera AX8860P (Neutron v7), in pure Rust. You do not need the vendor compiler or a board to write, test and time a kernel.
+
+```
+# y = silu(a) * b
+kernel swiglu
+
+param n_cores = 4 in [1, 4]
+param rows = 256 in 1..=65536
+param width = 2048 in 16..=8192 step 16
+param block = 16 in 1..=64    # rows in one load
+
+cores n_cores
+input a bf16[rows, width]
+input b bf16[rows, width]
+output y bf16[rows, width]
+const silu = teng.silu_table()
+
+let blocks = rows / (cores * block)
+assert blocks * cores * block == rows, "each core needs full blocks"
+
+segment {
+    table = load silu
+    for i in 0..blocks {
+        let here = (core * blocks + i) * block..+block
+        xa = load a[here, :] on sdma[0]
+        xb = load b[here, :] on sdma[1]
+        gate = teng.silu(table, xa)
+        result = teng.mul(gate, xb)
+        y[here, :] = store result
+    }
+}
+```
+
+This is a complete kernel. The compiler gives each value its place in OCM, starts each job as soon as its data is there, and makes the cores and units wait for each other.
 
 ## Crates
-- `ax-tinyc`: 64-bit dispatcher ISA encoder + `CONV`/`SDMA`/`TENG` descriptor patcher
-- `ax-sim`: behavioral simulator (`CONV weight_lut0..7` FP8_E4M3, `SDMA hfm_dec`)
-- `ax-bench`: zero-Python `libax_engine.so` / `libax_sys.so` latency harness
+- `ax-tinyc`: compiler, assembler and disassembler for `.axmodel` files
+- `ax-sim`: simulator for the results and the time of a kernel, with a server for programs that use the vendor runtime
+- `ax-client`: the C functions of the vendor runtime, for programs that use the `ax-sim` server
+- `ax-bench`: benchmark and correctness test on a device
+- `ax-prof`: use reports and timelines
 
 ## Build & Test
 ```sh
@@ -15,9 +50,90 @@ cargo build --release
 
 ## Usage
 ```sh
-ax-tinyc <in.axmodel> <out.axmodel> <nf4-fp8|nf4-bf16>
-ax-bench <model.axmodel> --iters 200 --warmup 20
+ax-tinyc build kernel.axk kernel.axmodel -D batch=8   # compile a kernel
+ax-tinyc params kernel.axk                            # list its parameters
+ax-sim kernel.axmodel                                 # predict its time
+ax-bench kernel.axmodel 200                           # measure its time on a device
 ```
+
+## The Language
+
+**Parameters are knobs.** A `param` has a default and its valid values, and `-D` sets it. You tune a kernel without a change to its code:
+
+```sh
+ax-tinyc build ax-bench/kernels/swiglu.axk swiglu.axmodel -D block=4
+ax-sim swiglu.axmodel
+```
+
+| `n_cores` | `block` | Predicted time on the cores |
+|---:|---:|---:|
+| 1 | 16 | 125 us |
+| 4 | 1 | 59 us |
+| 4 | 4 | 39 us |
+| 4 | 16 | 34 us |
+
+**Shapes are checked.** Tensors have a type and a shape, and slices are `[from..to]` or `[from..+length]`. An error has the line and the reason:
+
+```text
+swiglu.axk: line 25: an operand is bf16[16, 8], but this job needs bf16[16, 2048]
+```
+
+**You choose how close to the hardware you are.** For `teng.mul(a, b)` the compiler selects a vector unit, and `teng.mul(a, b) on teng[0]` uses the first one. The compiler unrolls loops and resolves `if`, `let` and `def`, so a segment has no branches on the device.
+
+**Chips talk to each other in the same language.** `tensor@chip` is the memory of another chip, and signals put the steps in order:
+
+```
+# Two chips: each one gets the sum of the data of both.
+kernel pair_sum
+
+param rank = 0 in 0..=1
+param size = 5120 in 16..=1048576 step 16
+
+input mine bf16[size]
+output sum bf16[size]
+chip rank
+signal ready
+signal done
+let peer = 1 - rank
+
+channel 0 {
+    post ready@peer = 1             # my data is ready
+    await ready >= 1                # wait for the data of the other chip
+    post ready = 0
+    sum[:] = link.add(mine@peer, mine)
+    post done@peer = 1              # I do not read your data any more
+    await done >= 1
+    post done = 0
+}
+```
+
+**Kernels can stay on the device.** A `resident` block puts complete kernels in one image. The host writes a few words to start one of them, without a new launch:
+
+```
+kernel server
+cores 4
+resident {
+    run one  = "swiglu.axk" (rows = 64, width = 2048)
+    run many = "swiglu.axk" (rows = 1024, width = 2048)
+}
+```
+
+`ax-tinyc commands` lists the words and the tensors of each command.
+
+## Example Kernels
+
+| Kernel | Shows |
+|---|---|
+| [`swiglu.axk`](ax-bench/kernels/swiglu.axk) | The kernel at the top of this page |
+| [`silu_gate_nvfp4.axk`](ax-bench/kernels/silu_gate_nvfp4.axk) | The same function on the results of a product with FP4 weights |
+| [`matmul_nvfp4.axk`](ax-bench/kernels/matmul_nvfp4.axk) | A product with FP4 weights on 1 or 4 cores. [`matmul.axk`](ax-bench/kernels/matmul.axk) has its loops |
+| [`experts_nvfp4.axk`](ax-bench/kernels/experts_nvfp4.axk) | Gated experts that run on different cores, and the sum of their results |
+| [`echo.axk`](ax-bench/kernels/echo.axk) | A kernel that stays on the device and waits for the host |
+| [`all_reduce_exchange.axk`](ax-bench/kernels/all_reduce_exchange.axk) | A sum over several chips |
+| [`matmul_all_reduce.axk`](ax-bench/kernels/matmul_all_reduce.axk) | A product and a sum over several chips in one launch |
+| [`resident_matmul_all_reduce.axk`](ax-bench/kernels/resident_matmul_all_reduce.axk) | A `resident` block that keeps other kernels on the chips as commands |
+
+A kernel for several chips needs the addresses of the other chips. Build it to an `.asm` file, and give the addresses to `ax-tinyc asm`.
 
 ## Neutron v7 Dispatcher ISA (64-bit LE words)
 Opcodes (`bits[7:0]`):

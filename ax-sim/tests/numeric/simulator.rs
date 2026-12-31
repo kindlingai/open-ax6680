@@ -63,6 +63,15 @@ impl Simulator {
             .collect()
     }
 
+    pub fn bf16(&self, name: &str) -> Vec<f32> {
+        let (address, bytes) = self.tensor(name);
+        let data = self.read(address, bytes);
+        let values = data.chunks_exact(2);
+        values
+            .map(|b| f32::from_le_bytes([0, 0, b[0], b[1]]))
+            .collect()
+    }
+
     pub fn run(&mut self) {
         Chip::default()
             .run(&self.kernel, &self.arguments, &mut self.memory)
