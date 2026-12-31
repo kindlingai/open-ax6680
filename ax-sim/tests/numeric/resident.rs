@@ -1,7 +1,7 @@
 //! Resident blocks of the kernel language.
 use crate::simulator::{bf16, Simulator};
 use ax_sim::exec::ADDRESS_UNIT;
-use ax_tinyc::asm::{pointer_names, PARAMS};
+use ax_tinyc::asm::{pointer_names, print, PARAMS};
 use ax_tinyc::compile::Source;
 use ax_tinyc::isa::Decoded;
 use ax_tinyc::regs::system_dma;
@@ -128,6 +128,21 @@ fn a_command_runs_only_the_parts_that_the_host_selects() {
     assert_eq!(simulator.read(outputs[0], bytes), bf16(&doubled));
     assert_eq!(simulator.read(outputs[1], bytes), vec![0; bytes]);
     assert_eq!(simulator.read(outputs[2], bytes), bf16(&doubled));
+}
+
+#[test]
+fn a_block_from_kernels_is_the_same() {
+    let double = |groups| {
+        let text = DOUBLE.replace("groups = 2", &format!("groups = {groups}"));
+        Source::parse(&text).expect("a source")
+    };
+    let block = Source::resident("k", &[&double(2), &double(3)]).expect("a source");
+    let text = |source: Source| {
+        let module = source.module(&["command_chain=1"]).expect("a module");
+        print(&module).expect("a text")
+    };
+    let written = parse(RESIDENT).expect("a source");
+    assert_eq!(text(block), text(written));
 }
 
 #[test]
