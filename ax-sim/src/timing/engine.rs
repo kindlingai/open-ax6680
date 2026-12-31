@@ -1027,7 +1027,8 @@ mod tests {
     fn cores_share_the_dram_rate() {
         let one = core_time(vec![vec![copy(12_800, 12_800)]]);
         let many = core_time(vec![vec![copy(12_800, 12_800)]; 16]);
-        let shared = 16.0 * 409_600.0 / Costs::AX8860P.dram_bytes;
+        let costs = Costs::AX8860P;
+        let shared = costs.idma_latency + 16.0 * 409_600.0 / costs.dram_bytes;
         assert!((15_300.0..15_800.0).contains(&one), "{one}");
         assert!((shared..shared + 500.0).contains(&many), "{many}");
     }
