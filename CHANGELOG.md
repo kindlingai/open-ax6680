@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.3](https://github.com/kindlingai/open-ax8860/compare/v0.7.2...v0.7.3) (2026-12-31)
+
+
+### Features
+
+* **ax-tinyc:** make a resident kernel from other kernels ([#90](https://github.com/kindlingai/open-ax8860/issues/90)) ([fa4c0a6](https://github.com/kindlingai/open-ax8860/commit/fa4c0a606780901dcf0ba9aa1d0d4578e7c8da7f))
+* **ax-tinyc:** write a kernel and its files as one file ([#89](https://github.com/kindlingai/open-ax8860/issues/89)) ([532ed7a](https://github.com/kindlingai/open-ax8860/commit/532ed7a4c31304bf2acfc0f5afb4ffe1a665c3aa))
+* go through a constant table in a segment with until ([#87](https://github.com/kindlingai/open-ax8860/issues/87)) ([47af091](https://github.com/kindlingai/open-ax8860/commit/47af091830c130235ee1cbb0d5126e86d2030d01))
+* select rows after a start, and write a buffer again after a store ([#86](https://github.com/kindlingai/open-ax8860/issues/86)) ([d03ea3e](https://github.com/kindlingai/open-ax8860/commit/d03ea3e5abc59dd090a967978323d481b3af1915))
+* select rows of a constant with a list ([#85](https://github.com/kindlingai/open-ax8860/issues/85)) ([a69a88f](https://github.com/kindlingai/open-ax8860/commit/a69a88f5cc4e517ce8eef09754bae298b4ee6cf9))
+* start a load at a number of bytes from the kernel ([#84](https://github.com/kindlingai/open-ax8860/issues/84)) ([5af858e](https://github.com/kindlingai/open-ax8860/commit/5af858eca6853e9902dd514df01fb56dec61e095))
+
+
+### Bug Fixes
+
+* **ax-sim:** give selected loads their DRAM time ([#82](https://github.com/kindlingai/open-ax8860/issues/82)) ([1655067](https://github.com/kindlingai/open-ax8860/commit/165506733b9dc0886c3d21ab45b3f604a6b93c86))
+* fill unwritten OCM with NaN in the simulator ([#88](https://github.com/kindlingai/open-ax8860/issues/88)) ([4865639](https://github.com/kindlingai/open-ax8860/commit/4865639fcef373128a77df476cede6976244e10c))
+
 ## [0.7.2](https://github.com/kindlingai/open-ax8860/compare/v0.7.1...v0.7.2) (2026-12-31)
 
 
