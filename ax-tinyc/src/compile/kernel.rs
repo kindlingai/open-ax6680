@@ -245,8 +245,8 @@ pub struct ArrangeJob {
 pub struct SelectedRows {
     pub order: Read,
     pub base: DramAddress,
-    /// The tensor that `base` depends on.
-    pub offset: TensorId,
+    /// The tensor that `base` depends on. A constant has none.
+    pub offset: Option<TensorId>,
     /// Address of row 0. It adds to `base`.
     pub first: u32,
     pub row_bytes: u32,

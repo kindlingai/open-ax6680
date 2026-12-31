@@ -192,7 +192,7 @@ impl Scheduler {
     ) -> Result<(), String> {
         self.dram_bytes = self.dram_bytes.saturating_add(rows.bytes());
         let mut waits = Vec::new();
-        for tensor in [Some(rows.offset), after].into_iter().flatten() {
+        for tensor in [rows.offset, after].into_iter().flatten() {
             let writers = &self.uses.entry(tensor).or_default().writers;
             if writers.is_empty() {
                 return Err(format!("{tensor:?} is read before a job writes it"));
@@ -201,7 +201,9 @@ impl Scheduler {
                 waits.push((sync_reg(unit)?, count));
             }
         }
-        self.uncounted_read(rows.offset);
+        if let Some(offset) = rows.offset {
+            self.uncounted_read(offset);
+        }
         let core = self.stream(eu, SDMA_CORE);
         waits.retain(|&(reg, count)| !core.has_waited_for(reg, count));
         if waits.is_empty() {

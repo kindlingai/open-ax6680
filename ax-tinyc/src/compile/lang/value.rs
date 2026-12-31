@@ -33,6 +33,7 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowsOf {
     Dram(usize),
+    Constant(usize),
     At(TensorId, u32),
 }
 
@@ -40,6 +41,7 @@ impl RowsOf {
     pub fn place(self) -> Place {
         match self {
             Self::Dram(argument) => Place::Dram(argument),
+            Self::Constant(index) => Place::Constant(index),
             Self::At(tensor, pointer_at) => Place::At(tensor, pointer_at),
         }
     }
@@ -169,6 +171,7 @@ impl Slice {
     pub fn select(mut self, order: &Slice, total: u32) -> Result<Self, String> {
         let rows_of = match self.place {
             Place::Dram(argument) => RowsOf::Dram(argument),
+            Place::Constant(index) => RowsOf::Constant(index),
             Place::At(tensor, pointer_at) => RowsOf::At(tensor, pointer_at),
             _ => return Err("a list can select rows only from data in DRAM".into()),
         };
