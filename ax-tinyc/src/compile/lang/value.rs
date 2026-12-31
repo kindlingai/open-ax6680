@@ -52,6 +52,8 @@ impl RowsOf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub rows_of: RowsOf,
+    /// The tensor with a number of bytes to row 0, and its OCM address.
+    pub start: Option<(TensorId, u32)>,
     pub order: TensorId,
     pub order_at: u32,
     pub count: u32,
@@ -169,10 +171,11 @@ impl Slice {
 
     /// The rows of this DRAM tensor with the numbers in `order`. The first dimension has them.
     pub fn select(mut self, order: &Slice, total: u32) -> Result<Self, String> {
-        let rows_of = match self.place {
-            Place::Dram(argument) => RowsOf::Dram(argument),
-            Place::Constant(index) => RowsOf::Constant(index),
-            Place::At(tensor, pointer_at) => RowsOf::At(tensor, pointer_at),
+        let (rows_of, start) = match self.place {
+            Place::Dram(argument) => (RowsOf::Dram(argument), None),
+            Place::Constant(index) => (RowsOf::Constant(index), None),
+            Place::At(tensor, pointer_at) => (RowsOf::At(tensor, pointer_at), None),
+            Place::From(rows_of, start, start_at) => (rows_of, Some((start, start_at))),
             _ => return Err("a list can select rows only from data in DRAM".into()),
         };
         let list = order.line()?;
@@ -184,6 +187,7 @@ impl Slice {
         }
         let selection = Selection {
             rows_of,
+            start,
             order: order.ocm()?,
             order_at: list.address,
             count: order.elements(),
@@ -205,7 +209,10 @@ impl Slice {
     /// The slice, with the place of the DRAM tensor that it selects rows of.
     pub fn whole(&self) -> Self {
         let place = match self.place {
-            Place::Selected(selection) => selection.rows_of.place(),
+            Place::Selected(selection) => match selection.start {
+                Some((start, start_at)) => Place::From(selection.rows_of, start, start_at),
+                None => selection.rows_of.place(),
+            },
             other => other,
         };
         Self {
