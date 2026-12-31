@@ -59,7 +59,7 @@ impl Gprs {
         self.values[index as usize]
     }
 
-    fn set(&mut self, index: u8, value: Option<u32>) {
+    pub fn set(&mut self, index: u8, value: Option<u32>) {
         self.values[index as usize] = value;
         self.constant_parts[index as usize] = value.unwrap_or(0);
     }

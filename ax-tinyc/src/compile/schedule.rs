@@ -177,7 +177,7 @@ impl Scheduler {
             self.await_tensor(eu, slot, tensor)?;
             self.uncounted_read(tensor);
         }
-        self.dram_bytes += view.bytes();
+        self.dram_bytes = self.dram_bytes.saturating_add(view.bytes());
         self.stream(eu, slot).dram_transfer(at, view)
     }
 
@@ -190,7 +190,7 @@ impl Scheduler {
         rows: &SelectedRows,
         after: Option<TensorId>,
     ) -> Result<(), String> {
-        self.dram_bytes += rows.bytes();
+        self.dram_bytes = self.dram_bytes.saturating_add(rows.bytes());
         let mut waits = Vec::new();
         for tensor in [Some(rows.offset), after].into_iter().flatten() {
             let writers = &self.uses.entry(tensor).or_default().writers;

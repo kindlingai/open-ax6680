@@ -1,4 +1,5 @@
-# The start of a resident block. The compiler gives `command_words`.
+# The start of a resident block. The compiler gives `command_words` and `command_next`, which is
+# more than 0 if a command has the address of the next one.
 #
 # The host writes `command`, with element 0 last. Core 0 waits until this element is not 0, and
 # then gives the command to all cores.
@@ -7,7 +8,9 @@ output command s32[command_words]
 output shared s32[command_words]
 output done s32[cores, command_words]
 
-const idle = sdma.words(0, 0, 0, 0, 0, 0, 0, 0)
+if command_next == 0 {
+    const idle = sdma.words(0, 0, 0, 0, 0, 0, 0, 0)
+}
 
 if core == 0 {
     segment until go[0] {
@@ -18,8 +21,10 @@ if core == 0 {
         keep all = load command
     }
     segment {
-        none = load idle
-        command[..8] = store none
+        if command_next == 0 {
+            none = load idle
+            command[..8] = store none
+        }
         shared[:] = store all
     }
 }
