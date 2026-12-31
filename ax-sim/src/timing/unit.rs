@@ -119,7 +119,7 @@ pub struct Job {
     pub latency: f64,
     /// CONV loads weights and computes at the same time, on different lanes.
     pub lane: usize,
-    /// The transfer of the rows that the job selects in DRAM.
+    /// The rows that the job loads from DRAM with a list. `ports` does not have their stream.
     pub selected: Option<DramTransfer>,
 }
 
@@ -149,14 +149,13 @@ fn sdma_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
         let rows = regs.count(sdma_core::LINES_M1)?;
         let (ports, data, latency, selected) = match select {
             Select::Gather => {
-                // The stream of port 0 has one beat, and the core repeats it.
                 let bytes = system * BEAT_BYTES;
                 let transfer = DramTransfer {
                     bytes: bytes as f64,
                     time: costs.dram_time(rows, bytes.div_ceil(rows)),
                     channels: Channels::EVEN,
                 };
-                let ports = vec![(0, 1), (1, ocm), (3, system)];
+                let ports = vec![(1, ocm), (3, system)];
                 (ports, system, costs.unit, Some(transfer))
             }
             Select::Scatter => {

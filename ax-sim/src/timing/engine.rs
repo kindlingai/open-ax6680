@@ -28,6 +28,8 @@ pub struct Report {
     pub dram_busy: f64,
 }
 
+/// Stream of an SDMA unit that loads the rows of a list.
+const SELECTED_ROWS_STREAM: usize = 0;
 /// The compiler keeps 0 in this register, so a branch on it always occurs.
 const ZERO_GPR: u8 = 63;
 
@@ -645,7 +647,11 @@ impl<'a> Engine<'a> {
         let slot = &mut unit.slots[at.index];
         let regs: &Regs = &slot.stream.regs;
         if slot.port == Port::Core {
-            let job = core_job(unit.kind, value, regs, costs)?;
+            let mut job = core_job(unit.kind, value, regs, costs)?;
+            if job.selected.is_some() {
+                // The stream has one beat, and the core repeats it for all rows.
+                job.ports.push((SELECTED_ROWS_STREAM, 1));
+            }
             unit.lanes[job.lane].queue.push_back(job);
             return Ok(());
         }
