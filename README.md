@@ -1,6 +1,6 @@
 # open-npu
 
-A kernel language, compiler and simulator for the maix2027, in pure Rust. You do not need the vendor compiler or a board to write, test and time a kernel.
+A kernel language, compiler and simulator for the Sipeed MaixStation/MaixBlade and other NPU-based products, in pure Rust. You do not need the vendor compiler or a board to write, test and time a kernel.
 
 ```
 # y = silu(a) * b
