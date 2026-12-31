@@ -3,6 +3,7 @@
 use super::cost::Costs;
 use super::unit::{Regs, REG_START};
 use ax_tinyc::isa::{Decoded, SyncOp};
+use ax_tinyc::regs::system_dma;
 use std::collections::VecDeque;
 
 /// OCM contents that the simulator knows: the microcode chunks.
@@ -36,19 +37,31 @@ impl Ocm {
 
 /// General registers. A register that depends on run-time data is unknown.
 #[derive(Clone, Debug)]
-pub struct Gprs([Option<u32>; 64]);
+pub struct Gprs {
+    values: [Option<u32>; 64],
+    /// The registers with 0 for each value that the runtime gives.
+    constant_parts: [u32; 64],
+}
 
 impl Default for Gprs {
     fn default() -> Self {
-        let mut gprs = [None; 64];
-        gprs[0] = Some(0);
-        Self(gprs)
+        let mut values = [None; 64];
+        values[0] = Some(0);
+        Self {
+            values,
+            constant_parts: [0; 64],
+        }
     }
 }
 
 impl Gprs {
     pub fn get(&self, index: u8) -> Option<u32> {
-        self.0[index as usize]
+        self.values[index as usize]
+    }
+
+    fn set(&mut self, index: u8, value: Option<u32>) {
+        self.values[index as usize] = value;
+        self.constant_parts[index as usize] = value.unwrap_or(0);
     }
 
     pub fn add(&mut self, kind: u8, x: u8, y: u8, imm: u32) -> Result<(), String> {
@@ -56,7 +69,8 @@ impl Gprs {
         if kind != SET_GPR_AND_IMM {
             return Err(format!("ADD type {kind} is not supported"));
         }
-        self.0[x as usize] = self.get(y).map(|v| v.wrapping_add(imm));
+        self.values[x as usize] = self.get(y).map(|v| v.wrapping_add(imm));
+        self.constant_parts[x as usize] = self.constant_parts[y as usize].wrapping_add(imm);
         Ok(())
     }
 }
@@ -95,6 +109,8 @@ pub enum Local {
 pub struct Stream {
     queue: VecDeque<Decoded>,
     pub regs: Regs,
+    /// The address register with 0 for each value that the runtime gives.
+    pub address: u32,
     gprs: Gprs,
 }
 
@@ -103,6 +119,7 @@ impl Default for Stream {
         Self {
             queue: VecDeque::new(),
             regs: Regs([None; 256]),
+            address: 0,
             gprs: Gprs::default(),
         }
     }
@@ -127,6 +144,9 @@ impl Stream {
                 Decoded::Sleep { cycles_m1 } => cycles += f64::from(cycles_m1),
                 Decoded::Ldi { eu: 0, addr, value } => {
                     self.regs.0[addr as usize] = Some(value);
+                    if addr == system_dma::ADDRESS {
+                        self.address = value;
+                    }
                     if addr == REG_START {
                         return Ok(Local::Reached {
                             action: Action::Start(value),
@@ -145,7 +165,11 @@ impl Stream {
                         if addr + i == REG_START {
                             return Err("MV to the start register is not supported".into());
                         }
-                        self.regs.0[(addr + i) as usize] = self.gprs.get(gpr_start + i);
+                        let (reg, gpr) = ((addr + i) as usize, gpr_start + i);
+                        self.regs.0[reg] = self.gprs.get(gpr);
+                        if reg == system_dma::ADDRESS as usize {
+                            self.address = self.gprs.constant_parts[gpr as usize];
+                        }
                     }
                 }
                 Decoded::Add {
@@ -167,10 +191,9 @@ impl Stream {
                     cycles += costs.unit;
                     for i in 0..=count_m1 {
                         let offset = 4 * (offset_4b as usize + i as usize);
-                        self.gprs.0[(gpr_start + i) as usize] = match self.gprs.get(base_gpr) {
-                            Some(base) => ocm.read_u32(base as usize + offset),
-                            None => None,
-                        };
+                        let base = self.gprs.get(base_gpr);
+                        let value = base.and_then(|base| ocm.read_u32(base as usize + offset));
+                        self.gprs.set(gpr_start + i, value);
                     }
                 }
                 Decoded::Sync(op) => {

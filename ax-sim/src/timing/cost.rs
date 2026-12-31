@@ -6,8 +6,9 @@ pub const BEAT_BYTES: u64 = 32;
 /// Constants of the timing model, in cycles.
 ///
 /// The values are a least-squares fit to kernel times measured on an AX8860P, except `inst`,
-/// `selected_row` and the costs of a DRAM line. The value of `selected_row` is from the times for
-/// 32 and 512 rows. The costs of a line are from loads with lines of 64 bytes to 640 KiB.
+/// `selected_row`, `idma_latency` and the costs of a DRAM line. The value of `selected_row` is
+/// from the times for 32 and 512 rows. The costs of a line are from loads with lines of 64 bytes to 640 KiB.
+/// `idma_latency` is from commands of a resident kernel that copy 8 to 47 KB of microcode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Costs {
     /// One dispatcher or stream instruction.
@@ -16,15 +17,17 @@ pub struct Costs {
     pub unit: f64,
     /// Time to load the weights of one pair of input and output channel blocks into CONV.
     pub conv_block_pair: f64,
+    /// Time from the start of a microcode copy to its first output.
+    pub idma_latency: f64,
     /// Output rate of the microcode decompressor, in bytes for each cycle.
     pub idma_bytes: f64,
     /// Time from the start of an SDMA transfer to its first DRAM data.
     pub dram_latency: f64,
-    /// DRAM rate that all cores share, in bytes for each cycle.
+    /// DRAM rate that all cores share, in bytes for each cycle. Each channel has an equal part.
     pub dram_bytes: f64,
-    /// Bytes of DRAM time that each line of a load uses in addition to its data.
+    /// Bytes of DRAM time that each line of a transfer uses in addition to its data.
     pub dram_line_gap: f64,
-    /// Least DRAM time of one line of a load, in bytes.
+    /// Least DRAM time of one line of a transfer, in bytes.
     pub dram_line_least: f64,
     /// Time to load or store one row that a list selects, if this is longer than its data needs.
     pub selected_row: f64,
@@ -41,13 +44,14 @@ impl Costs {
         inst: 1.0,
         unit: 96.0,
         conv_block_pair: 8.4,
+        idma_latency: 2_500.0,
         idma_bytes: 4.4,
         dram_latency: 84.0,
         dram_bytes: 209.4,
         dram_line_gap: 28.0,
         dram_line_least: 126.0,
         selected_row: 290.0,
-        launch_first_core: 106_300.0,
+        launch_first_core: 103_900.0,
         launch_next_core: 4_000.0,
         launch_buffer: 540.0,
     };
@@ -59,11 +63,12 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 12] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 13] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
             ("conv_block_pair", &mut self.conv_block_pair),
+            ("idma_latency", &mut self.idma_latency),
             ("idma_bytes", &mut self.idma_bytes),
             ("dram_latency", &mut self.dram_latency),
             ("dram_bytes", &mut self.dram_bytes),
@@ -76,8 +81,8 @@ impl Costs {
         ]
     }
 
-    /// DRAM time of a load, in bytes at the DRAM rate.
-    pub fn dram_load(&self, lines: u64, line_bytes: u64) -> f64 {
+    /// DRAM time of a transfer, in bytes at the DRAM rate.
+    pub fn dram_time(&self, lines: u64, line_bytes: u64) -> f64 {
         let line = line_bytes as f64 + self.dram_line_gap;
         lines as f64 * line.max(self.dram_line_least)
     }
@@ -102,7 +107,7 @@ mod tests {
         // Measured times of the same data in lines of 64, 128, 256 and 655,360 bytes.
         let block = 104.0;
         for (line, time) in [(64, 204.0), (128, 130.0), (256, 114.0), (655_360, block)] {
-            let cost = Costs::AX8860P.dram_load(1, line) / line as f64;
+            let cost = Costs::AX8860P.dram_time(1, line) / line as f64;
             assert!((cost * block / time - 1.0).abs() < 0.03, "{line}: {cost}");
         }
     }
