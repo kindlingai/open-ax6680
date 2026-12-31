@@ -272,6 +272,44 @@ copy()
 }
 
 #[test]
+fn a_group_and_a_name_can_have_a_kept_tensor_between_segments() {
+    let source = |double: &str| {
+        let text = format!(
+            "kernel k
+input x bf16[2, 32]
+output y bf16[2, 32]
+def double(rows) {{
+    segment {{
+        rows[:] = teng.add(rows, rows)
+    }}
+}}
+segment {{
+    if 1 == 1 {{
+        keep buffer all bf16[2, 32]
+        all[:] = load x
+    }}
+}}
+{double}
+segment {{
+    y[:] = store all
+}}
+"
+        );
+        let module = Source::parse(&text)?.module(&[])?;
+        Ok::<_, String>(print(&module).expect("the kernel prints"))
+    };
+    let direct = source("segment {\n    all[1, :] = teng.add(all[1, :], all[1, :])\n}");
+    let direct = direct.expect("a segment with the tensor");
+    for text in [
+        "double(all[1, :])",
+        "let row = all[1, :]\ndouble(row)",
+        "let flat = bf16[64] of all\ndouble(flat[32..])",
+    ] {
+        assert_eq!(source(text).as_ref(), Ok(&direct), "{text}");
+    }
+}
+
+#[test]
 fn a_vector_operand_can_have_one_element_for_each_row() {
     let build = |factor: &str| {
         let source = format!(

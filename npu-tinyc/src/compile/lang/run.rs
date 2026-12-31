@@ -471,10 +471,11 @@ impl<'a> Machine<'a> {
     pub fn define(&mut self, name: &str, value: Value, scope: usize) -> Result<()> {
         let builtin = ["core", "cores", "free"];
         let scope = self.scopes.get_mut(scope).ok_or("no block is open")?;
-        let is_tensor = matches!(value, Value::Tensor(_));
+        let is_tensor = |value: &Value| matches!(value, Value::Tensor(_) | Value::Later);
+        let new_tensor = is_tensor(&value);
         let replaces = scope.insert(name.into(), value);
         // Only a tensor can have a new value.
-        let same_kind = is_tensor && matches!(replaces, Some(Value::Tensor(_)));
+        let same_kind = new_tensor && replaces.as_ref().is_some_and(is_tensor);
         if builtin.contains(&name) || (replaces.is_some() && !same_kind) {
             return Err(format!("the name {name} is in use"));
         }
@@ -890,12 +891,34 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Define the names that a segment keeps. The tensors have no address yet.
+    fn define_kept(&mut self, body: &[Stmt]) -> Result<()> {
+        let files = self.files;
+        for statement in body {
+            match &statement.kind {
+                StmtKind::Buffer { keep, name, .. } | StmtKind::Define { keep, name, .. } => {
+                    if *keep {
+                        self.define(name, Value::Later, self.innermost())?;
+                    }
+                }
+                StmtKind::For { body, .. } => self.define_kept(body)?,
+                StmtKind::If { then, other, .. } => {
+                    self.define_kept(then)?;
+                    self.define_kept(other)?;
+                }
+                StmtKind::Include(name) => self.define_kept(&files[name])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn segment(&mut self, until: Option<&Expr>, body: &[Stmt]) -> Result<()> {
         if self.kernel.repeat().is_some() {
             return Err("all segments must be before the repeat".into());
         }
         if self.module.is_none() {
-            return Ok(());
+            return self.define_kept(body);
         }
         self.kernel.next_segment();
         self.in_segment = true;
@@ -1122,7 +1145,11 @@ impl<'a> Machine<'a> {
             }
             ExprKind::At(shape, address, start) => {
                 let sizes = self.shape(shape)?;
-                let address = self.eval(address)?.tensor()?;
+                let address = self.eval(address)?;
+                if let Value::Later = address {
+                    return Ok(address);
+                }
+                let address = address.tensor()?;
                 let (place, start_bits) = match start {
                     Some(start) => {
                         let start = self.eval(start)?.tensor()?;
@@ -1139,7 +1166,11 @@ impl<'a> Machine<'a> {
             }
             ExprKind::Of(shape, tensor) => {
                 let sizes = self.shape(shape)?;
-                let tensor = self.eval(tensor)?.tensor()?;
+                let tensor = self.eval(tensor)?;
+                if let Value::Later = tensor {
+                    return Ok(tensor);
+                }
+                let tensor = tensor.tensor()?;
                 tensor.reshape(shape.element, &sizes).map(Value::Tensor)
             }
             ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op)),
@@ -1148,6 +1179,7 @@ impl<'a> Machine<'a> {
 
     pub fn index(&mut self, value: Value, items: &[Item]) -> Result<Value> {
         let (mut slice, items) = match value {
+            Value::Later => return Ok(Value::Later),
             Value::Tensor(slice) => (slice, items),
             Value::Array(tensors) => {
                 let [Item::At(index), items @ ..] = items else {
