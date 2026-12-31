@@ -61,8 +61,11 @@ struct Uses {
     writers: BTreeMap<u8, u16>,
     /// The writes that show that a job has read the data, by unit.
     readers: BTreeMap<u8, u16>,
-    /// An SDMA unit does not count its DRAM writes, so these reads have no count.
-    uncounted_reads: bool,
+    /// Streams keep a loaded pointer or offset, so its tensor cannot get new data.
+    fixed: bool,
+    /// SDMA units that read the data, with the number of their counted jobs before the read.
+    /// The next count of such a unit shows that the read is complete.
+    sdma_reads: BTreeMap<u8, u16>,
     /// The readers of the data that was in the tensor before.
     old_readers: BTreeMap<u8, u16>,
 }
@@ -127,9 +130,17 @@ impl Scheduler {
     /// waits for the jobs that read the old data.
     fn await_readers(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
         let uses = self.uses.entry(tensor).or_default();
-        if uses.uncounted_reads {
-            return Err(format!("{tensor:?} is written again after an SDMA read"));
+        if uses.fixed {
+            return Err(format!(
+                "{tensor:?} has an address, so a job cannot write it again"
+            ));
         }
+        for (sdma, before) in std::mem::take(&mut uses.sdma_reads) {
+            let sdma = EuId::from_index(sdma)?;
+            let count = self.count_after(sdma, before)?;
+            self.end_read(sdma, tensor, count);
+        }
+        let uses = self.uses.entry(tensor).or_default();
         if !uses.readers.is_empty() {
             uses.old_readers = std::mem::take(&mut uses.readers);
             uses.writers.clear();
@@ -138,7 +149,7 @@ impl Scheduler {
         self.wait_for_all(eu, slot, readers)
     }
 
-    fn post_write(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
+    fn post(&mut self, eu: EuId, slot: usize) -> Result<u16, String> {
         let unit = self.unit(eu);
         let count = unit
             .writes_done
@@ -146,6 +157,22 @@ impl Scheduler {
             .ok_or("sync register overflow")?;
         unit.writes_done = count;
         unit.streams[slot].post(sync_reg(eu as u8)?, count);
+        Ok(count)
+    }
+
+    /// The first count of an SDMA unit after `before`. Its target stream does the jobs in turn,
+    /// so a count in this stream is also correct for a job that writes DRAM.
+    fn count_after(&mut self, eu: EuId, before: u16) -> Result<u16, String> {
+        if self.unit(eu).writes_done == before {
+            let count = self.post(eu, SDMA_TARGET)?;
+            self.stream(eu, SDMA_TARGET)
+                .knows(sync_reg(eu as u8)?, count);
+        }
+        Ok(before + 1)
+    }
+
+    fn post_write(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
+        let count = self.post(eu, slot)?;
         let uses = self.uses.entry(tensor).or_default();
         uses.writers.insert(eu as u8, count);
         Ok(count)
@@ -157,8 +184,14 @@ impl Scheduler {
         uses.readers.insert(eu as u8, count);
     }
 
-    fn uncounted_read(&mut self, tensor: TensorId) {
-        self.uses.entry(tensor).or_default().uncounted_reads = true;
+    fn fix(&mut self, tensor: TensorId) {
+        self.uses.entry(tensor).or_default().fixed = true;
+    }
+
+    fn sdma_read(&mut self, eu: EuId, tensor: TensorId) {
+        let before = self.unit(eu).writes_done;
+        let uses = self.uses.entry(tensor).or_default();
+        uses.sdma_reads.insert(eu as u8, before);
     }
 
     fn read(&mut self, eu: EuId, slot: usize, read: &Read) -> Result<(), String> {
@@ -173,9 +206,13 @@ impl Scheduler {
         offset: Option<TensorId>,
         view: &View,
     ) -> Result<(), String> {
-        for tensor in offset.into_iter().chain(at.start.map(|(tensor, _)| tensor)) {
-            self.await_tensor(eu, slot, tensor)?;
-            self.uncounted_read(tensor);
+        if let Some(offset) = offset {
+            self.await_tensor(eu, slot, offset)?;
+            self.fix(offset);
+        }
+        if let Some((start, _)) = at.start {
+            self.await_tensor(eu, slot, start)?;
+            self.sdma_read(eu, start);
         }
         self.dram_bytes = self.dram_bytes.saturating_add(view.bytes());
         self.stream(eu, slot).dram_transfer(at, view)
@@ -192,7 +229,8 @@ impl Scheduler {
     ) -> Result<(), String> {
         self.dram_bytes = self.dram_bytes.saturating_add(rows.bytes());
         let mut waits = Vec::new();
-        for tensor in [rows.offset, after].into_iter().flatten() {
+        let start = rows.base.start.map(|(tensor, _)| tensor);
+        for tensor in [rows.offset, start, after].into_iter().flatten() {
             let writers = &self.uses.entry(tensor).or_default().writers;
             if writers.is_empty() {
                 return Err(format!("{tensor:?} is read before a job writes it"));
@@ -202,7 +240,10 @@ impl Scheduler {
             }
         }
         if let Some(offset) = rows.offset {
-            self.uncounted_read(offset);
+            self.fix(offset);
+        }
+        if let Some(start) = start {
+            self.sdma_read(eu, start);
         }
         let core = self.stream(eu, SDMA_CORE);
         waits.retain(|&(reg, count)| !core.has_waited_for(reg, count));
@@ -249,7 +290,7 @@ impl Scheduler {
                 target,
             } => {
                 self.read(eu, SDMA_OCM_SOURCE, from)?;
-                self.uncounted_read(from.tensor);
+                self.sdma_read(eu, from.tensor);
                 sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &from.view, target)?;
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
             }
@@ -270,9 +311,9 @@ impl Scheduler {
                 self.await_tensor(eu, SDMA_SOURCE, rows.order.tensor)?;
                 let order = &rows.order.view;
                 self.stream(eu, SDMA_SOURCE).system_ocm_transfer(order)?;
-                self.uncounted_read(rows.order.tensor);
+                self.sdma_read(eu, rows.order.tensor);
                 self.read(eu, SDMA_OCM_SOURCE, from)?;
-                self.uncounted_read(from.tensor);
+                self.sdma_read(eu, from.tensor);
                 let core = self.stream(eu, SDMA_CORE);
                 rows_core(core, rows, SCATTER, [order, &from.view], &from.view);
                 self.stream(eu, SDMA_TARGET).selected_transfer();

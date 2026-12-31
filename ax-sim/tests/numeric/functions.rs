@@ -397,3 +397,58 @@ segment {{
         assert_eq!(row, &WORDS[8 * id as usize..][..8]);
     }
 }
+
+/// The rows of each part are in the order of the list. The parts use two buffers in turn, and a
+/// load must wait until the other unit has stored the last part.
+#[test]
+fn a_list_selects_rows_after_a_start() {
+    const PARTS: usize = 8;
+    const SOURCE: &str = "kernel k
+input w fp32[8, 16, 32]
+input ids s32[8]
+input starts s32[8, 8]
+output y fp32[8, 8, 32]
+output copies fp32[8, 16, 32]
+segment {
+    list = load ids
+    begins = load starts
+    buffer rows[2] fp32[8, 32]
+    for i in 0..8 {
+        let part = fp32[16, 32] at w + begins[i, ..1]
+        rows[i % 2][:] = load part[list, :] on sdma[0]
+        y[i, :] = store rows[i % 2] on sdma[1]
+        let copy = fp32[16, 32] at copies + begins[i, ..1]
+        copy[list, :] = store rows[i % 2] on sdma[1]
+    }
+}";
+    const IDS: [i32; 8] = [5, 0, 15, 2, 1, 6, 3, 4];
+    let module = Source::parse(SOURCE).and_then(|source| source.module(&[]));
+    let module = module.expect("a module");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+    simulate(&axmodel, &Costs::AX8860P).expect("a time");
+    let mut simulator = Simulator::new(&module);
+    let weights: Vec<f32> = (0..PARTS * 16 * 32).map(|i| i as f32).collect();
+    let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    simulator.set("w", &bytes);
+    let ids: Vec<u8> = IDS.iter().flat_map(|id| id.to_le_bytes()).collect();
+    simulator.set("ids", &ids);
+    let start = |i: usize| if i % 8 == 0 { (7 - i / 8) * 2048 } else { 0 };
+    let starts: Vec<u8> = (0..64)
+        .flat_map(|i| (start(i) as i32).to_le_bytes())
+        .collect();
+    simulator.set("starts", &starts);
+    simulator.run();
+    let (y, copies) = (simulator.fp32("y"), simulator.fp32("copies"));
+    for i in 0..PARTS {
+        for (row, &id) in IDS.iter().enumerate() {
+            let first = ((7 - i) * 16 + id as usize) * 32;
+            let expected = &weights[first..first + 32];
+            assert_eq!(
+                &y[(i * 8 + row) * 32..][..32],
+                expected,
+                "part {i} row {row}"
+            );
+            assert_eq!(&copies[first..first + 32], expected, "part {i} row {row}");
+        }
+    }
+}
