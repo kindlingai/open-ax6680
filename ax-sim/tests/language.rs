@@ -38,6 +38,32 @@ fn a_matmul_is_as_fast_as_the_built_in_one() {
     assert!(ratio < 1.01, "{ratio}");
 }
 
+#[test]
+fn a_resident_matmul_takes_the_measured_time() {
+    const RESIDENT: &str = "kernel resident
+cores 4
+resident {
+    run product = \"product.axk\" (n_cores = 4, batch = rows, inputs = 5120, outputs = 5120)
+}";
+    // The microcode stays in OCM on the device, so a command does not copy it.
+    let mut costs = Costs::AX8860P;
+    costs.set("idma_latency", 0.0).expect("a cost");
+    costs.set("idma_bytes", f64::INFINITY).expect("a cost");
+    // Time from the start of a command to its answer, in us.
+    for (rows, measured) in [(1, 95.1), (4, 96.5), (8, 98.7), (16, 102.5), (64, 138.8)] {
+        let files = |name: &str| match name {
+            "product.axk" => Ok(MATMUL_NVFP4.into()),
+            _ => Ok(MATMUL.into()),
+        };
+        let text = RESIDENT.replace("= rows", &format!("= {rows}"));
+        let source = Source::with_files(&text, &files).expect("a source");
+        let axmodel = write_axmodel(&source.module(&[]).expect("a module")).expect("a kernel");
+        let report = simulate(&axmodel, &costs).expect("a time");
+        let ratio = (report.total - report.launch) / 1e3 / measured;
+        assert!((ratio - 1.0).abs() < 0.07, "{rows} rows: {ratio}");
+    }
+}
+
 /// A source with one segment, and part of the error that it must give.
 #[test]
 fn incorrect_sources_give_the_line_and_the_reason() {

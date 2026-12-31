@@ -48,8 +48,8 @@ fn repeat(positions: &[f64; PERIOD], stride: usize, count: u64) -> [f64; PERIOD]
 #[derive(Clone, Debug)]
 struct Flow<T> {
     owner: T,
-    bytes_left: f64,
-    channels: Channels,
+    /// Bytes that each channel must still move.
+    left: [f64; CHANNELS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,27 +83,25 @@ impl<T> Dram<T> {
         }
     }
 
-    /// The rate of each transfer, up to the rate of its port. The transfers of a channel get equal
-    /// parts of its rate, and one that needs less leaves the remainder to the others. A transfer
-    /// is as fast as its slowest channel lets it be.
-    fn rates(&self) -> Vec<f64> {
-        let mut rates = vec![BEAT_BYTES as f64; self.flows.len()];
-        for channel in 0..CHANNELS {
-            let mut needs = Vec::new();
-            for (at, flow) in self.flows.iter().enumerate() {
-                let part = flow.channels.0[channel];
-                if part > 0.0 {
-                    needs.push((rates[at] * part, at, part));
-                }
+    /// The rate of each transfer in each channel. A transfer asks its channels for the rate of its
+    /// port, in proportion to the bytes that they must still move. A channel that cannot do all
+    /// that the transfers ask gives each the same fraction. The other channels do not wait for it.
+    fn rates(&self) -> Vec<[f64; CHANNELS]> {
+        let mut rates = Vec::with_capacity(self.flows.len());
+        let mut asked = [0.0; CHANNELS];
+        for flow in &self.flows {
+            let all: f64 = flow.left.iter().sum();
+            let port = BEAT_BYTES as f64 / all.max(EPSILON);
+            let rate = flow.left.map(|left| port * left);
+            for (sum, rate) in asked.iter_mut().zip(rate) {
+                *sum += rate;
             }
-            needs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut left = self.rate / CHANNELS as f64;
-            for (i, &(need, at, part)) in needs.iter().enumerate() {
-                let share = left / (needs.len() - i) as f64;
-                if need > share {
-                    rates[at] = share / part;
-                }
-                left -= need.min(share);
+            rates.push(rate);
+        }
+        let most = self.rate / CHANNELS as f64;
+        for rate in &mut rates {
+            for (rate, asked) in rate.iter_mut().zip(asked) {
+                *rate *= (most / asked.max(EPSILON)).min(1.0);
             }
         }
         rates
@@ -114,7 +112,12 @@ impl<T> Dram<T> {
             let elapsed = now - self.updated;
             let rates = self.rates();
             for (flow, rate) in self.flows.iter_mut().zip(rates) {
-                flow.bytes_left -= rate * elapsed;
+                for (left, rate) in flow.left.iter_mut().zip(rate) {
+                    *left -= rate * elapsed;
+                    if *left <= EPSILON {
+                        *left = 0.0;
+                    }
+                }
             }
             self.busy += elapsed;
         }
@@ -126,16 +129,23 @@ impl<T> Dram<T> {
         self.bytes_moved += transfer.bytes;
         self.flows.push(Flow {
             owner,
-            bytes_left: transfer.time,
-            channels: transfer.channels,
+            left: transfer.channels.0.map(|part| part * transfer.time),
         });
     }
 
-    /// Time of the next completion if no transfer starts before it.
-    pub fn next_done(&self) -> Option<f64> {
+    /// Time at which a channel next completes its part of a transfer, if no transfer starts
+    /// before it. The rates change at this time.
+    pub fn next_change(&self) -> Option<f64> {
         let mut least = None::<f64>;
-        for (flow, rate) in self.flows.iter().zip(self.rates()) {
-            let time = flow.bytes_left.max(0.0) / rate;
+        for (flow, rates) in self.flows.iter().zip(self.rates()) {
+            let mut time = None::<f64>;
+            for (left, rate) in flow.left.iter().zip(rates) {
+                if *left > 0.0 {
+                    let part = left / rate;
+                    time = Some(time.map_or(part, |t| t.min(part)));
+                }
+            }
+            let time = time.unwrap_or(0.0);
             least = Some(least.map_or(time, |l| l.min(time)));
         }
         least.map(|time| self.updated + time)
@@ -147,7 +157,7 @@ impl<T> Dram<T> {
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.flows.len() {
-            if self.flows[i].bytes_left <= EPSILON {
+            if self.flows[i].left == [0.0; CHANNELS] {
                 done.push(self.flows.remove(i).owner);
             } else {
                 i += 1;
@@ -176,10 +186,10 @@ mod tests {
         let all = Channels::of_lines(0, 4096, &[]);
         dram.add(0.0, 'a', &transfer(200.0, all));
         dram.add(0.0, 'b', &transfer(520.0, all));
-        assert_eq!(dram.next_done(), Some(10.0));
+        assert_eq!(dram.next_change(), Some(10.0));
         assert_eq!(dram.take_done(10.0), ['a']);
         // 'b' has 320 bytes left and now moves at the port rate of 32.
-        assert_eq!(dram.next_done(), Some(20.0));
+        assert_eq!(dram.next_change(), Some(20.0));
         assert_eq!(dram.take_done(20.0), ['b']);
         assert_eq!(dram.bytes_moved, 720.0);
     }
@@ -202,7 +212,7 @@ mod tests {
             for sdma in 0..2 * cores {
                 dram.add(0.0, sdma, &transfer(time, channels));
             }
-            let time = dram.next_done().expect("transfers");
+            let time = dram.next_change().expect("transfers");
             let rate = (2 * cores * lines * 256) as f64 / time;
             assert!((rate / measured - 1.0).abs() < 0.16, "{stride}: {rate}");
         }

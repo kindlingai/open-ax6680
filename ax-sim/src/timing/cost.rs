@@ -3,12 +3,27 @@
 /// Bytes that one DMA port moves in a cycle.
 pub const BEAT_BYTES: u64 = 32;
 
+/// How a program starts a kernel. The times are from the same 205 kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// A synchronous run through `libax_engine.so`.
+    Engine,
+    /// A synchronous run through `libax_interpreter.so`.
+    Interpreter,
+    /// One of many tasks that wait in the queue of `libax_interpreter.so`.
+    Queue,
+}
+
 /// Constants of the timing model, in cycles.
 ///
-/// The values are a least-squares fit to kernel times measured on an AX8860P, except `inst`,
-/// `selected_row`, `idma_latency` and the costs of a DRAM line. The value of `selected_row` is
-/// from the times for 32 and 512 rows. The costs of a line are from loads with lines of 64 bytes to 640 KiB.
-/// `idma_latency` is from commands of a resident kernel that copy 8 to 47 KB of microcode.
+/// The values are a fit to the times of 205 matmul and expert kernels on an AX8860P, and to those
+/// of a resident kernel that needs no launch. These are not from the fit:
+///
+/// - `inst` and `unit`.
+/// - `selected_row`: from the times for 32 and 512 rows.
+/// - `dram_line_gap` and `dram_line_least`: from loads with lines of 64 bytes to 640 KiB.
+/// - `idma_latency`: from commands of a resident kernel that copy 8 to 47 KB of microcode.
+/// - `store_buffer`: from 60 kernels of the vendor compiler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Costs {
     /// One dispatcher or stream instruction.
@@ -17,6 +32,8 @@ pub struct Costs {
     pub unit: f64,
     /// Time to load the weights of one pair of input and output channel blocks into CONV.
     pub conv_block_pair: f64,
+    /// Time from the start of a CONV product to its first result.
+    pub conv_latency: f64,
     /// Time from the start of a microcode copy to its first output.
     pub idma_latency: f64,
     /// Output rate of the microcode decompressor, in bytes for each cycle.
@@ -25,6 +42,8 @@ pub struct Costs {
     pub dram_latency: f64,
     /// DRAM rate that all cores share, in bytes for each cycle. Each channel has an equal part.
     pub dram_bytes: f64,
+    /// Bytes of the largest store that SDMA completes before the data is in DRAM.
+    pub store_buffer: f64,
     /// Bytes of DRAM time that each line of a transfer uses in addition to its data.
     pub dram_line_gap: f64,
     /// Least DRAM time of one line of a transfer, in bytes.
@@ -43,18 +62,35 @@ impl Costs {
     pub const AX8860P: Costs = Costs {
         inst: 1.0,
         unit: 96.0,
-        conv_block_pair: 8.4,
+        conv_block_pair: 6.2,
+        conv_latency: 750.0,
         idma_latency: 2_500.0,
         idma_bytes: 4.4,
         dram_latency: 84.0,
-        dram_bytes: 209.4,
+        dram_bytes: 216.0,
+        store_buffer: 32_768.0,
         dram_line_gap: 28.0,
         dram_line_least: 126.0,
         selected_row: 290.0,
-        launch_first_core: 103_900.0,
-        launch_next_core: 4_000.0,
-        launch_buffer: 540.0,
-    };
+        launch_first_core: 0.0,
+        launch_next_core: 0.0,
+        launch_buffer: 0.0,
+    }
+    .with_launch(Launch::Interpreter);
+
+    /// The same costs with a different launch.
+    pub const fn with_launch(mut self, launch: Launch) -> Self {
+        (
+            self.launch_first_core,
+            self.launch_next_core,
+            self.launch_buffer,
+        ) = match launch {
+            Launch::Engine => (103_300.0, 4_400.0, 1_150.0),
+            Launch::Interpreter => (79_500.0, 3_800.0, 750.0),
+            Launch::Queue => (27_700.0, 3_800.0, 110.0),
+        };
+        self
+    }
 
     pub fn launch(&self, cores: usize, buffers: usize) -> f64 {
         self.launch_first_core
@@ -63,15 +99,17 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 13] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 15] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
             ("conv_block_pair", &mut self.conv_block_pair),
+            ("conv_latency", &mut self.conv_latency),
             ("idma_latency", &mut self.idma_latency),
             ("idma_bytes", &mut self.idma_bytes),
             ("dram_latency", &mut self.dram_latency),
             ("dram_bytes", &mut self.dram_bytes),
+            ("store_buffer", &mut self.store_buffer),
             ("dram_line_gap", &mut self.dram_line_gap),
             ("dram_line_least", &mut self.dram_line_least),
             ("selected_row", &mut self.selected_row),

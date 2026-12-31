@@ -217,7 +217,7 @@ fn conv_job(value: u32, regs: &Regs, costs: &Costs) -> Result<Job, String> {
             Ok(Job {
                 ports,
                 cycles: cycles as f64,
-                latency: costs.unit,
+                latency: costs.conv_latency,
                 lane: LANE_COMPUTE,
             })
         }
