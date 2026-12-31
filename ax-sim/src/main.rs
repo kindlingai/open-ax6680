@@ -13,7 +13,8 @@ the last lines give the wall time of a pass with that much host work.
   --launch   how the program starts a kernel: engine or interpreter for synchronous runs through
              these libraries, or queue for tasks that wait in the queue of the interpreter. The
              default is interpreter.
-  --set      replace a cost of the timing model, in cycles of 1 ns
+  --set      replace a cost of the timing model, in cycles of 1 ns. until_passes is the number of
+             times that a segment with `until` runs, and its default is 1
 
 serve runs kernels on the CPU for programs that use the ax-client library in place of
 libax_sys.so, libax_engine.so and libax_interpreter.so. The programs find the server with the

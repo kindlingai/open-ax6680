@@ -20,6 +20,7 @@ pub enum Launch {
 /// of a resident kernel that needs no launch. These are not from the fit:
 ///
 /// - `inst` and `unit`.
+/// - `until_passes`: the data of the kernel gives it, so the user must set it.
 /// - `selected_row`: from the times for 32 and 512 rows.
 /// - `dram_line_gap` and `dram_line_least`: from loads with lines of 64 bytes to 640 KiB.
 /// - `idma_latency`: from commands of a resident kernel that copy 8 to 47 KB of microcode.
@@ -56,6 +57,8 @@ pub struct Costs {
     pub launch_next_core: f64,
     /// More launch time for each buffer that the runtime gives to the kernel.
     pub launch_buffer: f64,
+    /// The number of times that a segment with `until` runs.
+    pub until_passes: f64,
 }
 
 impl Costs {
@@ -75,6 +78,7 @@ impl Costs {
         launch_first_core: 0.0,
         launch_next_core: 0.0,
         launch_buffer: 0.0,
+        until_passes: 1.0,
     }
     .with_launch(Launch::Interpreter);
 
@@ -99,7 +103,7 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 15] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 16] {
         [
             ("inst", &mut self.inst),
             ("unit", &mut self.unit),
@@ -116,6 +120,7 @@ impl Costs {
             ("launch_first_core", &mut self.launch_first_core),
             ("launch_next_core", &mut self.launch_next_core),
             ("launch_buffer", &mut self.launch_buffer),
+            ("until_passes", &mut self.until_passes),
         ]
     }
 
