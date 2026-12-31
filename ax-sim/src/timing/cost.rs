@@ -42,7 +42,7 @@ pub struct Costs {
     pub dram_latency: f64,
     /// DRAM rate that all cores share, in bytes for each cycle. Each channel has an equal part.
     pub dram_bytes: f64,
-    /// Bytes of the largest store that SDMA completes before the data is in DRAM.
+    /// Bytes that each SDMA unit can have on the way to DRAM when it completes a store.
     pub store_buffer: f64,
     /// Bytes of DRAM time that each line of a transfer uses in addition to its data.
     pub dram_line_gap: f64,
@@ -68,7 +68,7 @@ impl Costs {
         idma_bytes: 4.4,
         dram_latency: 84.0,
         dram_bytes: 216.0,
-        store_buffer: 32_768.0,
+        store_buffer: 65_536.0,
         dram_line_gap: 28.0,
         dram_line_least: 126.0,
         selected_row: 290.0,
