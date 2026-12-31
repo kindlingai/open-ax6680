@@ -13,6 +13,8 @@ pub const PROGRAMS_START: u32 = 0xbc00;
 /// OCM for tensors, if the kernel does not set the size of its programs.
 pub const OCM_START: u32 = 0x65c00;
 pub const OCM_END: u32 = 0x70_0000;
+/// Space for the compute microcode, if the kernel does not set it.
+pub const PROGRAM_BYTES: u32 = OCM_START - PROGRAMS_START;
 /// Tensors that fit go in the last part of OCM, away from the weights.
 const SMALL_START: u32 = 0x6f_8000;
 
@@ -392,6 +394,15 @@ pub struct Kernel {
     kept: u32,
 }
 
+fn programs_end(bytes: u32) -> Result<u32, String> {
+    const STEP: u32 = 1 << 10;
+    let most = SMALL_START - PROGRAMS_START;
+    if bytes == 0 || bytes > most {
+        return Err(format!("program_bytes must be from 1 to {most}"));
+    }
+    Ok((PROGRAMS_START + bytes).next_multiple_of(STEP))
+}
+
 impl Default for Kernel {
     fn default() -> Self {
         Self {
@@ -418,15 +429,18 @@ impl Kernel {
     /// Set the size of the OCM for the compute microcode of one segment. The tensors have the OCM
     /// after it.
     pub fn set_program_bytes(&mut self, bytes: u32) -> Result<(), String> {
-        const STEP: u32 = 1 << 10;
         if self.tensors != 0 {
             return Err("program_bytes must be before all tensors".into());
         }
-        let most = SMALL_START - PROGRAMS_START;
-        if bytes == 0 || bytes > most {
-            return Err(format!("program_bytes must be from 1 to {most}"));
+        self.start = programs_end(bytes)?;
+        Ok(())
+    }
+
+    /// Check that a command has space for its compute microcode.
+    pub fn check_program_bytes(&self, bytes: u32) -> Result<(), String> {
+        if programs_end(bytes)? > self.start {
+            return Err("program_bytes must be the same for all cores".into());
         }
-        self.start = (PROGRAMS_START + bytes).next_multiple_of(STEP);
         Ok(())
     }
 

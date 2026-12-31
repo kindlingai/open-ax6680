@@ -99,6 +99,8 @@ pub(super) struct Header {
     /// Names and numbers of elements.
     pub flags: Vec<(String, u32)>,
     pub commands: Option<Commands>,
+    /// Space for the compute microcode. A resident block has the most of its commands.
+    pub program_bytes: Option<u32>,
     /// Channels that the kernel uses, from channel 0.
     pub channels: u8,
     /// Data of other chips that the channels use.
@@ -190,6 +192,7 @@ impl Source {
         let header = self.header(definitions)?;
         let cores = header.cores.unwrap_or(1);
         let commands = header.commands.clone();
+        let program_bytes = header.program_bytes;
         let mut constants = header.constants;
         let mut module = Module {
             name: self.name.clone(),
@@ -215,6 +218,7 @@ impl Source {
             let header = Header {
                 cores: Some(cores),
                 constants,
+                program_bytes,
                 ..Header::default()
             };
             let mut machine = Machine::new(
@@ -225,6 +229,9 @@ impl Source {
                 header,
             );
             machine.commands = commands.as_ref();
+            if let Some(bytes) = program_bytes {
+                machine.kernel.set_program_bytes(bytes)?;
+            }
             machine.block(&self.statements)?;
             let own = machine.channels.programs;
             if own.is_empty() && machine.kernel.segments().is_empty() {
@@ -600,11 +607,13 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             StmtKind::ProgramBytes(bytes) => {
-                if self.bound.is_some() {
-                    return Err("a command cannot set program_bytes".into());
-                }
                 let bytes = self.eval(bytes)?.size()?;
-                self.kernel.set_program_bytes(bytes)
+                let most = self.header.program_bytes.map_or(bytes, |b| b.max(bytes));
+                self.header.program_bytes = Some(most);
+                match self.bound {
+                    Some(_) => self.kernel.check_program_bytes(bytes),
+                    None => self.kernel.set_program_bytes(most),
+                }
             }
             StmtKind::Repeat { times, flag } => self.repeat(times, flag),
             StmtKind::Const {

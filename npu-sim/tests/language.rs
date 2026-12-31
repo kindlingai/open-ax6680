@@ -399,6 +399,36 @@ fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
 }
 
 #[test]
+fn a_resident_block_has_the_most_program_bytes_of_its_commands() {
+    let start = |own: &str, first: &str, tensor: u32| {
+        let command = |bytes: &str| {
+            format!(
+                "kernel k\n{bytes}\ninput x bf16[{tensor}, 512]\noutput y bf16[{tensor}, 512]\n\
+                 segment {{\n a = load x\n y[:] = store a\n}}"
+            )
+        };
+        let files = |name: &str| match name {
+            "first" => Ok(command(first)),
+            _ => Ok(command("")),
+        };
+        let text =
+            format!("kernel r\n{own}\nresident {{\n run a = \"first\"\n run b = \"second\"\n}}");
+        let module = Source::with_files(&text, &files)?.module(&[])?;
+        write_axmodel(&module).map(|_| module.ocm.start)
+    };
+    let default = start("", "", 8).expect("the default");
+    assert_eq!(start("", "program_bytes 480 * 1024", 8), Ok(0x83c00));
+    // The second command has the default space.
+    assert_eq!(start("", "program_bytes 65536", 8), Ok(default));
+    assert_eq!(
+        start("program_bytes 65536", "program_bytes 480 * 1024", 8),
+        Ok(0x83c00)
+    );
+    let error = start("", "program_bytes 4 << 20", 4096).expect_err("no space for the tensors");
+    assert!(error.contains("bytes of OCM"), "{error}");
+}
+
+#[test]
 fn a_list_of_rows_must_be_in_ocm_and_have_full_beats() {
     let build = |line: &str| {
         let source = format!(
