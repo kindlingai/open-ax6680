@@ -325,6 +325,8 @@ pub enum Value {
     Signals(String, u32),
     /// Tensors with one name. An empty position has no tensor yet.
     Array(Vec<Option<Slice>>),
+    /// A kept tensor, before the kernel has its segments.
+    Later,
 }
 
 impl Value {
@@ -361,6 +363,7 @@ impl Value {
             Self::Range(..) => "a range",
             Self::List(_) => "a list",
             Self::Tensor(_) => "a tensor",
+            Self::Later => "a tensor of a segment",
             Self::Array(_) => "an array of tensors",
             Self::Signal(_) => "a signal",
             Self::Signals(..) => "an array of signals",
