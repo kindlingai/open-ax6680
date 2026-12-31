@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.1](https://github.com/kindlingai/open-ax8860/compare/v0.7.0...v0.7.1) (2026-12-31)
+
+
+### Features
+
+* **ax-tinyc:** a resident kernel can start its next command ([#76](https://github.com/kindlingai/open-ax8860/issues/76)) ([8de9efa](https://github.com/kindlingai/open-ax8860/commit/8de9efa456d1ab11744508901eb2ae0a22eb41cc))
+
+
+### Bug Fixes
+
+* a tensor can have a size up to 4 GB ([#74](https://github.com/kindlingai/open-ax8860/issues/74)) ([b9ab3a0](https://github.com/kindlingai/open-ax8860/commit/b9ab3a040719bb2e9233bb2bc175b88bb9f2cecb))
+* **ax-sim:** share the DRAM rate over 8 channels and charge each microcode copy ([#75](https://github.com/kindlingai/open-ax8860/issues/75)) ([34aef9b](https://github.com/kindlingai/open-ax8860/commit/34aef9b942e2fed16c91b3b32da6095de0e23b26))
+* the DRAM time of loads with short lines ([#71](https://github.com/kindlingai/open-ax8860/issues/71)) ([1540d9e](https://github.com/kindlingai/open-ax8860/commit/1540d9e715428fa304c0b9e3306a688672e50892))
+
 ## [0.7.0](https://github.com/kindlingai/open-ax8860/compare/v0.6.1...v0.7.0) (2026-12-30)
 
 
