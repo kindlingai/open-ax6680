@@ -1,0 +1,264 @@
+//! Compiles kernels, and converts them to and from assembly text.
+use npu_tinyc::{
+    asm::{self, ChipAddress},
+    compile::{self, CodeTable, FloatType, Format, MatMul, Source},
+    pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3,
+};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::Path;
+
+const USAGE: &str = "usage:
+  npu-tinyc build <in.mxk> <out.axmodel|out.asm> [-D <name>=<value>]...
+  npu-tinyc flatten <in.mxk> <out.mxk> [-D <name>=<value>]...
+  npu-tinyc params <in.mxk> [-D <name>=<value>]...
+  npu-tinyc commands <in.mxk> [-D <name>=<value>]...
+  npu-tinyc asm <in.asm> <out.axmodel> [addresses file]
+  npu-tinyc disasm <in.axmodel> <out.asm>
+  npu-tinyc matmul <cores> <batch> <inputs> <outputs> <format> <plain|code table file> <out.asm>
+
+matmul formats:
+  s8:<scale>       S8 activations and results, S4 weights, one scale
+  g128:<results>   BF16 activations, S4 weights, an FP32 scale for each 128 inputs
+  g16:<results>    BF16 activations, S4 weights, an FP8 scale for each 16 inputs, with the shape
+                   [outputs / 128, inputs / 16, 128]
+  nvfp4:<results>  BF16 activations, FP4 weights, an FP8 scale for each 16 inputs
+  mxfp4:<results>  BF16 activations, FP4 weights, an E8M0 scale for each 32 inputs, with the shape
+                   [outputs / 128, inputs / 32, 128]
+  g<n>_<scale>:<results>
+                   BF16 activations, S4 weights, a scale for each n inputs, with the shape
+                   [outputs / 128, inputs / n, 128]: g16_fp32, g16_bf16, g16_fp8, g32_fp8,
+                   g128_fp32 or g128_fp8
+  s8_g<n>_<scale>:<results>
+                   the same with S8 activations: s8_g32_fp8, s8_g64_fp8, s8_g128_fp32 or
+                   s8_g128_fp8
+The results are bf16 or fp32. After the results, the g formats can have the 16 values of the weight
+codes -8 to 7, such as g16:bf16:-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7. Each must be an exact
+FP8_E4M3 value.
+
+An addresses file has a line <name>@<chip> <address> for each address in the C2C programs.
+For data, the value is the physical address divided by 32. For a signal of another chip, it is the
+physical address. For a signal of the same chip, it is the index of the sync register.";
+
+fn code_table(path: &str) -> Result<CodeTable, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut entries = Vec::new();
+    for entry in bytes.chunks(2) {
+        let entry = entry
+            .try_into()
+            .map_err(|_| format!("{path} has an odd size"))?;
+        entries.push(u16::from_le_bytes(entry));
+    }
+    let table = entries.try_into();
+    let table = table.map_err(|e: Vec<u16>| format!("{path} has {} entries, not 256", e.len()))?;
+    Ok(CodeTable(table))
+}
+
+fn format(text: &str) -> Result<Format, String> {
+    let unknown = || format!("unknown format: {text}");
+    let (name, value) = text.split_once(':').ok_or_else(unknown)?;
+    let (value, table) = match value.split_once(':') {
+        Some((value, table)) if name.starts_with('g') => (value, Some(table)),
+        _ => (value, None),
+    };
+    let values = match table {
+        Some(table) => {
+            let numbers: Result<Vec<f32>, _> = table.split(',').map(str::parse).collect();
+            pack_lut_fp8_e4m3(&numbers.map_err(|e| format!("{table}: {e}"))?)?
+        }
+        None => DEFAULT_S4_LUT_FP8_E4M3,
+    };
+    let results = || match value {
+        "bf16" => Ok(FloatType::Bf16),
+        "fp32" => Ok(FloatType::Fp32),
+        _ => Err(unknown()),
+    };
+    match name {
+        "s8" => Ok(Format::S8 {
+            scale: value
+                .parse()
+                .map_err(|_| format!("not a number: {value}"))?,
+        }),
+        "g128" => Ok(Format::group128(values, results()?)),
+        name => Format::named(name, values, results()?).ok_or_else(unknown),
+    }
+}
+
+fn matmul(args: &[String]) -> Result<(), String> {
+    let [cores, batch, inputs, outputs, numbers, weights, path] = args else {
+        return Err(USAGE.into());
+    };
+    let size = |text: &String| text.parse().map_err(|_| format!("not a size: {text}"));
+    let matmul = MatMul {
+        cores: size(cores)?,
+        batch: size(batch)?,
+        inputs: size(inputs)?,
+        outputs: size(outputs)?,
+        format: format(numbers)?,
+        codes: match weights.as_str() {
+            "plain" => None,
+            path => Some(code_table(path)?),
+        },
+    };
+    let text = asm::print(&matmul.module()?)?;
+    fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The values after each `-D`.
+fn definitions(args: &[String]) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, definition] if flag == "-D" => out.push(definition.as_str()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(out)
+}
+
+fn read_source(path: &str) -> Result<Source, String> {
+    Source::read(path.as_ref()).map_err(|e| format!("{path}: {e}"))
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let [input, output, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let module = read_source(input)?.module(&definitions(rest)?);
+    let module = module.map_err(|e| format!("{input}: {e}"))?;
+    let data = match output.ends_with(".asm") {
+        true => asm::print(&module)?.into_bytes(),
+        false => asm::write_axmodel(&module)?,
+    };
+    fs::write(output, data).map_err(|e| format!("{output}: {e}"))
+}
+
+/// Write a kernel, its included files and its parameters as one file.
+fn flatten(args: &[String]) -> Result<(), String> {
+    let [input, output, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let read = |path: &Path| {
+        let text = fs::read_to_string(path);
+        text.map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let path = Path::new(input);
+    let directory = path.parent().ok_or("the path has no file name")?;
+    let include = |name: &str| read(&directory.join(name));
+    let text = compile::flatten(&read(path)?, &include, &definitions(rest)?);
+    let text = text.map_err(|e| format!("{input}: {e}"))?;
+    fs::write(output, text).map_err(|e| format!("{output}: {e}"))
+}
+
+fn params(args: &[String]) -> Result<(), String> {
+    let [input, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let params = read_source(input)?.params(&definitions(rest)?);
+    for param in params.map_err(|e| format!("{input}: {e}"))? {
+        println!("{} = {}    # {}", param.name, param.value, param.domain);
+    }
+    Ok(())
+}
+
+fn commands(args: &[String]) -> Result<(), String> {
+    let [input, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let commands = read_source(input)?.commands(&definitions(rest)?);
+    let commands = commands.map_err(|e| format!("{input}: {e}"))?;
+    println!("{} words", commands.words);
+    for command in commands.commands {
+        let (name, select, table) = (command.name, command.select, command.table);
+        println!(
+            "{name}: set words {select:?} to 1, table address in words {table} and {}",
+            table + 1
+        );
+        let tensors = command.inputs.iter().map(|a| ("input", a));
+        let tensors = tensors.chain(command.outputs.iter().map(|a| ("output", a)));
+        for (row, (kind, tensor)) in tensors.enumerate() {
+            println!(
+                "  row {row}: {kind} {} {:?}{:?}",
+                tensor.name, tensor.element, tensor.shape
+            );
+        }
+        let arguments = command.inputs.len() + command.outputs.len();
+        for (row, remote) in (arguments..).zip(command.remote) {
+            println!("  row {row}: {} of chip {}", remote.name, remote.chip);
+        }
+        for flag in command.flags {
+            println!(
+                "  flag {}: {} words from {}",
+                flag.name, flag.count, flag.word
+            );
+        }
+    }
+    Ok(())
+}
+
+fn addresses(path: &str) -> Result<HashMap<ChipAddress, u64>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut addresses = HashMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let incorrect = || format!("{path}: expected <name>@<chip> <address>, not {line}");
+        let (of, value) = line.split_once(' ').ok_or_else(incorrect)?;
+        let (name, chip) = of.split_once('@').ok_or_else(incorrect)?;
+        let digits = value.trim().strip_prefix("0x").ok_or_else(incorrect)?;
+        let of = ChipAddress {
+            name: name.into(),
+            chip: chip.parse().map_err(|_| incorrect())?,
+        };
+        let value = u64::from_str_radix(digits, 16).map_err(|_| incorrect())?;
+        if addresses.insert(of, value).is_some() {
+            return Err(format!("{path} has two addresses for {name}@{chip}"));
+        }
+    }
+    Ok(addresses)
+}
+
+fn assemble(args: &[String]) -> Result<(), String> {
+    let (input, output, table) = match args {
+        [input, output] => (input, output, None),
+        [input, output, table] => (input, output, Some(table)),
+        _ => return Err(USAGE.into()),
+    };
+    let text = fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+    let mut module = asm::parse(&text).map_err(|e| format!("{input}: {e}"))?;
+    if let Some(table) = table {
+        let addresses = addresses(table)?;
+        let link = module.link.as_mut();
+        let link = link.ok_or_else(|| format!("{input} has no C2C programs"))?;
+        link.bind(|of| addresses.get(of).copied());
+    }
+    let axmodel = asm::write_axmodel(&module).map_err(|e| format!("{input}: {e}"))?;
+    fs::write(output, axmodel).map_err(|e| format!("{output}: {e}"))
+}
+
+fn disassemble(args: &[String]) -> Result<(), String> {
+    let [input, output] = args else {
+        return Err(USAGE.into());
+    };
+    let axmodel = fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let module = asm::read_axmodel(&axmodel).map_err(|e| format!("{input}: {e}"))?;
+    let text = asm::print(&module).map_err(|e| format!("{input}: {e}"))?;
+    fs::write(output, text).map_err(|e| format!("{output}: {e}"))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let result = match args.get(1).map(String::as_str) {
+        Some("matmul") => matmul(&args[2..]),
+        Some("build") => build(&args[2..]),
+        Some("flatten") => flatten(&args[2..]),
+        Some("params") => params(&args[2..]),
+        Some("commands") => commands(&args[2..]),
+        Some("asm") => assemble(&args[2..]),
+        Some("disasm") => disassemble(&args[2..]),
+        _ => Err(USAGE.into()),
+    };
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}

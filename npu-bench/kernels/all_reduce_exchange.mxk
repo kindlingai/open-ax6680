@@ -1,0 +1,36 @@
+# All chips get the sum of the data of all chips. In each round, both chips of a pair add all the
+# data. This moves more data than `all_reduce_halving`, but in half as many transfers.
+kernel all_reduce_exchange
+
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+# The data has `channels * lines * width` elements. A line is `width` elements.
+param lines = 1
+param width = 5120
+
+# Each round reads one of the tensors and writes the other one. `data0` has the data and then the
+# sum. `data1` has no useful data.
+for i in 0..2 {
+    input data[i] bf16[channels, lines, width]
+}
+chip rank
+include "pairs.mxk"
+
+for c in 0..channels {
+    channel c {
+        for r in 0..rounds {
+            let block = 2 << (r + c) % rounds
+            let at = rank % block
+            let peer = rank - at + block - 1 - at
+            let from = r % 2
+            let index = c * rounds + r
+            meet(ready, index, peer)
+            data[1 - from][c] = link.add(data[from][c]@peer, data[from][c])
+            meet(done, index, peer)
+        }
+        if rounds % 2 == 1 {
+            data[0][c] = link.copy(data[1][c])
+        }
+    }
+}

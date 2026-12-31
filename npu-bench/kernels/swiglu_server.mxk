@@ -1,0 +1,6 @@
+kernel server
+cores 4
+resident {
+    run one  = "swiglu.mxk" (rows = 64, width = 2048)
+    run many = "swiglu.mxk" (rows = 1024, width = 2048)
+}

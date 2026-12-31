@@ -1,0 +1,16 @@
+# All chips get the sum of the data of all chips.
+kernel all_reduce_halving
+
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+# The data has `chips * channels * lines * width` elements. A line is `width` elements.
+param lines = 1
+param width = 5120
+
+let chips = 1 << rounds
+input data bf16[channels * chips, lines, width]
+chip rank
+include "halving.mxk"
+
+all_reduce(data)

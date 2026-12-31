@@ -1,6 +1,0 @@
-kernel server
-cores 4
-resident {
-    run one  = "swiglu.axk" (rows = 64, width = 2048)
-    run many = "swiglu.axk" (rows = 1024, width = 2048)
-}

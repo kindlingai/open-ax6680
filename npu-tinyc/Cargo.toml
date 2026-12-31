@@ -1,0 +1,18 @@
+[package]
+name = "open-npu-tinyc"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+edition = "2021"
+description = "Kernel compiler, assembler and disassembler for maix2027 .axmodel files"
+
+[lib]
+name = "npu_tinyc"
+
+[[bin]]
+name = "npu-tinyc"
+path = "src/main.rs"
+
+[dependencies]
+flatbuffers = "26.12.11"
