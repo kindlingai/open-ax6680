@@ -1,0 +1,19 @@
+[package]
+name = "open-npu-bench"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+edition = "2021"
+description = "Benchmark and correctness test for .axmodel kernels on maix2027 devices"
+
+[[bin]]
+name = "npu-bench"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+open-npu-tinyc.workspace = true
+
+[dev-dependencies]
+open-npu-sim = { path = "../npu-sim" }

@@ -35,35 +35,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "open-ax8860-bench"
+name = "open-npu-bench"
 version = "0.7.2"
 dependencies = [
  "libloading",
- "open-ax8860-sim",
- "open-ax8860-tinyc",
+ "open-npu-sim",
+ "open-npu-tinyc",
 ]
 
 [[package]]
-name = "open-ax8860-client"
+name = "open-npu-client"
 version = "0.7.2"
 
 [[package]]
-name = "open-ax8860-prof"
-version = "0.7.2"
-dependencies = [
- "open-ax8860-tinyc",
-]
-
-[[package]]
-name = "open-ax8860-sim"
+name = "open-npu-prof"
 version = "0.7.2"
 dependencies = [
- "open-ax8860-client",
- "open-ax8860-tinyc",
+ "open-npu-tinyc",
 ]
 
 [[package]]
-name = "open-ax8860-tinyc"
+name = "open-npu-sim"
+version = "0.7.2"
+dependencies = [
+ "open-npu-client",
+ "open-npu-tinyc",
+]
+
+[[package]]
+name = "open-npu-tinyc"
 version = "0.7.2"
 dependencies = [
  "flatbuffers",

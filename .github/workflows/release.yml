@@ -100,7 +100,7 @@ jobs:
             local dist="$RUNNER_TEMP/$target"
             mkdir "$dist"
             cp LICENSE "$dist"
-            for tool in ax-bench ax-prof ax-sim ax-tinyc; do
+            for tool in npu-bench npu-prof npu-sim npu-tinyc; do
               cp "target/$target/release/$tool$ext" "$dist"
             done
             # The vendor libraries are for Linux, so Windows programs do not use the client.
@@ -112,13 +112,13 @@ jobs:
               done
             fi
             case "$archive" in
-              tar.gz) tar -czf "artifacts/open-ax8860-$target.tar.gz" -C "$dist" . ;;
-              zip) python3 -m zipfile -c "artifacts/open-ax8860-$target.zip" "$dist"/* ;;
+              tar.gz) tar -czf "artifacts/open-npu-$target.tar.gz" -C "$dist" . ;;
+              zip) python3 -m zipfile -c "artifacts/open-npu-$target.zip" "$dist"/* ;;
             esac
           }
-          package x86_64-unknown-linux-gnu "" tar.gz libax_client.so
-          package aarch64-unknown-linux-gnu "" tar.gz libax_client.so
-          package aarch64-apple-darwin "" tar.gz libax_client.dylib
+          package x86_64-unknown-linux-gnu "" tar.gz libnpu_client.so
+          package aarch64-unknown-linux-gnu "" tar.gz libnpu_client.so
+          package aarch64-apple-darwin "" tar.gz libnpu_client.dylib
           package x86_64-pc-windows-gnu .exe zip
 
       - name: Run kernels in the packaged server
@@ -126,16 +126,16 @@ jobs:
           set -euo pipefail
           dist="$RUNNER_TEMP/run"
           mkdir "$dist"
-          tar -xzf artifacts/open-ax8860-x86_64-unknown-linux-gnu.tar.gz -C "$dist"
-          "$dist/ax-sim" serve > "$RUNNER_TEMP/serve.log" &
+          tar -xzf artifacts/open-npu-x86_64-unknown-linux-gnu.tar.gz -C "$dist"
+          "$dist/npu-sim" serve > "$RUNNER_TEMP/serve.log" &
           timeout 10 bash -c 'until grep -q listening "$0"; do sleep 0.1; done' "$RUNNER_TEMP/serve.log"
-          export AX_SYS_LIB="$dist/lib/libax_sys.so" AX_ENGINE_LIB="$dist/lib/libax_engine.so"
-          "$dist/ax-bench" test s8_1c_b1_1024x1024 silu_gate_nvfp4_1c_b12 echo_100
+          export NPU_SYS_LIB="$dist/lib/libax_sys.so" NPU_ENGINE_LIB="$dist/lib/libax_engine.so"
+          "$dist/npu-bench" test s8_1c_b1_1024x1024 silu_gate_nvfp4_1c_b12 echo_100
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: open-ax8860
+          name: open-npu
           path: artifacts/
           if-no-files-found: error
 

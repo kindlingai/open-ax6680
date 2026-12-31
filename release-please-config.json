@@ -63,7 +63,7 @@
   "packages": {
     ".": {
       "release-type": "simple",
-      "package-name": "open-ax8860",
+      "package-name": "open-npu",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
         {
@@ -74,37 +74,37 @@
         {
           "type": "toml",
           "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies['open-ax8860-tinyc'].version"
+          "jsonpath": "$.workspace.dependencies['open-npu-tinyc'].version"
         },
         {
           "type": "toml",
           "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies['open-ax8860-client'].version"
+          "jsonpath": "$.workspace.dependencies['open-npu-client'].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='open-ax8860-bench')].version"
+          "jsonpath": "$.package[?(@.name.value=='open-npu-bench')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='open-ax8860-client')].version"
+          "jsonpath": "$.package[?(@.name.value=='open-npu-client')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='open-ax8860-prof')].version"
+          "jsonpath": "$.package[?(@.name.value=='open-npu-prof')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='open-ax8860-sim')].version"
+          "jsonpath": "$.package[?(@.name.value=='open-npu-sim')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='open-ax8860-tinyc')].version"
+          "jsonpath": "$.package[?(@.name.value=='open-npu-tinyc')].version"
         }
       ]
     }

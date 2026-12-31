@@ -1,0 +1,21 @@
+# Gated experts with products from nvfp4.mxk. The kernel has the parameters `hidden` and `inner`.
+
+# Products of 128 outputs that have their weights in one load.
+param gate_up_joined = 2 in [1, 2, 4, 8]
+param down_joined = 4 in [1, 2, 4, 8, 16]
+
+# total = previous + scales[1] * down(silu(scales[0] * gate(x)) * scales[0] * up(x))
+def expert(total, previous, is_first, x, scales, gate_up, gate_up_scales, down, down_scales, silu_table, unit) {
+    buffer factors bf16[1, 2 * inner]
+    buffer result bf16[1, hidden]
+    product(factors, x, gate_up, gate_up_scales, hidden, 2 * inner, gate_up_joined, div_ceil(2 * inner / 128, gate_up_joined))
+    scaled = teng.mul(factors, scales[0, 0]) on teng[unit]
+    g = teng.silu(silu_table, scaled[:, ..inner]) on teng[unit]
+    h = teng.mul(g, scaled[:, inner..]) on teng[unit]
+    product(result, h, down, down_scales, inner, hidden, down_joined, div_ceil(hidden / 128, down_joined))
+    if is_first {
+        total[:] = teng.mul(result, scales[1, 0]) on teng[unit]
+    } else {
+        total[:] = teng.mul_add(result, scales[1, 0], previous) on teng[unit]
+    }
+}

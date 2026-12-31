@@ -1,0 +1,20 @@
+[package]
+name = "open-npu-sim"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+edition = "2021"
+description = "Functional and latency simulator for maix2027 kernels, with a server for programs that use the vendor runtime"
+
+[lib]
+name = "npu_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "npu-sim"
+path = "src/main.rs"
+
+[dependencies]
+open-npu-client.workspace = true
+open-npu-tinyc.workspace = true

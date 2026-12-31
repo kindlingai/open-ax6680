@@ -1,6 +1,6 @@
-# open-ax8860
+# open-npu
 
-A kernel language, compiler and simulator for the Axera AX8860P (Neutron v7), in pure Rust. You do not need the vendor compiler or a board to write, test and time a kernel.
+A kernel language, compiler and simulator for the maix2027, in pure Rust. You do not need the vendor compiler or a board to write, test and time a kernel.
 
 ```
 # y = silu(a) * b
@@ -36,11 +36,11 @@ segment {
 This is a complete kernel. The compiler gives each value its place in OCM, starts each job as soon as its data is there, and makes the cores and units wait for each other.
 
 ## Crates
-- `ax-tinyc`: compiler, assembler and disassembler for `.axmodel` files
-- `ax-sim`: simulator for the results and the time of a kernel, with a server for programs that use the vendor runtime
-- `ax-client`: the C functions of the vendor runtime, for programs that use the `ax-sim` server
-- `ax-bench`: benchmark and correctness test on a device
-- `ax-prof`: use reports and timelines
+- `npu-tinyc`: compiler, assembler and disassembler for `.axmodel` files
+- `npu-sim`: simulator for the results and the time of a kernel, with a server for programs that use the vendor runtime
+- `npu-client`: the C functions of the vendor runtime, for programs that use the `npu-sim` server
+- `npu-bench`: benchmark and correctness test on a device
+- `npu-prof`: use reports and timelines
 
 ## Build & Test
 ```sh
@@ -50,10 +50,10 @@ cargo build --release
 
 ## Usage
 ```sh
-ax-tinyc build kernel.axk kernel.axmodel -D batch=8   # compile a kernel
-ax-tinyc params kernel.axk                            # list its parameters
-ax-sim kernel.axmodel                                 # predict its time
-ax-bench kernel.axmodel 200                           # measure its time on a device
+npu-tinyc build kernel.mxk kernel.axmodel -D batch=8   # compile a kernel
+npu-tinyc params kernel.mxk                            # list its parameters
+npu-sim kernel.axmodel                                 # predict its time
+npu-bench kernel.axmodel 200                           # measure its time on a device
 ```
 
 ## The Language
@@ -61,8 +61,8 @@ ax-bench kernel.axmodel 200                           # measure its time on a de
 **Parameters are knobs.** A `param` has a default and its valid values, and `-D` sets it. You tune a kernel without a change to its code:
 
 ```sh
-ax-tinyc build ax-bench/kernels/swiglu.axk swiglu.axmodel -D block=4
-ax-sim swiglu.axmodel
+npu-tinyc build npu-bench/kernels/swiglu.mxk swiglu.axmodel -D block=4
+npu-sim swiglu.axmodel
 ```
 
 | `n_cores` | `block` | Predicted time on the cores |
@@ -75,7 +75,7 @@ ax-sim swiglu.axmodel
 **Shapes are checked.** Tensors have a type and a shape, and slices are `[from..to]` or `[from..+length]`. An error has the line and the reason:
 
 ```text
-swiglu.axk: line 25: an operand is bf16[16, 8], but this job needs bf16[16, 2048]
+swiglu.mxk: line 25: an operand is bf16[16, 8], but this job needs bf16[16, 2048]
 ```
 
 **You choose how close to the hardware you are.** For `teng.mul(a, b)` the compiler selects a vector unit, and `teng.mul(a, b) on teng[0]` uses the first one. The compiler unrolls loops and resolves `if`, `let` and `def`, so a segment has no branches on the device.
@@ -113,31 +113,31 @@ channel 0 {
 kernel server
 cores 4
 resident {
-    run one  = "swiglu.axk" (rows = 64, width = 2048)
-    run many = "swiglu.axk" (rows = 1024, width = 2048)
+    run one  = "swiglu.mxk" (rows = 64, width = 2048)
+    run many = "swiglu.mxk" (rows = 1024, width = 2048)
 }
 ```
 
-`ax-tinyc commands` lists the words and the tensors of each command.
+`npu-tinyc commands` lists the words and the tensors of each command.
 
-**A kernel can be one file.** `ax-tinyc flatten` puts a kernel, the files that it includes and the values of its parameters in one `.axk` file. The first line has the values, such as `kernel swiglu (rows = 64, width = 2048)`.
+**A kernel can be one file.** `npu-tinyc flatten` puts a kernel, the files that it includes and the values of its parameters in one `.mxk` file. The first line has the values, such as `kernel swiglu (rows = 64, width = 2048)`.
 
 ## Example Kernels
 
 | Kernel | Shows |
 |---|---|
-| [`swiglu.axk`](ax-bench/kernels/swiglu.axk) | The kernel at the top of this page |
-| [`silu_gate_nvfp4.axk`](ax-bench/kernels/silu_gate_nvfp4.axk) | The same function on the results of a product with FP4 weights |
-| [`matmul_nvfp4.axk`](ax-bench/kernels/matmul_nvfp4.axk) | A product with FP4 weights on 1 or 4 cores. [`matmul.axk`](ax-bench/kernels/matmul.axk) has its loops |
-| [`experts_nvfp4.axk`](ax-bench/kernels/experts_nvfp4.axk) | Gated experts that run on different cores, and the sum of their results |
-| [`echo.axk`](ax-bench/kernels/echo.axk) | A kernel that stays on the device and waits for the host |
-| [`all_reduce_exchange.axk`](ax-bench/kernels/all_reduce_exchange.axk) | A sum over several chips |
-| [`matmul_all_reduce.axk`](ax-bench/kernels/matmul_all_reduce.axk) | A product and a sum over several chips in one launch |
-| [`resident_matmul_all_reduce.axk`](ax-bench/kernels/resident_matmul_all_reduce.axk) | A `resident` block that keeps other kernels on the chips as commands |
+| [`swiglu.mxk`](npu-bench/kernels/swiglu.mxk) | The kernel at the top of this page |
+| [`silu_gate_nvfp4.mxk`](npu-bench/kernels/silu_gate_nvfp4.mxk) | The same function on the results of a product with FP4 weights |
+| [`matmul_nvfp4.mxk`](npu-bench/kernels/matmul_nvfp4.mxk) | A product with FP4 weights on 1 or 4 cores. [`matmul.mxk`](npu-bench/kernels/matmul.mxk) has its loops |
+| [`experts_nvfp4.mxk`](npu-bench/kernels/experts_nvfp4.mxk) | Gated experts that run on different cores, and the sum of their results |
+| [`echo.mxk`](npu-bench/kernels/echo.mxk) | A kernel that stays on the device and waits for the host |
+| [`all_reduce_exchange.mxk`](npu-bench/kernels/all_reduce_exchange.mxk) | A sum over several chips |
+| [`matmul_all_reduce.mxk`](npu-bench/kernels/matmul_all_reduce.mxk) | A product and a sum over several chips in one launch |
+| [`resident_matmul_all_reduce.mxk`](npu-bench/kernels/resident_matmul_all_reduce.mxk) | A `resident` block that keeps other kernels on the chips as commands |
 
-A kernel for several chips needs the addresses of the other chips. Build it to an `.asm` file, and give the addresses to `ax-tinyc asm`.
+A kernel for several chips needs the addresses of the other chips. Build it to an `.asm` file, and give the addresses to `npu-tinyc asm`.
 
-## Neutron v7 Dispatcher ISA (64-bit LE words)
+## Dispatcher ISA (64-bit LE words)
 Opcodes (`bits[7:0]`):
 
 | Op | Name | Description |

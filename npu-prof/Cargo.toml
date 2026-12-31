@@ -1,0 +1,18 @@
+[package]
+name = "open-npu-prof"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+edition = "2021"
+description = "NPU use reports, timelines and .axmodel instruction counts for maix2027"
+
+[lib]
+name = "npu_prof"
+
+[[bin]]
+name = "npu-prof"
+path = "src/main.rs"
+
+[dependencies]
+open-npu-tinyc.workspace = true
