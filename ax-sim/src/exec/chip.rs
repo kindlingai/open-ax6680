@@ -323,10 +323,12 @@ fn add(gprs: &mut Gprs, kind: u8, x: u8, y: u8, imm: u32) -> Result<(), String> 
     const SET_IMM: u8 = AddType::SetImm as u8;
     const ADD_IMM: u8 = AddType::AddImm as u8;
     const SET_GPR_AND_IMM: u8 = AddType::SetGprAndImm as u8;
+    const ADD_GPR: u8 = AddType::AddGpr as u8;
     let value = match kind {
         SET_IMM => imm,
         ADD_IMM => gpr(gprs, x)?.wrapping_add(imm),
         SET_GPR_AND_IMM => gpr(gprs, y)?.wrapping_add(imm),
+        ADD_GPR => gpr(gprs, x)?.wrapping_add(gpr(gprs, y)?),
         _ => return Err(format!("ADD type {kind} is not supported")),
     };
     gprs[x as usize] = Some(value);

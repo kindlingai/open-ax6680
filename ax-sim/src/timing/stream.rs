@@ -2,7 +2,7 @@
 
 use super::cost::Costs;
 use super::unit::{Regs, REG_START};
-use ax_tinyc::isa::{Decoded, SyncOp};
+use ax_tinyc::isa::{AddType, Decoded, SyncOp};
 use ax_tinyc::regs::system_dma;
 use std::collections::VecDeque;
 
@@ -65,12 +65,22 @@ impl Gprs {
     }
 
     pub fn add(&mut self, kind: u8, x: u8, y: u8, imm: u32) -> Result<(), String> {
-        const SET_GPR_AND_IMM: u8 = 2;
-        if kind != SET_GPR_AND_IMM {
-            return Err(format!("ADD type {kind} is not supported"));
-        }
-        self.values[x as usize] = self.get(y).map(|v| v.wrapping_add(imm));
-        self.constant_parts[x as usize] = self.constant_parts[y as usize].wrapping_add(imm);
+        const SET_GPR_AND_IMM: u8 = AddType::SetGprAndImm as u8;
+        const ADD_GPR: u8 = AddType::AddGpr as u8;
+        let constant_part = |index: u8| self.constant_parts[index as usize];
+        let (value, constant) = match kind {
+            SET_GPR_AND_IMM => (
+                self.get(y).map(|v| v.wrapping_add(imm)),
+                constant_part(y).wrapping_add(imm),
+            ),
+            ADD_GPR => (
+                self.get(x).zip(self.get(y)).map(|(a, b)| a.wrapping_add(b)),
+                constant_part(x).wrapping_add(constant_part(y)),
+            ),
+            _ => return Err(format!("ADD type {kind} is not supported")),
+        };
+        self.values[x as usize] = value;
+        self.constant_parts[x as usize] = constant;
         Ok(())
     }
 }

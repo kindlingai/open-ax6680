@@ -39,6 +39,8 @@ enum Cached {
     Scalar(u32),
     /// Result of an address calculation.
     Sum,
+    /// The same, and a number of bytes that the kernel calculated.
+    SumAndStart,
     /// Base of the sync registers that cores share, from the pointer with this index.
     SharedSync(u32),
 }
@@ -198,20 +200,29 @@ impl Stream {
     fn dram_address(&mut self, from: &DramAddress, address: u32, base_reg: u8, address_reg: u8) {
         let pointer = self.load_cached(Cached::Pointer(from.pointer_at), from.pointer_at, 2);
         self.move_gprs(pointer, base_reg, 2);
-        match from.offset_at {
-            Some(scalar) => {
-                let offset = self.load_cached(Cached::Scalar(scalar), scalar, 1);
-                let (sum, _) = self.gpr(Cached::Sum, 1);
-                self.insts.push(Inst::add(
-                    AddType::SetGprAndImm,
-                    sum,
-                    offset,
-                    address as i32,
-                ));
-                self.move_gprs(sum, address_reg, 1);
-            }
-            None => self.set(address_reg, address),
+        let offset = from
+            .offset_at
+            .map(|scalar| self.load_cached(Cached::Scalar(scalar), scalar, 1));
+        if offset.is_none() && from.start.is_none() {
+            self.set(address_reg, address);
+            return;
         }
+        // One entry for both, so that the start does not replace the sum.
+        let (sum, _) = match from.start {
+            Some(_) => self.gpr(Cached::SumAndStart, 2),
+            None => self.gpr(Cached::Sum, 1),
+        };
+        self.insts.push(match offset {
+            Some(offset) => Inst::add(AddType::SetGprAndImm, sum, offset, address as i32),
+            None => Inst::add(AddType::SetImm, sum, 0, address as i32),
+        });
+        if let Some((_, start_at)) = from.start {
+            let start = sum + 1;
+            self.insts
+                .push(Inst::ldm_eu(start, 0, 0, start_at / 4, false, 0));
+            self.insts.push(Inst::add(AddType::AddGpr, sum, start, 0));
+        }
+        self.move_gprs(sum, address_reg, 1);
     }
 
     /// A transfer of an SDMA system stream in DRAM. The core of the unit supplies the addresses.
@@ -338,6 +349,7 @@ mod tests {
                 let from = DramAddress {
                     pointer_at,
                     offset_at: Some(1024 + pointer_at),
+                    start: None,
                     crc: 0,
                 };
                 let view = View {
