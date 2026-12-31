@@ -63,9 +63,10 @@ enum Event {
     /// The active job of a lane finished its current part.
     Part(At),
     DramStart(At, DramTransfer),
-    /// SDMA gives a store to the buffer of the DRAM. The unit does not wait for the DRAM.
+    /// SDMA starts to give the data of a store to the DRAM.
     StoreStart(At, DramTransfer),
-    StoreDone(At),
+    /// All data of a store is out of OCM.
+    StoreSent(At),
     DramDone(u64),
 }
 
@@ -159,6 +160,10 @@ struct Unit {
     kind: UnitKind,
     slots: Vec<Slot>,
     lanes: [Lane; LANES],
+    /// Bytes of the started stores that are not in DRAM.
+    storing: f64,
+    /// A store is out of OCM and waits until the buffer has space for its data.
+    store_waits: bool,
     busy: f64,
 }
 
@@ -180,6 +185,8 @@ impl Unit {
             slots,
             lanes: Default::default(),
             busy: 0.0,
+            storing: 0.0,
+            store_waits: false,
         }
     }
 
@@ -278,7 +285,8 @@ struct Engine<'a> {
     /// Sync registers that all cores share.
     shared_sync: HashMap<u16, u16>,
     shared_sync_changed: bool,
-    dram: Dram<Option<At>>,
+    /// The owner of a transfer is its stream, and the bytes that it stores.
+    dram: Dram<(At, f64)>,
     /// A `DramDone` event is valid only if it has the current generation.
     dram_generation: u64,
 }
@@ -399,26 +407,32 @@ impl<'a> Engine<'a> {
                     self.settle(at.core)?;
                 }
                 Event::DramStart(at, transfer) => {
-                    self.dram.add(self.now, Some(at), &transfer);
+                    self.dram.add(self.now, (at, 0.0), &transfer);
                     self.schedule_dram();
                 }
                 Event::StoreStart(at, transfer) => {
-                    self.dram.add(self.now, None, &transfer);
+                    self.unit(at).storing += transfer.bytes;
+                    self.dram.add(self.now, (at, transfer.bytes), &transfer);
                     self.schedule_dram();
                     let cycles = transfer.bytes / BEAT_BYTES as f64;
-                    self.schedule(cycles, Event::StoreDone(at));
+                    self.schedule(cycles, Event::StoreSent(at));
                 }
-                Event::StoreDone(at) => {
-                    self.end_dram(at)?;
-                    self.settle(at.core)?;
+                Event::StoreSent(at) => {
+                    self.unit(at).store_waits = true;
+                    self.end_store(at)?;
                 }
                 Event::DramDone(generation) => {
                     if generation != self.dram_generation {
                         continue;
                     }
-                    for at in self.dram.take_done(self.now).into_iter().flatten() {
-                        self.end_dram(at)?;
-                        self.settle(at.core)?;
+                    for (at, stored) in self.dram.take_done(self.now) {
+                        if stored > 0.0 {
+                            self.unit(at).storing -= stored;
+                            self.end_store(at)?;
+                        } else {
+                            self.end_dram(at)?;
+                            self.settle(at.core)?;
+                        }
                     }
                     self.schedule_dram();
                 }
@@ -658,12 +672,24 @@ impl<'a> Engine<'a> {
         let last = self.unit(at).slots[at.index].transfers.back_mut();
         last.expect("transfer exists").dram = DramState::Active;
         let writes = self.unit(at).slots[at.index].port == Port::WriteSystem;
-        let event = if writes && transfer.bytes <= self.costs.store_buffer {
+        let event = if writes {
             Event::StoreStart(at, transfer)
         } else {
             Event::DramStart(at, transfer)
         };
         self.schedule(self.costs.dram_latency, event);
+    }
+
+    /// Complete the store that waits, if the buffer has space for its data.
+    fn end_store(&mut self, at: At) -> Result<(), String> {
+        let space = self.costs.store_buffer;
+        let unit = self.unit(at);
+        if !unit.store_waits || unit.storing > space {
+            return Ok(());
+        }
+        unit.store_waits = false;
+        self.end_dram(at)?;
+        self.settle(at.core)
     }
 
     fn end_dram(&mut self, at: At) -> Result<(), String> {

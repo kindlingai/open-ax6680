@@ -39,6 +39,30 @@ fn a_matmul_is_as_fast_as_the_built_in_one() {
 }
 
 #[test]
+fn stores_are_not_faster_than_the_dram() {
+    const STORES: &str = "kernel stores
+cores 4
+input x bf16[2, 8192]
+output y bf16[4, 1024, 8192]
+segment {
+    buffer a bf16[2, 8192]
+    a[:] = load x
+    for i in 0..512 {
+        y[core, 2 * i..+2, :] = store a
+    }
+}";
+    let module = Source::parse(STORES).expect("a source").module(&[]);
+    let axmodel = write_axmodel(&module.expect("a module")).expect("a kernel");
+    let costs = Costs::AX8860P;
+    let report = simulate(&axmodel, &costs).expect("a time");
+    // Two SDMA units of each core can have data in the buffer when the kernel stops.
+    let stored = 4.0 * 1024.0 * 16_384.0 - 8.0 * costs.store_buffer;
+    let least = stored / costs.dram_bytes;
+    let time = report.total - report.launch;
+    assert!((least..1.1 * least).contains(&time), "{time}: {least}");
+}
+
+#[test]
 fn a_resident_matmul_takes_the_measured_time() {
     const RESIDENT: &str = "kernel resident
 cores 4
