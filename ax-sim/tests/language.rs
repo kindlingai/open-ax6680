@@ -2,7 +2,7 @@
 use ax_sim::timing::{simulate, Costs};
 use ax_tinyc::asm::{print, write_axmodel, Module};
 use ax_tinyc::axmodel::{core_programs, find_core_streams};
-use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
+use ax_tinyc::compile::{flatten, FloatType, Format, MatMul, Source};
 use ax_tinyc::isa::Decoded;
 use std::collections::HashSet;
 
@@ -461,4 +461,36 @@ fn selected_rows_share_the_dram_rate() {
     // Each core asks for 64 bytes in a cycle in each direction, and DRAM moves 216 in all.
     let least = 4.0 * moved / Costs::AX8860P.dram_bytes;
     assert!(reports[1].core_cycles[0] >= least);
+}
+
+#[test]
+fn one_file_gives_the_same_kernel() {
+    const INNER: &str = "param n = 1 in 1..=8 step 1\nparam scale = 1.0\n";
+    const LOOP: &str = "for i in 0..n {\n    include \"body\"  # each row\n}\n";
+    const BODY: &str =
+        "segment {\n a = load x[i]\n one = load s\n buffer b fp32[64]\n b[:] = teng.mul(a, one)\n y[i, :] = store b\n}\n";
+    let read = |name: &str| match name {
+        "params" => Ok(INNER.to_string()),
+        "loop" => Ok(LOOP.to_string()),
+        "body" => Ok(BODY.to_string()),
+        _ => Err(format!("no file has the name {name}")),
+    };
+    let source = "# A comment.\nkernel k  # a name\ninclude \"params\"
+input x fp32[n, 64]\noutput y fp32[n, 64]\nconst s = teng.fp32(scale)\ninclude \"loop\"\n";
+    let definitions = ["n=3", "scale=2.5"];
+    let build = |source: &Source, definitions: &[&str]| {
+        let module = source.module(definitions).expect("a module");
+        print(&module).expect("a text")
+    };
+    let files = Source::with_files(source, &read).expect("a source");
+    let flat = flatten(source, &read, &definitions).expect("one file");
+    let one = Source::parse(&flat).expect("a source");
+    assert_eq!(build(&one, &[]), build(&files, &definitions));
+    assert_eq!(build(&one, &["n=2"]), build(&files, &["n=2", "scale=2.5"]));
+
+    let none = |_: &str| Err("no files".into());
+    assert_eq!(flatten(&flat, &none, &[]).as_ref(), Ok(&flat));
+    let error = |definition| flatten(&flat, &none, &[definition]).expect_err("an error");
+    assert!(error("m=1").contains("the file has no parameter m"));
+    assert!(error("n=1").contains("n is defined more than once"));
 }

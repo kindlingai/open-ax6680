@@ -1,15 +1,17 @@
 //! Compiles kernels, and converts them to and from assembly text.
 use ax_tinyc::{
     asm::{self, ChipAddress},
-    compile::{CodeTable, FloatType, Format, MatMul, Source},
+    compile::{self, CodeTable, FloatType, Format, MatMul, Source},
     pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3,
 };
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::path::Path;
 
 const USAGE: &str = "usage:
   ax-tinyc build <in.axk> <out.axmodel|out.asm> [-D <name>=<value>]...
+  ax-tinyc flatten <in.axk> <out.axk> [-D <name>=<value>]...
   ax-tinyc params <in.axk> [-D <name>=<value>]...
   ax-tinyc commands <in.axk> [-D <name>=<value>]...
   ax-tinyc asm <in.asm> <out.axmodel> [addresses file]
@@ -132,6 +134,23 @@ fn build(args: &[String]) -> Result<(), String> {
     fs::write(output, data).map_err(|e| format!("{output}: {e}"))
 }
 
+/// Write a kernel, its included files and its parameters as one file.
+fn flatten(args: &[String]) -> Result<(), String> {
+    let [input, output, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let read = |path: &Path| {
+        let text = fs::read_to_string(path);
+        text.map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let path = Path::new(input);
+    let directory = path.parent().ok_or("the path has no file name")?;
+    let include = |name: &str| read(&directory.join(name));
+    let text = compile::flatten(&read(path)?, &include, &definitions(rest)?);
+    let text = text.map_err(|e| format!("{input}: {e}"))?;
+    fs::write(output, text).map_err(|e| format!("{output}: {e}"))
+}
+
 fn params(args: &[String]) -> Result<(), String> {
     let [input, rest @ ..] = args else {
         return Err(USAGE.into());
@@ -231,6 +250,7 @@ fn main() {
     let result = match args.get(1).map(String::as_str) {
         Some("matmul") => matmul(&args[2..]),
         Some("build") => build(&args[2..]),
+        Some("flatten") => flatten(&args[2..]),
         Some("params") => params(&args[2..]),
         Some("commands") => commands(&args[2..]),
         Some("asm") => assemble(&args[2..]),
