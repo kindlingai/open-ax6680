@@ -425,3 +425,33 @@ fn a_buffer_can_have_data_of_different_types() {
     let error = build("fp8[8, 128] of a").expect_err("two times the data");
     assert!(error.contains("is not all data of"), "{error}");
 }
+
+#[test]
+fn selected_rows_share_the_dram_rate() {
+    let text = "
+        kernel pick
+        param n_cores = 1 in [1, 4]
+        cores n_cores
+        input ids s32[8]
+        input table u8[64, 262144]
+        output out u8[4, 8, 262144]
+        segment {
+            order = load ids
+            for i in 0..2 {
+                rows = load table[order, 131072 * i..+131072] on sdma[i]
+                out[core, :, 131072 * i..+131072] = store rows on sdma[i]
+            }
+        }";
+    let source = Source::parse(text).expect("the kernel parses");
+    let mut reports = Vec::new();
+    for cores in ["n_cores=1", "n_cores=4"] {
+        let axmodel = write_axmodel(&source.module(&[cores]).expect("compile")).expect("write");
+        reports.push(simulate(&axmodel, &Costs::AX8860P).expect("a time"));
+    }
+    let moved = 2.0 * 8.0 * 262_144.0;
+    assert!(reports[0].dram_bytes >= moved);
+    assert!(reports[1].dram_bytes >= 4.0 * moved);
+    // Each core asks for 64 bytes in a cycle in each direction, and DRAM moves 216 in all.
+    let least = 4.0 * moved / Costs::AX8860P.dram_bytes;
+    assert!(reports[1].core_cycles[0] >= least);
+}

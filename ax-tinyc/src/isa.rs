@@ -25,21 +25,67 @@ pub enum Opcode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded {
     Nop,
-    Ldi { eu: u8, addr: u8, value: u32 },
+    Ldi {
+        eu: u8,
+        addr: u8,
+        value: u32,
+    },
     Sync(SyncOp),
-    Wait { disable: u8 },
-    Sleep { cycles_m1: u32 },
-    Jump { gpr: u8, proc_addr_type: bool, inc_dec: bool, imm: u32 },
-    BranchZ { gpr: u8, imm: u32 },
-    Ldm { gpr_start: u8, base_gpr: u8, count_m1: u8, offset_4b: u32, wr_start_en: bool, start_value: u8 },
-    Mv { eu: u8, gpr_start: u8, addr: u8, count_m1: u8, wr_en: u32 },
+    Wait {
+        disable: u8,
+    },
+    Sleep {
+        cycles_m1: u32,
+    },
+    Jump {
+        gpr: u8,
+        proc_addr_type: bool,
+        inc_dec: bool,
+        imm: u32,
+    },
+    BranchZ {
+        gpr: u8,
+        imm: u32,
+    },
+    Ldm {
+        gpr_start: u8,
+        base_gpr: u8,
+        count_m1: u8,
+        offset_4b: u32,
+        wr_start_en: bool,
+        start_value: u8,
+    },
+    Mv {
+        eu: u8,
+        gpr_start: u8,
+        addr: u8,
+        count_m1: u8,
+        wr_en: u32,
+    },
     Interrupt,
-    WaitAuth { eus: u16 },
-    Add { kind: u8, gpr_x: u8, gpr_y: u8, imm: u32 },
-    Stm { gpr_start: u8, base_gpr: u8, count_m1: u8, offset_4b: u32 },
+    WaitAuth {
+        eus: u16,
+    },
+    Add {
+        kind: u8,
+        gpr_x: u8,
+        gpr_y: u8,
+        imm: u32,
+    },
+    Stm {
+        gpr_start: u8,
+        base_gpr: u8,
+        count_m1: u8,
+        offset_4b: u32,
+    },
     Exit,
     Barrier,
-    Semaphore { kind: u8, group: u8, addr_base_gpr: u8, reg: u16 },
+    Semaphore {
+        kind: u8,
+        group: u8,
+        addr_base_gpr: u8,
+        reg: u16,
+    },
 }
 
 /// A write to a sync register (`wait == false`) or a wait on one.
@@ -147,7 +193,11 @@ impl Inst {
         let high = (self.0 >> 32) as u32;
         Ok(match get(0, 8) {
             0 => Decoded::Nop,
-            161 => Decoded::Ldi { eu: get(8, 5) as u8, addr: get(16, 8) as u8, value: high },
+            161 => Decoded::Ldi {
+                eu: get(8, 5) as u8,
+                addr: get(16, 8) as u8,
+                value: high,
+            },
             162 => Decoded::Sync(SyncOp {
                 wait: get(8, 1) == 1,
                 group: get(41, 1) as u8,
@@ -158,7 +208,9 @@ impl Inst {
                 value_gpr: get(15, 6) as u8,
                 value_high: get(21, 1) == 1,
             }),
-            163 => Decoded::Wait { disable: get(8, 8) as u8 },
+            163 => Decoded::Wait {
+                disable: get(8, 8) as u8,
+            },
             164 => Decoded::Sleep { cycles_m1: high },
             165 => Decoded::Jump {
                 gpr: get(15, 6) as u8,
@@ -166,7 +218,10 @@ impl Inst {
                 inc_dec: get(8, 1) == 1,
                 imm: high,
             },
-            166 => Decoded::BranchZ { gpr: get(15, 6) as u8, imm: high },
+            166 => Decoded::BranchZ {
+                gpr: get(15, 6) as u8,
+                imm: high,
+            },
             167 => Decoded::Ldm {
                 gpr_start: get(24, 6) as u8,
                 base_gpr: get(15, 6) as u8,
@@ -183,7 +238,9 @@ impl Inst {
                 wr_en: high,
             },
             169 => Decoded::Interrupt,
-            170 => Decoded::WaitAuth { eus: get(8, 16) as u16 },
+            170 => Decoded::WaitAuth {
+                eus: get(8, 16) as u16,
+            },
             171 => Decoded::Add {
                 kind: get(8, 2) as u8,
                 gpr_x: get(24, 6) as u8,

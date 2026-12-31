@@ -13,6 +13,9 @@ const PERIOD: usize = CHANNELS * (CHANNEL_BYTES / BEAT_BYTES) as usize;
 pub struct Channels([f64; CHANNELS]);
 
 impl Channels {
+    /// For rows at any address.
+    pub const EVEN: Self = Self([1.0 / CHANNELS as f64; CHANNELS]);
+
     /// `loops` has the stride and the number of iterations of each loop. All sizes are in bytes.
     pub fn of_lines(address: u64, line_bytes: u64, loops: &[(u64, u64)]) -> Self {
         let beat = |bytes: u64| (bytes / BEAT_BYTES) as usize % PERIOD;

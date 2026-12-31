@@ -101,6 +101,8 @@ impl Ord for Timed {
 enum DramState {
     /// The transfer uses OCM only.
     None,
+    /// The job that uses the transfer selects its rows.
+    Selected,
     Waiting(DramTransfer),
     Active,
     Done,
@@ -648,6 +650,12 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         if is_selected(slot.port, value, regs)? {
+            if slot.port == Port::ReadSystem {
+                slot.transfers.push_back(Transfer {
+                    beats_left: 1,
+                    dram: DramState::Selected,
+                });
+            }
             return Ok(());
         }
         let beats = transfer_beats(slot.port, regs)?;
@@ -669,8 +677,11 @@ impl<'a> Engine<'a> {
     }
 
     fn start_dram(&mut self, at: At, transfer: DramTransfer) {
-        let last = self.unit(at).slots[at.index].transfers.back_mut();
-        last.expect("transfer exists").dram = DramState::Active;
+        let mut transfers = self.unit(at).slots[at.index].transfers.iter_mut();
+        let next = transfers
+            .find(|t| matches!(t.dram, DramState::Selected | DramState::Waiting(_)))
+            .expect("a transfer waits");
+        next.dram = DramState::Active;
         let writes = self.unit(at).slots[at.index].port == Port::WriteSystem;
         let event = if writes {
             Event::StoreStart(at, transfer)
@@ -768,10 +779,12 @@ impl<'a> Engine<'a> {
         active.part = Part::Running { beats_fraction };
         let mut writes = Vec::new();
         for (slot, _) in &active.job.ports {
-            let source = &unit.slots[*slot];
-            if let DramState::Waiting(transfer) = front(source).dram {
-                writes.push((*slot, transfer));
-            }
+            let transfer = match front(&unit.slots[*slot]).dram {
+                DramState::Waiting(transfer) => Some(transfer),
+                DramState::Selected => active.job.selected,
+                _ => None,
+            };
+            writes.extend(transfer.map(|t| (*slot, t)));
         }
         self.schedule(cycles, Event::Part(at));
         for (index, transfer) in writes {
