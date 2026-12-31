@@ -2,7 +2,7 @@
 
 use super::parse::{Element, Job as Call};
 use super::run::Machine;
-use super::value::{copy_views, Place, Selection, Slice};
+use super::value::{copy_views, whole_bytes, Place, Selection, Slice};
 use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
@@ -768,7 +768,7 @@ impl Machine<'_> {
             _ => Pass::Whole,
         };
         // The rows of a weight tensor are next to each other, or in a larger tensor.
-        let row = weights.dims.first().map_or(0, |d| d.stride_bits / 8);
+        let row = whole_bytes(weights.dims.first().map_or(0, |d| d.stride_bits))?;
         let order = match format {
             Format::Bf16 { .. } => wide_weight_order,
             _ => weight_order,

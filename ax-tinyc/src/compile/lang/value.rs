@@ -9,7 +9,7 @@ use crate::compile::kernel::{Loop, TensorId, View, BEAT_BYTES};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dim {
     pub count: u32,
-    pub stride_bits: u32,
+    pub stride_bits: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,21 +67,21 @@ pub struct Slice {
 
 /// The dimensions of a tensor without space between its elements.
 pub fn dense(element: Element, shape: &[u32]) -> Vec<Dim> {
-    let mut stride_bits = element.bits();
+    let mut stride_bits = u64::from(element.bits());
     let mut dims = Vec::new();
     for &count in shape.iter().rev() {
         dims.push(Dim { count, stride_bits });
-        stride_bits *= count;
+        stride_bits *= u64::from(count);
     }
     dims.reverse();
     dims
 }
 
-fn whole_bytes(bits: u32) -> Result<u32, String> {
+pub fn whole_bytes(bits: u64) -> Result<u32, String> {
     if !bits.is_multiple_of(8) {
         return Err("a part of a tensor must have full bytes".into());
     }
-    Ok(bits / 8)
+    u32::try_from(bits / 8).map_err(|_| "the part is too large".into())
 }
 
 impl Slice {
@@ -212,13 +212,13 @@ impl Slice {
 
     /// Dimensions after the last space between elements. All dimensions are in `used_dims`.
     fn joined(&self) -> usize {
-        let mut next = self.element.bits();
+        let mut next = u64::from(self.element.bits());
         let mut joined = 0;
         for dim in self.used_dims().iter().rev() {
             if dim.stride_bits != next {
                 break;
             }
-            next *= dim.count;
+            next *= u64::from(dim.count);
             joined += 1;
         }
         joined
@@ -238,7 +238,7 @@ impl Slice {
         }
         Ok(View {
             address: self.address()?,
-            line_bytes: whole_bytes(elements * self.element.bits())?,
+            line_bytes: whole_bytes(u64::from(elements) * u64::from(self.element.bits()))?,
             loops,
         })
     }

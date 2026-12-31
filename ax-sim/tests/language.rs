@@ -1,6 +1,6 @@
 //! Kernels in the kernel language.
 use ax_sim::timing::{simulate, Costs};
-use ax_tinyc::asm::{write_axmodel, Module};
+use ax_tinyc::asm::{print, write_axmodel, Module};
 use ax_tinyc::axmodel::{core_programs, find_core_streams};
 use ax_tinyc::compile::{FloatType, Format, MatMul, Source};
 use ax_tinyc::isa::Decoded;
@@ -325,6 +325,23 @@ fn a_list_of_rows_must_be_in_ocm_and_have_full_beats() {
         let result = build(line).expect_err(line);
         assert!(result.contains(error), "{line}: {result}");
     }
+}
+
+/// Registers have 32 bits for a distance in bytes.
+#[test]
+fn a_tensor_can_have_4_gb() {
+    let build = |rows: u32| {
+        let last = rows - 1;
+        Source::parse(&format!(
+            "kernel k\ninput x bf16[{rows}, 4096]\noutput y bf16[64]\n\
+             segment {{\n    a = load x[{last}, 1024..1088]\n    y[:] = store a\n}}\n"
+        ))?
+        .module(&[])
+    };
+    let text = print(&build(151_936).expect("a large tensor")).expect("a text");
+    assert!(text.contains(&format!("{:#x}", 151_935 * 8192 + 2048)));
+    let error = build(1 << 19).map(|_| ()).expect_err("4 GB and more");
+    assert!(error.contains("4 GB"), "{error}");
 }
 
 /// The microcode of the transfers can use the space that the compute microcode does not need.

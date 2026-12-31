@@ -982,11 +982,11 @@ impl<'a> Machine<'a> {
     fn shape(&mut self, shape: &Type) -> Result<Vec<u32>> {
         let sizes = shape.shape.iter().map(|size| self.eval(size)?.size());
         let sizes = sizes.collect::<Result<Vec<u32>>>()?;
-        let bits = sizes
-            .iter()
-            .try_fold(shape.element.bits(), |all, &n| all.checked_mul(n));
-        if sizes.is_empty() || bits.is_none_or(|bits| bits == 0) {
-            return Err("a tensor needs a size from 1 byte to 512 MB".into());
+        let elements = sizes.iter().try_fold(1, |all: u32, &n| all.checked_mul(n));
+        let bits = u64::from(elements.unwrap_or(0)) * u64::from(shape.element.bits());
+        // Registers have 32 bits for a distance in bytes.
+        if sizes.is_empty() || bits == 0 || bits / 8 > u32::MAX.into() {
+            return Err("a tensor needs a size from 1 element to 4 GB".into());
         }
         Ok(sizes)
     }
@@ -1152,7 +1152,7 @@ impl<'a> Machine<'a> {
             if start < 0 || start >= end || end > all {
                 return Err(format!("{start}..{end} is not in 0..{all}"));
             }
-            slice.start_bits += start as u64 * u64::from(dim.stride_bits);
+            slice.start_bits += start as u64 * dim.stride_bits;
             if let Value::Range(..) = position {
                 let count = (end - start) as u32;
                 dims.push(super::value::Dim { count, ..*dim });
