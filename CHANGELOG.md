@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2](https://github.com/kindlingai/open-ax8860/compare/v0.7.1...v0.7.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ax-sim:** fit the time model to all measured kernels ([#78](https://github.com/kindlingai/open-ax8860/issues/78)) ([51614a4](https://github.com/kindlingai/open-ax8860/commit/51614a452d85149af0a90838a901d794e378000e))
+* **ax-sim:** limit the data that stores have on the way to DRAM ([#80](https://github.com/kindlingai/open-ax8860/issues/80)) ([8c8b264](https://github.com/kindlingai/open-ax8860/commit/8c8b26494b98b066d8363cf3942d3263425b122e))
+
 ## [0.7.1](https://github.com/kindlingai/open-ax8860/compare/v0.7.0...v0.7.1) (2026-12-31)
 
 
