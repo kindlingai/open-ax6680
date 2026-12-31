@@ -1,4 +1,4 @@
-# tessera-ax6680
+# tessera-ax8860
 
 Pure-Rust descriptor encoder, patcher, simulator, and benchmark harness for Axera AX8860P (Neutron v7).
 
