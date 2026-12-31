@@ -1,5 +1,7 @@
 //! The functions of the kernel language.
 use crate::simulator::{bf16, Simulator};
+use ax_sim::timing::{simulate, Costs};
+use ax_tinyc::asm::write_axmodel;
 use ax_tinyc::compile::Source;
 
 const ROWS: usize = 4;
@@ -279,4 +281,59 @@ segment {
     simulator.run();
     assert_eq!(simulator.fp32("taken"), taken);
     assert_eq!(simulator.fp32("put"), put.concat());
+}
+
+/// A list of row numbers selects the number of bytes to each part of the weights.
+#[test]
+fn a_load_can_start_where_the_kernel_calculates() {
+    const SOURCE: &str = "kernel k
+input unused_first bf16[1, 16]
+input w fp32[8, 2, 32]
+input ids s32[8]
+input starts s32[8, 8]
+output y fp32[8, 32]
+output copies fp32[8, 2, 32]
+segment {
+    list = load ids
+    begins = load starts[list, :]
+    for i in 0..8 {
+        # The second row of the part.
+        let part = fp32[2, 32] at w + begins[i, ..1]
+        a = load part[1, :] on sdma[i % 2]
+        y[i, :] = store a on sdma[i % 2]
+        b = load part on sdma[i % 2]
+        let copy = fp32[2, 32] at copies + begins[i, ..1]
+        copy[:] = store b on sdma[i % 2]
+    }
+}";
+    const IDS: [i32; 8] = [5, 0, 7, 2, 1, 6, 3, 4];
+    let source = Source::parse(SOURCE).expect("a source");
+    let module = source.module(&[]).expect("a module");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+    simulate(&axmodel, &Costs::AX8860P).expect("a time");
+    let mut simulator = Simulator::new(&module);
+    let words =
+        |values: &[i32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let weights: Vec<f32> = (0..8 * 64).map(|i| i as f32).collect();
+    let mut starts = [0; 64];
+    for (part, row) in starts.chunks_mut(8).enumerate() {
+        row[0] = part as i32 * 256;
+    }
+    simulator.set("unused_first", &[0; 32]);
+    simulator.set(
+        "w",
+        &weights
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    simulator.set("ids", &words(&IDS));
+    simulator.set("starts", &words(&starts));
+    simulator.run();
+    let y = simulator.fp32("y");
+    for (row, &id) in y.chunks(32).zip(&IDS) {
+        let first = 64 * id as usize + 32;
+        assert_eq!(row, &weights[first..first + 32]);
+    }
+    assert_eq!(simulator.fp32("copies"), weights);
 }

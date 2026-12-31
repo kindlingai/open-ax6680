@@ -2,7 +2,7 @@
 
 use super::parse::{Element, Job as Call};
 use super::run::Machine;
-use super::value::{copy_views, whole_bytes, Place, Selection, Slice};
+use super::value::{copy_views, whole_bytes, Place, RowsOf, Selection, Slice};
 use crate::asm::{ElementType, PARAMS};
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
@@ -259,8 +259,8 @@ impl Machine<'_> {
     ) -> Result<Slice> {
         let module = self.module.ok_or("a load must be in a segment")?;
         let argument = match from.whole().place {
-            Place::Dram(argument) => Some(argument),
-            Place::At(..) => None,
+            Place::Dram(argument) | Place::From(RowsOf::Dram(argument), ..) => Some(argument),
+            Place::At(..) | Place::From(RowsOf::At(..), ..) => None,
             Place::Constant(index) => {
                 let whole = self.constant_type(index);
                 if (from.element, from.shape()) != whole || target.is_some() || keep {
@@ -315,8 +315,12 @@ impl Machine<'_> {
     fn store(&mut self, call: &Call, from: &Slice, target: Slice) -> Result<Slice> {
         let module = self.module.ok_or("a store must be in a segment")?;
         let argument = match target.whole().place {
-            Place::Dram(argument) if argument >= module.inputs.len() => Some(argument),
-            Place::At(..) => None,
+            Place::Dram(argument) | Place::From(RowsOf::Dram(argument), ..)
+                if argument >= module.inputs.len() =>
+            {
+                Some(argument)
+            }
+            Place::At(..) | Place::From(RowsOf::At(..), ..) => None,
             _ => return Err("the target of a store must be a part of an output".into()),
         };
         let unit = self.unit("store", &SDMA_UNITS, call.unit.as_ref())?;
@@ -364,6 +368,14 @@ impl Machine<'_> {
     /// The address of data in DRAM. Also returns the tensor that the address depends on.
     fn dram_address(&mut self, slice: &Slice) -> Result<(DramAddress, TensorId)> {
         match slice.place {
+            Place::From(rows_of, start, start_at) => {
+                let (address, tensor) = self.dram_address(&Slice {
+                    place: rows_of.place(),
+                    ..slice.clone()
+                })?;
+                let start = Some((start, start_at));
+                Ok((DramAddress { start, ..address }, tensor))
+            }
             Place::Dram(argument) => {
                 let placed = self.placed(argument)?;
                 Ok((placed.address(), placed.offset.id))
@@ -372,6 +384,7 @@ impl Machine<'_> {
                 let address = DramAddress {
                     pointer_at,
                     offset_at: None,
+                    start: None,
                     crc: 0,
                 };
                 Ok((address, tensor))

@@ -183,6 +183,13 @@ fn commands_and_addresses_come_from_dram() {
         ("] at table[0, :]", "]", "expected at"),
         ("at table[0, :]", "at words", "two s32 elements"),
         ("at table[0, :]", "at table", ""),
+        ("at table[0, :]", "at addresses + words[0]", ""),
+        ("at table[0, :]", "at addresses + words", "one s32 element"),
+        (
+            "at table[0, :]",
+            "at table[0, :] + words[0]",
+            "data in DRAM",
+        ),
         (
             "    segment {\n        let",
             "    segment {\n        exchange\n        let",

@@ -22,12 +22,14 @@ pub enum Place {
     Constant(usize),
     /// Data in DRAM. Its pointer is in a tensor, at this OCM address.
     At(TensorId, u32),
+    /// Data in DRAM. A tensor has the number of bytes to it, at this OCM address.
+    From(RowsOf, TensorId, u32),
     /// Rows of data in DRAM that a list in OCM selects.
     Selected(Selection),
     Ocm(TensorId),
 }
 
-/// The DRAM tensor of a selection. The values are the same as in `Place`.
+/// The DRAM tensor of a selection or of a start. The values are the same as in `Place`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowsOf {
     Dram(usize),
@@ -107,6 +109,7 @@ impl Slice {
             | Place::OnChip(..)
             | Place::Constant(_)
             | Place::At(..)
+            | Place::From(..)
             | Place::Selected(_) => {
                 Err("a unit can use only data in OCM: use load or store".into())
             }
@@ -146,6 +149,20 @@ impl Slice {
             return Err("an address must be two s32 elements, such as addresses[0, :]".into());
         }
         Ok(Place::At(self.ocm()?, view.address))
+    }
+
+    /// Data of this DRAM tensor that starts after the number of bytes in `start`.
+    pub fn after(&self, start: &Slice) -> Result<Place, String> {
+        let rows_of = match self.place {
+            Place::Dram(argument) => RowsOf::Dram(argument),
+            Place::At(tensor, pointer_at) => RowsOf::At(tensor, pointer_at),
+            _ => return Err("a start can add only to data in DRAM".into()),
+        };
+        let view = start.line()?;
+        if start.element != S32 || start.elements() != 1 || !view.address.is_multiple_of(4) {
+            return Err("a start must be one s32 element, such as starts[0]".into());
+        }
+        Ok(Place::From(rows_of, start.ocm()?, view.address))
     }
 
     /// The rows of this DRAM tensor with the numbers in `order`. The first dimension has them.

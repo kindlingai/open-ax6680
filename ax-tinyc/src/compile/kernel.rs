@@ -25,6 +25,8 @@ pub struct DramAddress {
     pub pointer_at: u32,
     /// OCM address of a loaded byte offset that the runtime supplies.
     pub offset_at: Option<u32>,
+    /// A 32-bit number of bytes in OCM that also adds to the address, and its tensor.
+    pub start: Option<(TensorId, u32)>,
     pub crc: u32,
 }
 

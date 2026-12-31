@@ -83,7 +83,8 @@ pub enum ExprKind {
     /// Numbers in brackets.
     List(Vec<Expr>),
     /// Data in DRAM, and the tensor in OCM with its address.
-    At(Type, Box<Expr>),
+    /// The address, and the number of bytes that adds to it.
+    At(Type, Box<Expr>, Option<Box<Expr>>),
     /// All data of a tensor, with another shape.
     Of(Type, Box<Expr>),
     /// A function of integers.
@@ -484,7 +485,12 @@ impl Parser {
             if !self.take_word("at") {
                 return self.unexpected("at or of");
             }
-            return Ok(ExprKind::At(shape, Box::new(self.unary()?)));
+            let address = Box::new(self.unary()?);
+            let start = match self.take("+") {
+                true => Some(Box::new(self.unary()?)),
+                false => None,
+            };
+            return Ok(ExprKind::At(shape, address, start));
         }
         if self.is(".") {
             let op = self.path(name)?;

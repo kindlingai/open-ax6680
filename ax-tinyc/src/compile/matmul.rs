@@ -401,6 +401,7 @@ impl Placed {
         DramAddress {
             pointer_at: self.pointers.data * POINTER_BYTES,
             offset_at: Some(self.offset.address),
+            start: None,
             crc: 0,
         }
     }
@@ -1181,6 +1182,7 @@ pub(super) fn place(
         from: DramAddress {
             pointer_at: pointers.offset * POINTER_BYTES,
             offset_at: None,
+            start: None,
             crc: 0,
         },
         offset: None,
@@ -1210,6 +1212,7 @@ pub(super) fn load_constant(
         from: DramAddress {
             pointer_at: pointer * POINTER_BYTES,
             offset_at: None,
+            start: None,
             crc: crc32_mpeg2(data),
         },
         offset: None,

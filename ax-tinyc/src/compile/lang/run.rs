@@ -1080,12 +1080,20 @@ impl<'a> Machine<'a> {
                 let value = self.eval(value)?;
                 self.on_chip(value, chip)
             }
-            ExprKind::At(shape, address) => {
+            ExprKind::At(shape, address, start) => {
                 let sizes = self.shape(shape)?;
+                let address = self.eval(address)?.tensor()?;
+                let (place, start_bits) = match start {
+                    Some(start) => {
+                        let start = self.eval(start)?.tensor()?;
+                        (address.after(&start)?, address.start_bits)
+                    }
+                    None => (address.pointer()?, 0),
+                };
                 Ok(Value::Tensor(Slice {
-                    place: self.eval(address)?.tensor()?.pointer()?,
+                    place,
                     element: shape.element,
-                    start_bits: 0,
+                    start_bits,
                     dims: dense(shape.element, &sizes),
                 }))
             }

@@ -173,7 +173,7 @@ impl Scheduler {
         offset: Option<TensorId>,
         view: &View,
     ) -> Result<(), String> {
-        if let Some(tensor) = offset {
+        for tensor in offset.into_iter().chain(at.start.map(|(tensor, _)| tensor)) {
             self.await_tensor(eu, slot, tensor)?;
             self.uncounted_read(tensor);
         }
