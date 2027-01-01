@@ -3,7 +3,7 @@
 /// Bytes that one DMA port moves in a cycle.
 pub const BEAT_BYTES: u64 = 32;
 
-/// How a program starts a kernel. The times are from the same 205 kernels.
+/// How a program starts a kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
     /// A synchronous run through `libax_engine.so`.
@@ -16,24 +16,28 @@ pub enum Launch {
 
 /// Constants of the timing model, in cycles.
 ///
-/// The values are a fit to the times of 205 matmul and expert kernels on a maix2027, and to those
-/// of a resident kernel that needs no launch. These are not from the fit:
+/// The values are a fit to the median times of 756 kernels on a maix2027, with their buffers in the
+/// caches of the CPU, and to those of a resident kernel that needs no launch. These are not from
+/// the fit:
 ///
-/// - `inst` and `unit`.
-/// - `jump`: from the published times of a loop with and without eight jumps in each pass.
 /// - `until_passes`: the data of the kernel gives it, so the user must set it.
-/// - `selected_row`: from the times for 32 and 512 rows.
 /// - `dram_line_gap` and `dram_line_least`: from loads with lines of 64 bytes to 640 KiB.
-/// - `idma_latency`: from commands of a resident kernel that copy 8 to 47 KB of microcode.
 /// - `store_buffer`: from 60 kernels of the vendor compiler.
+/// - The launch through `Engine` and `Queue`: from 205 matmul and expert kernels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Costs {
     /// One dispatcher or stream instruction.
     pub inst: f64,
     /// One jump or branch of a dispatcher program to an instruction that is not the next one.
     pub jump: f64,
+    /// One jump of a dispatcher program to an instruction before it.
+    pub jump_back: f64,
     /// Time from the start of a unit job, or of a register load from OCM, to its first result.
     pub unit: f64,
+    /// Time of TENG for each beat that it adds or compares along a row.
+    pub teng_reduce: f64,
+    /// Time of TENG for each beat of `exp2`.
+    pub teng_exp2: f64,
     /// Time to load the weights of one pair of input and output channel blocks into CONV.
     pub conv_block_pair: f64,
     /// Time from the start of a CONV product to its first result.
@@ -67,18 +71,21 @@ pub struct Costs {
 impl Costs {
     pub const MAIX2027: Costs = Costs {
         inst: 1.0,
-        jump: 435.0,
+        jump: 210.0,
+        jump_back: 700.0,
         unit: 96.0,
+        teng_reduce: 4.0,
+        teng_exp2: 2.0,
         conv_block_pair: 6.2,
         conv_latency: 750.0,
-        idma_latency: 2_500.0,
-        idma_bytes: 4.4,
-        dram_latency: 84.0,
+        idma_latency: 630.0,
+        idma_bytes: 4.7,
+        dram_latency: 74.0,
         dram_bytes: 216.0,
         store_buffer: 65_536.0,
         dram_line_gap: 28.0,
         dram_line_least: 126.0,
-        selected_row: 290.0,
+        selected_row: 2.0,
         launch_first_core: 0.0,
         launch_next_core: 0.0,
         launch_buffer: 0.0,
@@ -94,7 +101,7 @@ impl Costs {
             self.launch_buffer,
         ) = match launch {
             Launch::Engine => (103_300.0, 4_400.0, 1_150.0),
-            Launch::Interpreter => (79_500.0, 3_800.0, 750.0),
+            Launch::Interpreter => (79_500.0, 5_100.0, 320.0),
             Launch::Queue => (27_700.0, 3_800.0, 110.0),
         };
         self
@@ -107,11 +114,14 @@ impl Costs {
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 17] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 20] {
         [
             ("inst", &mut self.inst),
             ("jump", &mut self.jump),
+            ("jump_back", &mut self.jump_back),
             ("unit", &mut self.unit),
+            ("teng_reduce", &mut self.teng_reduce),
+            ("teng_exp2", &mut self.teng_exp2),
             ("conv_block_pair", &mut self.conv_block_pair),
             ("conv_latency", &mut self.conv_latency),
             ("idma_latency", &mut self.idma_latency),

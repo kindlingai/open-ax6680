@@ -868,6 +868,7 @@ impl<'a> Engine<'a> {
         const GOES_OUT: &str = "a jump goes out of the program";
         let error = |pc: usize, e: String| format!("core {core} program {program} at {pc}: {e}");
         let (inst_cost, jump_cost) = (self.costs.inst, self.costs.jump);
+        let back_cost = self.costs.jump_back;
         let dispatcher = &mut self.cores[core].programs[program];
         let pc = dispatcher.pc;
         let inst = *dispatcher
@@ -945,7 +946,7 @@ impl<'a> Engine<'a> {
                     };
                     let target = target.ok_or_else(|| error(pc, GOES_OUT.into()))?;
                     dispatcher.pc = target;
-                    cycles = jump_cost;
+                    cycles = if back { back_cost } else { jump_cost };
                 }
             }
             Decoded::BranchZ { gpr: ZERO_GPR, imm } => {
@@ -973,7 +974,7 @@ impl<'a> Engine<'a> {
                 if std::mem::take(&mut dispatcher.goes_back) {
                     let target = pc.checked_sub(imm as usize);
                     dispatcher.pc = target.ok_or_else(|| error(pc, GOES_OUT.into()))?;
-                    cycles = jump_cost;
+                    cycles = back_cost;
                 }
             }
             Decoded::Ldi { eu: 0, addr, .. } => {
@@ -1203,7 +1204,8 @@ mod tests {
         let many = core_time(vec![vec![copy(12_800, 12_800)]; 16]);
         let costs = Costs::MAIX2027;
         let shared = costs.idma_latency + 16.0 * 409_600.0 / costs.dram_bytes;
-        assert!((15_300.0..15_800.0).contains(&one), "{one}");
+        let alone = costs.idma_latency + 12_800.0;
+        assert!((alone..alone + 500.0).contains(&one), "{one}");
         assert!((shared..shared + 500.0).contains(&many), "{many}");
     }
 
