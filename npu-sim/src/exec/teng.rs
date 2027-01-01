@@ -163,6 +163,21 @@ impl Join {
         match self {
             Self::Add => a + b,
             Self::Subtract => a - b,
+            // The host decides the sign of f64::min(-0.0, 0.0). Use -0 < +0 on all hosts.
+            Self::Minimum if a == b => {
+                if a.is_sign_negative() {
+                    a
+                } else {
+                    b
+                }
+            }
+            Self::Maximum if a == b => {
+                if a.is_sign_negative() {
+                    b
+                } else {
+                    a
+                }
+            }
             Self::Minimum => a.min(b),
             Self::Maximum => a.max(b),
         }
@@ -478,4 +493,17 @@ fn join_rows(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     }
     out.resize(BEAT, 0);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Join;
+
+    #[test]
+    fn zero_ties_have_one_order() {
+        for (a, b) in [(0.0, -0.0), (-0.0, 0.0)] {
+            assert!(Join::Minimum.values(a, b).is_sign_negative());
+            assert!(Join::Maximum.values(a, b).is_sign_positive());
+        }
+    }
 }
