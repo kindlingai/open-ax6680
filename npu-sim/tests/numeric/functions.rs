@@ -17,6 +17,15 @@ fn run(source: &str, x: &[f32], outputs: &[&str]) -> Vec<Vec<f32>> {
     outputs.iter().map(|name| simulator.fp32(name)).collect()
 }
 
+fn run_fp32(source: &str, x: &[f32]) -> Vec<f32> {
+    let module = Source::parse(source).and_then(|source| source.module(&[]));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    let bytes: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect();
+    simulator.set("x", &bytes);
+    simulator.run();
+    simulator.fp32("y")
+}
+
 #[test]
 fn a_pack_into_a_list_closes_the_gaps() {
     let source = "kernel k
@@ -38,9 +47,8 @@ segment {
     assert_eq!(simulator.bf16("y"), even);
 }
 
-#[test]
-fn a_write_waits_for_an_overlapping_write_of_another_unit() {
-    let source = "kernel k
+/// A clear of a row, then a load of a part of it.
+const CLEAR_AND_LOAD: &str = "kernel k
 input x fp32[1, 8]
 output y fp32[1, 32]
 const zero_value = teng.fp32(0.0)
@@ -51,15 +59,26 @@ segment {
     h[:, ..8] = load x
     y[:] = store h
 }";
-    let module = Source::parse(source).and_then(|source| source.module(&[]));
-    let asm = npu_tinyc::asm::print(&module.expect("a module")).expect("a listing");
-    let mut targets = asm
-        .split(".stream ")
-        .filter(|stream| stream.starts_with("sdma") && stream.contains(".target"));
-    assert!(
-        targets.any(|target| target.contains("await s9, 1")),
-        "{asm}"
-    );
+
+#[test]
+fn a_write_waits_for_an_overlapping_write_of_another_unit() {
+    let x: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+    let y = run_fp32(CLEAR_AND_LOAD, &x);
+    assert_eq!(y[..8], x);
+    assert!(y[8..].iter().all(|&value| value == 0.0));
+}
+
+#[test]
+#[should_panic(expected = "does not wait for a write of teng0")]
+fn the_simulator_finds_a_write_without_an_order() {
+    let module = Source::parse(CLEAR_AND_LOAD).and_then(|source| source.module(&[]));
+    let listing = npu_tinyc::asm::print(&module.expect("a module")).expect("a listing");
+    // The last of these waits is before the load. The first is before the store.
+    let (before, after) = listing.rsplit_once("await s9, 1\n").expect("a wait");
+    let module = npu_tinyc::asm::parse(&format!("{before}{after}")).expect("a module");
+    let mut simulator = Simulator::new(&module);
+    simulator.set("x", &[0; 32]);
+    simulator.run();
 }
 
 /// The type of the results, a call in the language, and the function.
