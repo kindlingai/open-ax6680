@@ -46,7 +46,7 @@ fn start_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::env::set_var("NPU_SIM_SERVER", address.to_string());
-        thread::spawn(move || npu_sim::server::serve(&listener));
+        thread::spawn(move || npu_sim::server::serve(&listener, None));
     });
 }
 

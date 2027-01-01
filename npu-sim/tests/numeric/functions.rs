@@ -1,6 +1,6 @@
 //! The functions of the kernel language.
 use crate::simulator::{bf16, Simulator};
-use npu_sim::timing::{simulate, Costs};
+use npu_sim::timing::{simulate, simulate_path, Costs};
 use npu_tinyc::asm::write_axmodel;
 use npu_tinyc::compile::Source;
 
@@ -568,7 +568,9 @@ segment until pass[3] {
     let x: Vec<f32> = (0..20 * 64).map(|i| i as f32).collect();
     let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     simulator.set("x", &bytes);
-    simulator.run();
+    let branches = simulator.run();
+    let path = simulate_path(&axmodel, &Costs::MAIX2027, &branches).expect("a time");
+    assert!((path.total - time(PASSES as f64)).abs() < 1e-6 * path.total);
     let y = simulator.fp32("y");
     for (from, to) in x.chunks(256).zip(y.rchunks(256)) {
         let expected: Vec<f32> = from.iter().map(|v| v + 1.0).collect();

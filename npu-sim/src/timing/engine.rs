@@ -7,6 +7,7 @@ use super::unit::{
     core_job, dram_transfer, is_selected, transfer_beats, uses_dram, Job, Port, Regs, UnitKind,
     LANES, LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
 };
+use super::Branches;
 use npu_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use npu_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use npu_tinyc::regs::{conv_core, unit};
@@ -39,6 +40,8 @@ struct Source {
     insts: Vec<Decoded>,
     /// OCM address and contents, by the index of the instruction that starts the copy.
     copies: HashMap<usize, (usize, Vec<u8>)>,
+    /// The branches of a run that are not done. Without a run, the model selects the path.
+    branches: Option<VecDeque<bool>>,
 }
 
 /// Position of a stream or lane in the chip.
@@ -299,15 +302,33 @@ struct Engine<'a> {
     dram_generation: u64,
 }
 
-/// Predict the time of an `.axmodel` kernel.
+/// Predict the time of an `.axmodel` kernel. All optional parts run, and each `until` segment
+/// runs `Costs::until_passes` times.
 pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
+    predict(axmodel, costs, None)
+}
+
+/// Predict the time of a run of an `.axmodel` kernel that took these branches.
+pub fn simulate_path(axmodel: &[u8], costs: &Costs, branches: &Branches) -> Result<Report, String> {
+    predict(axmodel, costs, Some(branches))
+}
+
+fn predict(axmodel: &[u8], costs: &Costs, path: Option<&Branches>) -> Result<Report, String> {
     if has_link_programs(axmodel)? {
         return Err("a kernel with C2C programs has no timing model".to_string());
     }
     let mut cores = Vec::new();
-    for core in find_core_streams(axmodel)? {
+    for (index, core) in find_core_streams(axmodel)?.iter().enumerate() {
         let mut sources = Vec::new();
-        for program in core_programs(axmodel, &core)? {
+        for program in core_programs(axmodel, core)? {
+            let branches = match path {
+                None => None,
+                Some(path) => {
+                    let taken = path.get(index).and_then(|core| core.get(sources.len()));
+                    let taken = taken.ok_or("the run does not have all programs")?;
+                    Some(taken.iter().copied().collect())
+                }
+            };
             let mut copies = HashMap::new();
             for chunk in program.chunks {
                 copies.insert(chunk.start_inst, (chunk.dst, chunk.raw));
@@ -315,6 +336,7 @@ pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
             sources.push(Source {
                 insts: program.insts,
                 copies,
+                branches,
             });
         }
         cores.push(sources);
@@ -843,6 +865,7 @@ impl<'a> Engine<'a> {
     }
 
     fn run_dispatcher(&mut self, core: usize, program: usize) -> Result<(), String> {
+        const GOES_OUT: &str = "a jump goes out of the program";
         let error = |pc: usize, e: String| format!("core {core} program {program} at {pc}: {e}");
         let (inst_cost, jump_cost) = (self.costs.inst, self.costs.jump);
         let dispatcher = &mut self.cores[core].programs[program];
@@ -909,6 +932,22 @@ impl<'a> Engine<'a> {
                     dispatcher.gprs.set(index, None);
                 }
             }
+            Decoded::BranchZ { imm, .. } | Decoded::Jump { imm, .. }
+                if dispatcher.source.branches.is_some() =>
+            {
+                let next = dispatcher.source.branches.as_mut();
+                let taken = next.and_then(VecDeque::pop_front);
+                if taken.ok_or_else(|| error(pc, "the run does not have this branch".into()))? {
+                    let back = matches!(inst, Decoded::Jump { inc_dec: false, .. });
+                    let target = match back {
+                        true => pc.checked_sub(imm as usize),
+                        false => pc.checked_add(imm as usize),
+                    };
+                    let target = target.ok_or_else(|| error(pc, GOES_OUT.into()))?;
+                    dispatcher.pc = target;
+                    cycles = jump_cost;
+                }
+            }
             Decoded::BranchZ { gpr: ZERO_GPR, imm } => {
                 dispatcher.pc = pc + imm as usize;
                 cycles = jump_cost;
@@ -933,8 +972,7 @@ impl<'a> Engine<'a> {
             } => {
                 if std::mem::take(&mut dispatcher.goes_back) {
                     let target = pc.checked_sub(imm as usize);
-                    dispatcher.pc =
-                        target.ok_or_else(|| error(pc, "a jump goes out of the program".into()))?;
+                    dispatcher.pc = target.ok_or_else(|| error(pc, GOES_OUT.into()))?;
                     cycles = jump_cost;
                 }
             }

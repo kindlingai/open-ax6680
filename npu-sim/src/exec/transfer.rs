@@ -42,8 +42,11 @@ impl Fifo {
 
     /// Take data. `clock` gets the accesses that made it.
     pub fn take(&mut self, bytes: usize, clock: &mut Clock) -> &[u8] {
+        if bytes == 0 {
+            return &[];
+        }
         self.taken += bytes;
-        while let Some((end, source)) = self.sources.front().filter(|_| bytes > 0) {
+        while let Some((end, source)) = self.sources.front() {
             clock.join(source);
             let left = end.saturating_sub(self.taken);
             let is_last = *end >= self.taken;

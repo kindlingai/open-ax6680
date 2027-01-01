@@ -10,7 +10,7 @@ use crate::timing::unit::{
     core_job, is_selected, Port, Regs, Select, UnitKind, LANES, LANE_COMPUTE, LANE_LOAD, REG_START,
     UNITS,
 };
-use crate::timing::Costs;
+use crate::timing::{Branches, Costs};
 use npu_client::{Memory, ADDRESS_UNIT};
 use npu_tinyc::asm::{read_image, CoreImage, Image, Region, CORE_SHARED_MEMORY};
 use npu_tinyc::axmodel::{crc32_mpeg2, find_dot_neu_span};
@@ -124,20 +124,20 @@ pub struct Chip {
 
 impl Chip {
     /// Run a kernel to its end. `arguments` has the physical address of each input, then of each
-    /// output, in `tensors`.
+    /// output, in `tensors`. Gives the branches that the kernel took.
     pub fn run(
         &mut self,
         kernel: &Kernel,
         arguments: &[u64],
         tensors: &mut dyn Dram,
-    ) -> Result<(), String> {
+    ) -> Result<Branches, String> {
         let mut launch = Launch::new(kernel, arguments, tensors)?;
         while !launch.is_done() {
             if !launch.step(&mut self.shared, tensors)? {
                 return Err(format!("the kernel never ends: {}", launch.stops()));
             }
         }
-        Ok(())
+        Ok(launch.branches())
     }
 }
 
@@ -187,6 +187,12 @@ impl<'a> Launch<'a> {
 
     pub fn is_done(&self) -> bool {
         self.cores.iter().all(Core::is_done)
+    }
+
+    /// The branches of each program until now.
+    pub fn branches(self) -> Branches {
+        let programs = |core: Core| core.programs.into_iter().map(|p| p.branches).collect();
+        self.cores.into_iter().map(programs).collect()
     }
 
     /// Run each core until it must wait. Gives false if no core can continue.
@@ -405,6 +411,8 @@ struct Dispatcher<'a> {
     /// The last bytes that the microcode decompressor wrote.
     history: Vec<u8>,
     units: Vec<(u8, Unit)>,
+    /// Whether each BRANCHZ and JUMP went to its target.
+    branches: Vec<bool>,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -416,6 +424,7 @@ impl<'a> Dispatcher<'a> {
             regs: HashMap::new(),
             history: Vec::new(),
             units: Vec::new(),
+            branches: Vec::new(),
         }
     }
 
@@ -499,7 +508,9 @@ impl<'a> Dispatcher<'a> {
                     }
                 }
                 Decoded::BranchZ { gpr: index, imm } => {
-                    if gpr(gprs, index)? == 0 {
+                    let taken = gpr(gprs, index)? == 0;
+                    self.branches.push(taken);
+                    if taken {
                         next = self.pc + imm as usize;
                     }
                 }
@@ -514,6 +525,7 @@ impl<'a> Dispatcher<'a> {
                         false => self.pc.checked_sub(imm as usize),
                     };
                     next = target.ok_or("a jump goes out of the program")?;
+                    self.branches.push(true);
                 }
                 other => return Err(format!("{other:?} is not supported")),
             }

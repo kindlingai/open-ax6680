@@ -150,7 +150,10 @@ impl std::fmt::Display for Difference {
     }
 }
 
-fn restore(arguments: &[Argument], buffers: &mut BTreeMap<usize, Tensor>) {
+fn restore<'a>(
+    arguments: impl IntoIterator<Item = &'a Argument>,
+    buffers: &mut BTreeMap<usize, Tensor>,
+) {
     for a in arguments {
         let buffer = buffers.get_mut(&a.buffer).expect("a buffer");
         buffer.data()[a.offset..a.offset + a.bytes].copy_from_slice(&a.before);
@@ -205,8 +208,22 @@ fn replay(device: &Device, folder: &Path, runs: usize) -> Result<(bool, String),
         }
     }
     let mut times = vec![first];
+    // A write to a buffer that the kernel only reads removes the program from the CPU caches, and
+    // then the launch is slower.
+    let is_written = |a: &Argument| {
+        arguments
+            .iter()
+            .any(|b| b.usage == "out" && b.buffer == a.buffer)
+    };
+    let is_read = |a: &Argument| {
+        arguments
+            .iter()
+            .any(|b| b.usage != "out" && b.buffer == a.buffer)
+    };
+    let changed = arguments.iter().filter(|&a| is_written(a) && is_read(a));
+    let changed: Vec<&Argument> = changed.collect();
     for _ in 1..runs {
-        restore(&arguments, &mut buffers);
+        restore(changed.iter().copied(), &mut buffers);
         times.push(timed_run(&mut kernel)?);
     }
     let word = if good { "ok" } else { "BAD" };

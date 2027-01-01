@@ -1,5 +1,6 @@
 //! A kernel in the numeric simulator, with memory for each of its tensors.
 use npu_sim::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+use npu_sim::timing::Branches;
 use npu_tinyc::asm::{write_axmodel, Module};
 
 pub struct Simulator {
@@ -72,10 +73,11 @@ impl Simulator {
             .collect()
     }
 
-    pub fn run(&mut self) {
+    /// Run the kernel. Gives the branches that it took.
+    pub fn run(&mut self) -> Branches {
         Chip::default()
             .run(&self.kernel, &self.arguments, &mut self.memory)
-            .expect("a run");
+            .expect("a run")
     }
 }
 
