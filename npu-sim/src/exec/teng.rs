@@ -1,5 +1,6 @@
 //! Values of the TENG units: table lookups and arithmetic on vectors.
 
+use super::approx;
 use super::number::Float;
 use super::transfer::BEAT;
 use crate::timing::unit::Regs;
@@ -325,8 +326,8 @@ impl<'a> Op<'a> {
                 }
             }
             Self::Divide => a / b,
-            Self::SquareRoot => a.sqrt(),
-            Self::Reciprocal => a.recip(),
+            Self::SquareRoot => f32::from_bits(approx::square_root(a.to_bits())),
+            Self::Reciprocal => f32::from_bits(approx::reciprocal(a.to_bits())),
             Self::Function {
                 function,
                 multiply,
