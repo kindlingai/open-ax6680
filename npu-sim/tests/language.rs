@@ -268,6 +268,13 @@ copy()
 ";
     let build = |source: &str| Source::parse(source)?.module(&[]).map(|_| ());
     build(source).expect("the second group uses the memory of the first");
+    let passes = source.replace("copy()\ncopy()\n", "for i in 0..2 {\n    copy_pass\n}\n");
+    let body = source
+        .split("def copy() {")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next());
+    let passes = passes.replace("copy_pass", body.expect("the body of the group"));
+    build(&passes).expect("the second pass uses the memory of the first");
     let outside = format!("{source}segment {{\n    y[:] = store big[..1024]\n}}\n");
     let error = build(&outside).expect_err("a name of the group");
     assert!(error.contains("no value has the name big"), "{error}");

@@ -654,12 +654,10 @@ impl<'a> Machine<'a> {
                     return Err("expected a range after in".into());
                 };
                 for value in start..end {
-                    self.scopes.push(HashMap::new());
-                    let result = self
-                        .define(name, Value::Int(value), self.innermost())
-                        .and_then(|()| self.block(body));
-                    self.scopes.pop();
-                    result?;
+                    self.inner(|machine| {
+                        machine.define(name, Value::Int(value), machine.innermost())?;
+                        machine.block(body)
+                    })?;
                 }
                 Ok(())
             }
