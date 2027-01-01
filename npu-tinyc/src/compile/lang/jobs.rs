@@ -451,8 +451,14 @@ impl Machine<'_> {
             ));
         }
         let to = self.target(target, input.element, &input.shape(), keep)?;
-        to.line()?;
-        let (from, view) = (read(input, from)?, write(&to, to.rows()?)?);
+        // The unit copies lines. The steps of the output address close the gaps.
+        let view = View::rows(
+            to.line()?.address,
+            from.line_bytes,
+            from.line_bytes,
+            from.lines(),
+        );
+        let (from, view) = (read(input, from)?, write(&to, view)?);
         self.arrange(call, Arrange::Pack, from, view)?;
         Ok(to)
     }

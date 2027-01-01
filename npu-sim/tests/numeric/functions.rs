@@ -17,6 +17,27 @@ fn run(source: &str, x: &[f32], outputs: &[&str]) -> Vec<Vec<f32>> {
     outputs.iter().map(|name| simulator.fp32(name)).collect()
 }
 
+#[test]
+fn a_pack_into_a_list_closes_the_gaps() {
+    let source = "kernel k
+input x bf16[4, 64]
+output y bf16[4, 32]
+segment {
+    buffer a bf16[4, 64]
+    buffer list bf16[128]
+    a[:] = load x
+    list[:] = dau.pack((bf16[128, 2] of a)[:, ..1])
+    y[:] = store (bf16[4, 32] of list)
+}";
+    let x: Vec<f32> = (0..256).map(|i| i as f32).collect();
+    let module = Source::parse(source).and_then(|source| source.module(&[]));
+    let mut simulator = Simulator::new(&module.expect("a module"));
+    simulator.set("x", &bf16(&x));
+    simulator.run();
+    let even: Vec<f32> = x.iter().copied().step_by(2).collect();
+    assert_eq!(simulator.bf16("y"), even);
+}
+
 /// The type of the results, a call in the language, and the function.
 type Function = (&'static str, &'static str, fn(f64) -> f64);
 
