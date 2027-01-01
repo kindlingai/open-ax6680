@@ -986,14 +986,15 @@ fn copy_rows(
     }
     let base = (u64::from(regs.get(ROWS_BASE_HI)?) << 32) | u64::from(regs.get(ROWS_BASE_LO)?);
     let first = base.wrapping_mul(ADDRESS_UNIT) + u64::from(regs.get(ROWS_ADDRESS)?);
-    let (stride, most) = (regs.get(INDEX_STRIDE)?, regs.get(INDEX_MAX)?);
+    // The stride has a sign.
+    let (stride, most) = (regs.get(INDEX_STRIDE)? as i32, regs.get(INDEX_MAX)?);
     let mut ranges = Vec::new();
     for index in order.chunks_exact(4).take(last as usize + 1) {
         let index = u32::from_le_bytes([index[0], index[1], index[2], index[3]]);
         if index > most {
             return Err(format!("row {index} is not in the {} rows", most + 1));
         }
-        let address = first + u64::from(index) * u64::from(stride);
+        let address = first.wrapping_add_signed(i64::from(index) * i64::from(stride));
         add_range(&mut ranges, address, row);
     }
     match data {

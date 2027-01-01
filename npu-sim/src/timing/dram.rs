@@ -1,6 +1,6 @@
 //! DRAM as a set of transfers that share the rates of its channels.
 
-use super::cost::BEAT_BYTES;
+use super::cost::{Costs, BEAT_BYTES};
 
 /// Channels of the DRAM. Address bits 9 to 11 select one.
 const CHANNELS: usize = 8;
@@ -17,12 +17,13 @@ impl Channels {
     pub const EVEN: Self = Self([1.0 / CHANNELS as f64; CHANNELS]);
 
     /// `loops` has the stride and the number of iterations of each loop. All sizes are in bytes.
-    pub fn of_lines(address: u64, line_bytes: u64, loops: &[(u64, u64)]) -> Self {
+    pub fn of_lines(address: u64, line_bytes: u64, loops: &[(i32, u64)]) -> Self {
         let beat = |bytes: u64| (bytes / BEAT_BYTES) as usize % PERIOD;
         let mut starts = [0.0; PERIOD];
         starts[beat(address)] = 1.0;
         for &(stride, count) in loops.iter().filter(|(_, count)| *count > 1) {
-            starts = repeat(&starts, beat(stride), count);
+            // Two's complement keeps the position in a period.
+            starts = repeat(&starts, beat(i64::from(stride) as u64), count);
         }
         let beats = repeat(&starts, 1, line_bytes.div_ceil(BEAT_BYTES));
         let total: f64 = beats.iter().sum();
@@ -47,12 +48,62 @@ fn repeat(positions: &[f64; PERIOD], stride: usize, count: u64) -> [f64; PERIOD]
     out
 }
 
+/// Banks of all channels. Address bits 9 to 18 select one, and the bits above select its row.
+const BANKS: u64 = 1024;
+
+/// Time of a transfer that waits for the rows of the banks. Each bank must complete a row before
+/// it opens the next one.
+pub fn row_changes(address: u64, line_bytes: u64, loops: &[(i32, u64)], costs: &Costs) -> f64 {
+    let line_time = costs.dram_time(1, line_bytes) / BEAT_BYTES as f64;
+    let length = |&(stride, count): &(i32, u64)| u64::from(stride.unsigned_abs()) * (count - 1);
+    let span = loops.iter().map(length).sum::<u64>() + line_bytes;
+    // Lines in such a span have no bank with two rows, or each bank has time for its row.
+    if span <= (BANKS - 1) * CHANNEL_BYTES || line_time >= costs.dram_row_change {
+        return 0.0;
+    }
+    let mut banks = vec![(None, 0.0_f64); BANKS as usize];
+    let lines: u64 = loops.iter().map(|(_, count)| count).product();
+    let mut now = 0.0_f64;
+    for line in 0..lines {
+        let (mut index, mut first) = (line, address as i64);
+        for &(stride, count) in loops {
+            first += i64::from(stride) * (index % count) as i64;
+            index /= count;
+        }
+        // A line can start before the address. Whole rows of all banks keep its bank.
+        let first = first.rem_euclid(1 << 48) as u64;
+        let parts = first / CHANNEL_BYTES..=(first + line_bytes - 1) / CHANNEL_BYTES;
+        for part in parts.clone() {
+            let (row, ready) = banks[(part % BANKS) as usize];
+            if row != Some(part / BANKS) {
+                now = now.max(ready);
+            }
+        }
+        for part in parts {
+            let bank = &mut banks[(part % BANKS) as usize];
+            if bank.0 != Some(part / BANKS) {
+                *bank = (Some(part / BANKS), now + costs.dram_row_change);
+            }
+        }
+        now += line_time;
+    }
+    now
+}
+
 /// Transfer in progress. `owner` comes back when the transfer is complete.
 #[derive(Clone, Debug)]
 struct Flow<T> {
     owner: T,
     /// Bytes that each channel must still move.
     left: [f64; CHANNELS],
+    /// The transfer is not complete before this time.
+    until: f64,
+}
+
+impl<T> Flow<T> {
+    fn is_moved(&self) -> bool {
+        self.left == [0.0; CHANNELS]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +111,8 @@ pub struct DramTransfer {
     pub bytes: f64,
     /// Time in bytes at the full rate.
     pub time: f64,
+    /// Least time in cycles.
+    pub least: f64,
     pub channels: Channels,
 }
 
@@ -132,7 +185,8 @@ impl<T> Dram<T> {
         self.bytes_moved += transfer.bytes;
         self.flows.push(Flow {
             owner,
-            left: transfer.channels.0.map(|part| part * transfer.time),
+            left: transfer.channels.0.map(|part| part * transfer.bytes),
+            until: now + transfer.least.max(transfer.time / BEAT_BYTES as f64),
         });
     }
 
@@ -141,7 +195,8 @@ impl<T> Dram<T> {
     pub fn next_change(&self) -> Option<f64> {
         let mut least = None::<f64>;
         for (flow, rates) in self.flows.iter().zip(self.rates()) {
-            let mut time = None::<f64>;
+            let wait = (flow.until - self.updated).max(0.0);
+            let mut time = flow.is_moved().then_some(wait);
             for (left, rate) in flow.left.iter().zip(rates) {
                 if *left > 0.0 {
                     let part = left / rate;
@@ -160,7 +215,7 @@ impl<T> Dram<T> {
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.flows.len() {
-            if self.flows[i].left == [0.0; CHANNELS] {
+            if self.flows[i].is_moved() && self.flows[i].until <= now + EPSILON {
                 done.push(self.flows.remove(i).owner);
             } else {
                 i += 1;
@@ -179,6 +234,7 @@ mod tests {
         DramTransfer {
             bytes: time,
             time,
+            least: 0.0,
             channels,
         }
     }
@@ -195,6 +251,19 @@ mod tests {
         assert_eq!(dram.next_change(), Some(20.0));
         assert_eq!(dram.take_done(20.0), ['b']);
         assert_eq!(dram.bytes_moved, 720.0);
+    }
+
+    #[test]
+    fn rows_of_one_bank_wait_for_each_other() {
+        // Measured time for each line of 256 bytes. The other lines take 8 ns or less.
+        let costs = Costs::MAIX2027;
+        for (stride, measured) in [(1 << 17, 16.0), (1 << 18, 32.0), (1 << 19, 64.0)] {
+            let time = row_changes(0, 256, &[(stride, 256)], &costs) / 256.0;
+            assert!((time / measured - 1.0).abs() < 0.05, "{stride}: {time}");
+        }
+        assert_eq!(row_changes(0, 256, &[(1 << 10, 256)], &costs), 0.0);
+        let ahead = row_changes(0, 256, &[(1 << 19, 256)], &costs);
+        assert_eq!(row_changes(0, 256, &[(-(1 << 19), 256)], &costs), ahead);
     }
 
     #[test]

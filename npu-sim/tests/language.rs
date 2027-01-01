@@ -73,6 +73,8 @@ resident {
     let mut costs = Costs::MAIX2027;
     costs.set("idma_latency", 0.0).expect("a cost");
     costs.set("idma_bytes", f64::INFINITY).expect("a cost");
+    // All cores already run when a command comes.
+    costs.set("launch_next_core", 0.0).expect("a cost");
     // Time from the start of a command to its answer, in us.
     for (rows, measured) in [(1, 95.1), (4, 96.5), (8, 98.7), (16, 102.5), (64, 138.8)] {
         let files = |name: &str| match name {
@@ -533,7 +535,7 @@ fn selected_rows_share_the_dram_rate() {
     assert!(reports[1].dram_bytes >= 4.0 * moved);
     // Each core asks for 64 bytes in a cycle in each direction, and DRAM moves 216 in all.
     let least = 4.0 * moved / Costs::MAIX2027.dram_bytes;
-    assert!(reports[1].core_cycles[0] >= least);
+    assert!(reports[1].total - reports[1].launch >= least);
 }
 
 #[test]

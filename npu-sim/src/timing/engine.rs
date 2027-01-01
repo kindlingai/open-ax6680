@@ -380,7 +380,7 @@ impl<'a> Engine<'a> {
                     passes: 0,
                     goes_back: false,
                 });
-                engine.schedule(0.0, Event::Dispatcher { core, program });
+                engine.schedule(costs.core_start(core), Event::Dispatcher { core, program });
             }
             engine.cores.push(Core {
                 sync: HashMap::new(),
@@ -1027,16 +1027,18 @@ impl<'a> Engine<'a> {
     fn report(&self) -> Report {
         let mut report = Report {
             total: 0.0,
-            launch: self.costs.launch(self.cores.len(), self.buffers),
+            launch: self.costs.launch(self.buffers),
             core_cycles: Vec::new(),
             unit_busy: BTreeMap::new(),
             idma_busy: 0.0,
             dram_bytes: self.dram.bytes_moved,
             dram_busy: self.dram.busy,
         };
-        for core in &self.cores {
+        for (at, core) in self.cores.iter().enumerate() {
             report.total = report.total.max(report.launch + core.done);
-            report.core_cycles.push(core.done);
+            report
+                .core_cycles
+                .push(core.done - self.costs.core_start(at));
             for program in &core.programs {
                 report.idma_busy = report.idma_busy.max(program.idma_busy);
                 for unit in program.units.iter().flatten() {
@@ -1194,15 +1196,19 @@ mod tests {
         source
     }
 
-    fn core_time(cores: Vec<Vec<Source>>) -> f64 {
-        run(cores, 0, &Costs::MAIX2027).expect("run").core_cycles[0]
+    fn core_time(cores: Vec<Vec<Source>>, costs: &Costs) -> f64 {
+        run(cores, 0, costs).expect("run").core_cycles[0]
     }
 
     #[test]
     fn cores_share_the_dram_rate() {
-        let one = core_time(vec![vec![copy(12_800, 12_800)]]);
-        let many = core_time(vec![vec![copy(12_800, 12_800)]; 16]);
-        let costs = Costs::MAIX2027;
+        // All cores start together.
+        let costs = Costs {
+            launch_next_core: 0.0,
+            ..Costs::MAIX2027
+        };
+        let one = core_time(vec![vec![copy(12_800, 12_800)]], &costs);
+        let many = core_time(vec![vec![copy(12_800, 12_800)]; 16], &costs);
         let shared = costs.idma_latency + 16.0 * 409_600.0 / costs.dram_bytes;
         let alone = costs.idma_latency + 12_800.0;
         assert!((alone..alone + 500.0).contains(&one), "{one}");
