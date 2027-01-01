@@ -54,6 +54,7 @@ npu-tinyc build kernel.mxk kernel.axmodel -D batch=8   # compile a kernel
 npu-tinyc params kernel.mxk                            # list its parameters
 npu-sim kernel.axmodel                                 # predict its time
 npu-bench kernel.axmodel 200                           # measure its time on a device
+npu-bench replay cases results.txt                     # run saved launches, and compare their output
 ```
 
 ## The Language

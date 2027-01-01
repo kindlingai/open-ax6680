@@ -1,6 +1,7 @@
 //! Runs `.axmodel` kernels on a maix2027 device.
 mod cases;
 mod device;
+mod replay;
 
 use cases::{Case, Random, CASES};
 use device::{Device, Kernel};
@@ -16,6 +17,8 @@ const USAGE: &str = "usage:
   npu-bench test [name]...           run kernels from the compiler, and compare their output
   npu-bench run <kernel.mxk> [-D <name>=<value>]...
                                     compile a kernel, and show its time and output checksums
+  npu-bench replay <folder> <results> [runs]
+                                    run saved launches, and compare their output
   npu-bench list                     show the names of the kernels for `test`";
 
 const WARMUP_RUNS: usize = 5;
@@ -173,11 +176,19 @@ fn run(args: &[String]) -> Result<bool, String> {
     if command == "run" {
         return run_source(&device, rest);
     }
+    let (names, rest) = match command.as_str() {
+        "replay" if rest.len() >= 2 => rest.split_at(2),
+        "replay" => return Err(USAGE.into()),
+        _ => rest.split_at(0),
+    };
     let runs = match rest {
         [] => BENCH_RUNS,
         [runs] => runs.parse().map_err(|e| format!("{runs}: {e}"))?,
         _ => return Err(USAGE.into()),
     };
+    if let [folder, results] = names {
+        return replay::replay_all(&device, folder, results, runs);
+    }
     bench(&device, command, runs)?;
     Ok(true)
 }
