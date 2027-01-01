@@ -38,6 +38,30 @@ segment {
     assert_eq!(simulator.bf16("y"), even);
 }
 
+#[test]
+fn a_write_waits_for_an_overlapping_write_of_another_unit() {
+    let source = "kernel k
+input x fp32[1, 8]
+output y fp32[1, 32]
+const zero_value = teng.fp32(0.0)
+segment {
+    zero = load zero_value
+    buffer h fp32[1, 32]
+    h[:] = teng.min(zero, zero)
+    h[:, ..8] = load x
+    y[:] = store h
+}";
+    let module = Source::parse(source).and_then(|source| source.module(&[]));
+    let asm = npu_tinyc::asm::print(&module.expect("a module")).expect("a listing");
+    let mut targets = asm
+        .split(".stream ")
+        .filter(|stream| stream.starts_with("sdma") && stream.contains(".target"));
+    assert!(
+        targets.any(|target| target.contains("await s9, 1")),
+        "{asm}"
+    );
+}
+
 /// The type of the results, a call in the language, and the function.
 type Function = (&'static str, &'static str, fn(f64) -> f64);
 

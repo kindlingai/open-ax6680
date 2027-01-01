@@ -73,6 +73,38 @@ impl View {
         self.address + steps.sum::<u32>() + self.line_bytes
     }
 
+    /// The first byte of each line, in address order.
+    fn starts(&self) -> Vec<u32> {
+        let mut starts = vec![self.address];
+        for l in &self.loops {
+            let steps = (0..l.count).map(|i| i * l.stride);
+            starts = steps
+                .flat_map(|step| starts.iter().map(move |s| s + step))
+                .collect();
+        }
+        starts.sort_unstable();
+        starts
+    }
+
+    /// Whether the two views have a byte in common.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.end() <= other.address || other.end() <= self.address {
+            return false;
+        }
+        let (ours, theirs) = (self.starts(), other.starts());
+        let (mut i, mut j) = (0, 0);
+        while i < ours.len() && j < theirs.len() {
+            if ours[i] + self.line_bytes <= theirs[j] {
+                i += 1;
+            } else if theirs[j] + other.line_bytes <= ours[i] {
+                j += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn lines(&self) -> u32 {
         self.loops.iter().map(|l| l.count).product()
     }
@@ -604,5 +636,19 @@ impl Kernel {
             groups.push(tensors?);
         }
         Ok(groups)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+
+    #[test]
+    fn columns_of_the_same_rows_do_not_overlap() {
+        let left = View::rows(0x100, 32, 128, 4);
+        let right = View::rows(0x120, 96, 128, 4);
+        assert!(!left.overlaps(&right) && !right.overlaps(&left));
+        let both = View::rows(0x118, 16, 128, 4);
+        assert!(left.overlaps(&both) && both.overlaps(&right));
     }
 }

@@ -59,6 +59,8 @@ struct Unit {
 struct Uses {
     /// The writes that complete the data, by unit.
     writers: BTreeMap<u8, u16>,
+    /// The bytes of each of these writes, with its unit and count.
+    written: Vec<(u8, u16, View)>,
     /// The writes that show that a job has read the data, by unit.
     readers: BTreeMap<u8, u16>,
     /// Streams keep a loaded pointer or offset, so its tensor cannot get new data.
@@ -127,8 +129,9 @@ impl Scheduler {
     }
 
     /// Before a write. The first write after a read starts new data. Each write of new data
-    /// waits for the jobs that read the old data.
-    fn await_readers(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
+    /// waits for the jobs that read the old data, and for writes of other units to the same bytes.
+    fn await_earlier(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<(), String> {
+        let tensor = write.tensor;
         let uses = self.uses.entry(tensor).or_default();
         if uses.fixed {
             return Err(format!(
@@ -144,9 +147,16 @@ impl Scheduler {
         if !uses.readers.is_empty() {
             uses.old_readers = std::mem::take(&mut uses.readers);
             uses.writers.clear();
+            uses.written.clear();
         }
-        let readers = uses.old_readers.clone();
-        self.wait_for_all(eu, slot, readers)
+        let mut earlier = uses.old_readers.clone();
+        for (unit, count, view) in &uses.written {
+            let last = earlier.get(unit).is_some_and(|last| last >= count);
+            if *unit != eu as u8 && !last && view.overlaps(&write.view) {
+                earlier.insert(*unit, *count);
+            }
+        }
+        self.wait_for_all(eu, slot, earlier)
     }
 
     fn post(&mut self, eu: EuId, slot: usize) -> Result<u16, String> {
@@ -171,7 +181,15 @@ impl Scheduler {
         Ok(before + 1)
     }
 
-    fn post_write(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
+    fn post_write(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<u16, String> {
+        let count = self.post_signal(eu, slot, write.tensor)?;
+        let uses = self.uses.entry(write.tensor).or_default();
+        uses.written.push((eu as u8, count, write.view.clone()));
+        Ok(count)
+    }
+
+    /// Complete a tensor that has no data, or data that other jobs cannot write.
+    fn post_signal(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
         let count = self.post(eu, slot)?;
         let uses = self.uses.entry(tensor).or_default();
         uses.writers.insert(eu as u8, count);
@@ -271,16 +289,16 @@ impl Scheduler {
                 offset,
                 after,
                 source,
-                to: Write { tensor, view },
+                to,
             } => {
                 if let Some(after) = after {
                     self.await_tensor(eu, SDMA_SOURCE, *after)?;
                 }
                 self.dram((eu, SDMA_SOURCE), from, *offset, source)?;
-                sdma_core(self.stream(eu, SDMA_CORE), FROM_DRAM, source, view)?;
-                self.await_readers(eu, SDMA_TARGET, *tensor)?;
-                self.stream(eu, SDMA_TARGET).system_ocm_transfer(view)?;
-                self.post_write(eu, SDMA_TARGET, *tensor)?;
+                sdma_core(self.stream(eu, SDMA_CORE), FROM_DRAM, source, &to.view)?;
+                self.await_earlier(eu, SDMA_TARGET, to)?;
+                self.stream(eu, SDMA_TARGET).system_ocm_transfer(&to.view)?;
+                self.post_write(eu, SDMA_TARGET, to)?;
                 Ok(())
             }
             Job::Store {
@@ -300,9 +318,9 @@ impl Scheduler {
                 self.stream(eu, SDMA_SOURCE).selected_transfer();
                 let core = self.stream(eu, SDMA_CORE);
                 rows_core(core, rows, GATHER, [&to.view, &rows.order.view], &to.view);
-                self.await_readers(eu, SDMA_TARGET, to.tensor)?;
+                self.await_earlier(eu, SDMA_TARGET, to)?;
                 self.stream(eu, SDMA_TARGET).system_ocm_transfer(&to.view)?;
-                let count = self.post_write(eu, SDMA_TARGET, to.tensor)?;
+                let count = self.post_write(eu, SDMA_TARGET, to)?;
                 self.end_read(eu, rows.order.tensor, count);
                 Ok(())
             }
@@ -334,7 +352,7 @@ impl Scheduler {
                     self.wait_for_all(eu, SDMA_TARGET, jobs)?;
                 }
                 self.stream(eu, SDMA_TARGET).exchange(exchange);
-                self.post_write(eu, SDMA_TARGET, exchange.done)?;
+                self.post_signal(eu, SDMA_TARGET, exchange.done)?;
                 Ok(())
             }
         }
@@ -367,10 +385,10 @@ impl Scheduler {
             self.await_tensor(eu, CONV_OUTPUT, *tensor)?;
             self.stream(eu, CONV_OUTPUT).ocm_add(view)?;
         } else {
-            self.await_readers(eu, CONV_OUTPUT, *tensor)?;
+            self.await_earlier(eu, CONV_OUTPUT, &conv.output)?;
             self.stream(eu, CONV_OUTPUT).ocm_transfer(view)?;
         }
-        let done = self.post_write(eu, CONV_OUTPUT, *tensor)?;
+        let done = self.post_write(eu, CONV_OUTPUT, &conv.output)?;
         for (_, read) in reads {
             self.end_read(eu, read.tensor, done);
         }
@@ -389,9 +407,9 @@ impl Scheduler {
             self.read(eu, *port, read)?;
         }
         core(self.stream(eu, TENG_CORE))?;
-        self.await_readers(eu, TENG_OUTPUT, output.tensor)?;
+        self.await_earlier(eu, TENG_OUTPUT, output)?;
         self.stream(eu, TENG_OUTPUT).ocm_transfer(&output.view)?;
-        let done = self.post_write(eu, TENG_OUTPUT, output.tensor)?;
+        let done = self.post_write(eu, TENG_OUTPUT, output)?;
         for (_, read) in reads {
             self.end_read(eu, read.tensor, done);
         }
@@ -421,10 +439,9 @@ impl Scheduler {
     fn arrange(&mut self, eu: EuId, job: &ArrangeJob) -> Result<(), String> {
         self.read(eu, DAU_INPUT, &job.input)?;
         arrange_core(self.stream(eu, DAU_CORE), job)?;
-        let Write { tensor, view } = &job.output;
-        self.await_readers(eu, DAU_OUTPUT, *tensor)?;
-        self.stream(eu, DAU_OUTPUT).ocm_transfer(view)?;
-        let done = self.post_write(eu, DAU_OUTPUT, *tensor)?;
+        self.await_earlier(eu, DAU_OUTPUT, &job.output)?;
+        self.stream(eu, DAU_OUTPUT).ocm_transfer(&job.output.view)?;
+        let done = self.post_write(eu, DAU_OUTPUT, &job.output)?;
         self.end_read(eu, job.input.tensor, done);
         Ok(())
     }
