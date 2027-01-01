@@ -10,19 +10,18 @@ const REG_SWAPS: u8 = 0x9;
 const SWAPS: usize = 8;
 
 pub fn run(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
-    const PACK: u32 = 0;
+    const COPY: u32 = 0;
     const TRANSPOSE: u32 = 1;
     const ADD_ZEROS: u32 = 2;
     match regs.get(dau_core::MODE)? {
-        PACK => {
-            let bytes = regs.count(dau_core::OUT_BEATS_M1)? as usize * BEAT;
-            let beats = input.len() / BEAT;
-            if bytes > input.len() || !bytes.is_multiple_of(beats) {
-                return Err(format!("DAU packs {beats} beats into {bytes} bytes"));
+        COPY => {
+            let (beats, out) = (input.len() / BEAT, regs.count(dau_core::OUT_BEATS_M1)?);
+            if out as usize != beats {
+                return Err(format!(
+                    "the DAU copies {beats} beats, but the output has {out}"
+                ));
             }
-            let used = bytes / beats;
-            let lines = input.chunks_exact(BEAT).map(|line| &line[..used]);
-            Ok(lines.collect::<Vec<_>>().concat())
+            Ok(input.to_vec())
         }
         TRANSPOSE => {
             let mut swaps = [0; SWAPS];
