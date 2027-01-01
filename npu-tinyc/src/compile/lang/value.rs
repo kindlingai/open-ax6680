@@ -90,20 +90,33 @@ pub fn whole_bytes(bits: u64) -> Result<u32, String> {
     u32::try_from(bits / 8).map_err(|_| "the part is too large".into())
 }
 
+/// Bytes from one line to the next. The registers have a sign and 32 bits.
+fn distance(bits: u64) -> Result<u32, String> {
+    match whole_bytes(bits)? {
+        bytes if i32::try_from(bytes).is_ok() => Ok(bytes),
+        _ => Err("the distance between two lines must be less than 2 GB".into()),
+    }
+}
+
 impl Slice {
     pub fn shape(&self) -> Vec<u32> {
         self.dims.iter().map(|d| d.count).collect()
     }
 
-    pub fn elements(&self) -> u32 {
-        self.dims.iter().map(|d| d.count).product()
+    pub fn elements(&self) -> u64 {
+        self.dims.iter().map(|d| u64::from(d.count)).product()
     }
 
     pub fn address(&self) -> Result<u32, String> {
         if !self.start_bits.is_multiple_of(8) {
             return Err("a part of a tensor must start at a full byte".into());
         }
-        u32::try_from(self.start_bits / 8).map_err(|_| "the address is too large".into())
+        // The address register has 32 bits. Loops, lists and loaded starts can go farther.
+        u32::try_from(self.start_bits / 8).map_err(|_| {
+            "a part can start at most 4 GB after the start of its tensor: \
+             use a list of rows or a start in OCM"
+                .into()
+        })
     }
 
     pub fn ocm(&self) -> Result<TensorId, String> {
@@ -123,8 +136,9 @@ impl Slice {
     /// The same data with another shape. The element can be different, but not the number of bits.
     pub fn reshape(self, element: Element, shape: &[u32]) -> Result<Self, String> {
         self.line()?;
-        let bits = |element: Element, count: u32| u64::from(element.bits()) * u64::from(count);
-        if bits(element, shape.iter().product()) != bits(self.element, self.elements()) {
+        let bits = |element: Element, count: u64| u64::from(element.bits()) * count;
+        let wanted = shape.iter().map(|&n| u64::from(n)).product();
+        if bits(element, wanted) != bits(self.element, self.elements()) {
             return Err(format!(
                 "{}{shape:?} is not all data of {}{:?}",
                 element.name(),
@@ -191,7 +205,7 @@ impl Slice {
             start,
             order: order.ocm()?,
             order_at: list.address,
-            count: order.elements(),
+            count: list.line_bytes / size_of::<u32>() as u32,
             total,
         };
         self.place = Place::Selected(selection);
@@ -229,7 +243,7 @@ impl Slice {
             dims: row.to_vec(),
             ..self.clone()
         };
-        let stride = whole_bytes(rows.stride_bits)?;
+        let stride = distance(rows.stride_bits)?;
         Ok((self.address()?, row.line()?.line_bytes, stride))
     }
 
@@ -256,17 +270,17 @@ impl Slice {
     fn view(&self, joined: usize) -> Result<View, String> {
         let mut dims = self.used_dims();
         let line = dims.split_off(dims.len() - joined);
-        let elements: u32 = line.iter().map(|d| d.count).product();
+        let elements: u64 = line.iter().map(|d| u64::from(d.count)).product();
         let mut loops = Vec::new();
         for dim in dims.iter().rev() {
             loops.push(Loop {
-                stride: whole_bytes(dim.stride_bits)?,
+                stride: distance(dim.stride_bits)?,
                 count: dim.count,
             });
         }
         Ok(View {
             address: self.address()?,
-            line_bytes: whole_bytes(u64::from(elements) * u64::from(self.element.bits()))?,
+            line_bytes: whole_bytes(elements * u64::from(self.element.bits()))?,
             loops,
         })
     }

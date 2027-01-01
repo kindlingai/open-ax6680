@@ -452,21 +452,26 @@ fn a_list_of_rows_must_be_in_ocm_and_have_full_beats() {
     }
 }
 
-/// Registers have 32 bits for a distance in bytes.
+/// The address register has 32 bits, and a distance between lines has 31.
 #[test]
-fn a_tensor_can_have_4_gb() {
-    let build = |rows: u32| {
-        let last = rows - 1;
-        Source::parse(&format!(
-            "kernel k\ninput x bf16[{rows}, 4096]\noutput y bf16[64]\n\
-             segment {{\n    a = load x[{last}, 1024..1088]\n    y[:] = store a\n}}\n"
-        ))?
-        .module(&[])
+fn a_tensor_can_have_more_than_4_gb() {
+    let build = |shape: &str, part: &str| {
+        let source = format!(
+            "kernel k\ninput x bf16[{shape}]\noutput y bf16[64]\n\
+             segment {{\n    a = load x[{part}]\n    y[:] = store a[0, :]\n}}\n"
+        );
+        Source::parse(&source)?.module(&[])
     };
-    let text = print(&build(151_936).expect("a large tensor")).expect("a text");
-    assert!(text.contains(&format!("{:#x}", 151_935 * 8192 + 2048)));
-    let error = build(1 << 19).map(|_| ()).expect_err("4 GB and more");
-    assert!(error.contains("4 GB"), "{error}");
+    let text = print(&build("1000000, 4096", "524287..+1, 1024..1088").unwrap()).unwrap();
+    assert!(text.contains(&format!("{:#x}", 524_287_u64 * 8192 + 2048)));
+    for (shape, part, reason) in [
+        ("1000000, 4096", "524288..+1, ..64", "start at most 4 GB"),
+        ("3, 1 << 30", "..2, ..64", "less than 2 GB"),
+        ("1 << 31, 1 << 31", "..1, ..64", "less than 2^64"),
+    ] {
+        let error = build(shape, part).map(|_| ()).expect_err(reason);
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 /// The microcode of the transfers can use the space that the compute microcode does not need.

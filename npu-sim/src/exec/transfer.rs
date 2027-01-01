@@ -78,7 +78,8 @@ enum Combine {
 pub struct Transfer {
     line_bytes: usize,
     address: u32,
-    strides: [u32; LOOPS],
+    /// The registers have a sign.
+    strides: [i32; LOOPS],
     counts: [u32; LOOPS],
     /// The base address in DRAM, or `None` for OCM.
     dram: Option<u64>,
@@ -106,7 +107,7 @@ impl Transfer {
             counts[level] = regs.get(count + level as u8)? + 1;
             // The stride of a loop with one iteration has no effect.
             if counts[level] > 1 {
-                strides[level] = regs.get(stride + level as u8)?;
+                strides[level] = regs.get(stride + level as u8)? as i32;
             }
         }
         let base = match system {
@@ -136,15 +137,15 @@ impl Transfer {
         })
     }
 
-    /// Address of the next line, before the DRAM base.
-    fn next_address(&self) -> u32 {
+    /// Bytes from the base to the next line. The sum has 64 bits.
+    fn next_offset(&self) -> i64 {
         let mut index = self.done;
-        let mut address = self.address;
-        for (stride, count) in self.strides.iter().zip(self.counts) {
-            address = address.wrapping_add(stride.wrapping_mul(index % count));
+        let mut offset = i64::from(self.address);
+        for (&stride, count) in self.strides.iter().zip(self.counts) {
+            offset += i64::from(stride) * i64::from(index % count);
             index /= count;
         }
-        address
+        offset
     }
 
     /// Read all lines.
@@ -159,14 +160,14 @@ impl Transfer {
         let mut data = Vec::new();
         let mut ranges = Vec::new();
         while self.done < self.lines {
-            let address = self.next_address();
+            let offset = self.next_offset();
             match self.dram {
                 Some(base) => {
-                    let address = base.wrapping_add(address.into());
+                    let address = base.wrapping_add_signed(offset);
                     add_range(&mut ranges, address, self.line_bytes as u64);
                 }
                 None => {
-                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    let range = ocm_range(ocm, offset, self.line_bytes)?;
                     order.access(thread, Access::Read, &range)?;
                     data.extend_from_slice(&ocm[range]);
                 }
@@ -204,22 +205,22 @@ impl Transfer {
         let before = self.done;
         let (mut ranges, mut data) = (Vec::new(), Vec::new());
         while self.done < self.lines && fifo.len() >= padded {
-            let address = self.next_address();
+            let offset = self.next_offset();
             order.tick(thread)?;
             let line = &fifo.take(padded, order.clock(thread))[..self.line_bytes];
             match (self.dram, self.combine) {
                 (Some(base), _) => {
-                    let address = base.wrapping_add(address.into());
+                    let address = base.wrapping_add_signed(offset);
                     add_range(&mut ranges, address, self.line_bytes as u64);
                     data.extend_from_slice(line);
                 }
                 (None, Combine::Replace) => {
-                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    let range = ocm_range(ocm, offset, self.line_bytes)?;
                     order.write(thread, &range, [&ocm[range.clone()], line])?;
                     ocm[range].copy_from_slice(line);
                 }
                 (None, Combine::AddFp32) => {
-                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    let range = ocm_range(ocm, offset, self.line_bytes)?;
                     order.access(thread, Access::Write, &range)?;
                     add_fp32(&mut ocm[range], line);
                 }
@@ -249,10 +250,15 @@ fn combine(port: Port, regs: &Regs) -> Result<Combine, String> {
     }
 }
 
-pub fn ocm_range(ocm: &[u8], address: u32, bytes: usize) -> Result<std::ops::Range<usize>, String> {
-    let start = address as usize;
-    match start.checked_add(bytes) {
-        Some(end) if end <= ocm.len() => Ok(start..end),
+pub fn ocm_range(
+    ocm: &[u8],
+    address: impl Into<i64>,
+    bytes: usize,
+) -> Result<std::ops::Range<usize>, String> {
+    let address = address.into();
+    let start = usize::try_from(address).ok();
+    match start.and_then(|start| Some(start..start.checked_add(bytes)?)) {
+        Some(range) if range.end <= ocm.len() => Ok(range),
         _ => Err(format!("{bytes} bytes at {address:#x} are out of OCM")),
     }
 }
