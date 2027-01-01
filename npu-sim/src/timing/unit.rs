@@ -1,7 +1,7 @@
 //! Execution units: which stream feeds which port, and the size of each job.
 
 use super::cost::{Costs, BEAT_BYTES};
-use super::dram::{Channels, DramTransfer};
+use super::dram::{row_changes, Channels, DramTransfer};
 use npu_tinyc::regs::{conv_core, dau_core, ocm_dma, sdma_core, system_dma, teng_core};
 pub use npu_tinyc::unit::{Port, UnitKind};
 
@@ -55,12 +55,13 @@ pub fn dram_transfer(
         lines *= count;
         // The stride of a loop with one iteration has no effect.
         if count > 1 {
-            loops.push((regs.get(system_dma::STRIDE0 + i)?.into(), count));
+            loops.push((regs.get(system_dma::STRIDE0 + i)? as i32, count));
         }
     }
     Ok(DramTransfer {
         bytes: (transfer_beats(port, regs)? * BEAT_BYTES) as f64,
         time: costs.dram_time(lines, line_bytes),
+        least: row_changes(address.into(), line_bytes, &loops, costs),
         channels: Channels::of_lines(address.into(), line_bytes, &loops),
     })
 }
@@ -153,6 +154,7 @@ fn sdma_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
                 let transfer = DramTransfer {
                     bytes: bytes as f64,
                     time: costs.dram_time(rows, bytes.div_ceil(rows)),
+                    least: 0.0,
                     channels: Channels::EVEN,
                 };
                 let ports = vec![(1, ocm), (3, system)];

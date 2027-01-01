@@ -136,7 +136,7 @@ fn a_batch_that_does_not_fit_is_divided() {
         let module = matmul.module().expect("generate");
         let axmodel = write_axmodel(&module).expect("assemble");
         let time = simulate(&axmodel, &Costs::MAIX2027).expect("simulate");
-        time.total - Costs::MAIX2027.launch(1, 0)
+        time.total - Costs::MAIX2027.launch(0)
     };
     // OCM holds 750 rows of this product, but not 1500.
     let ratio = time(1500) / time(750);

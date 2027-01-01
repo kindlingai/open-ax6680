@@ -22,6 +22,7 @@ pub enum Launch {
 ///
 /// - `until_passes`: the data of the kernel gives it, so the user must set it.
 /// - `dram_line_gap` and `dram_line_least`: from loads with lines of 64 bytes to 640 KiB.
+/// - `dram_row_change`: from loads with lines of 256 bytes, 128 KiB to 4 MiB apart.
 /// - `store_buffer`: from 60 kernels of the vendor compiler.
 /// - The launch through `Engine` and `Queue`: from 205 matmul and expert kernels.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,11 +57,13 @@ pub struct Costs {
     pub dram_line_gap: f64,
     /// Least DRAM time of one line of a transfer, in bytes.
     pub dram_line_least: f64,
+    /// Least time between two rows of one DRAM bank.
+    pub dram_row_change: f64,
     /// Time to load or store one row that a list selects, if this is longer than its data needs.
     pub selected_row: f64,
     /// Time to launch a kernel on one core and see its completion.
     pub launch_first_core: f64,
-    /// More launch time for each other core.
+    /// Time between the starts of two cores.
     pub launch_next_core: f64,
     /// More launch time for each buffer that the runtime gives to the kernel.
     pub launch_buffer: f64,
@@ -85,6 +88,7 @@ impl Costs {
         store_buffer: 65_536.0,
         dram_line_gap: 28.0,
         dram_line_least: 126.0,
+        dram_row_change: 64.0,
         selected_row: 2.0,
         launch_first_core: 0.0,
         launch_next_core: 0.0,
@@ -107,14 +111,19 @@ impl Costs {
         self
     }
 
-    pub fn launch(&self, cores: usize, buffers: usize) -> f64 {
-        self.launch_first_core
-            + self.launch_next_core * (cores as f64 - 1.0)
-            + self.launch_buffer * buffers as f64
+    /// Time of a launch without the kernel. The first core starts at its end.
+    pub fn launch(&self, buffers: usize) -> f64 {
+        self.launch_first_core + self.launch_buffer * buffers as f64
+    }
+
+    /// Time from the start of the first core to the start of this core. The runtime starts one
+    /// core after the other.
+    pub fn core_start(&self, core: usize) -> f64 {
+        self.launch_next_core * core as f64
     }
 
     /// Names and values that `set` accepts.
-    fn fields(&mut self) -> [(&'static str, &mut f64); 20] {
+    fn fields(&mut self) -> [(&'static str, &mut f64); 21] {
         [
             ("inst", &mut self.inst),
             ("jump", &mut self.jump),
@@ -131,6 +140,7 @@ impl Costs {
             ("store_buffer", &mut self.store_buffer),
             ("dram_line_gap", &mut self.dram_line_gap),
             ("dram_line_least", &mut self.dram_line_least),
+            ("dram_row_change", &mut self.dram_row_change),
             ("selected_row", &mut self.selected_row),
             ("launch_first_core", &mut self.launch_first_core),
             ("launch_next_core", &mut self.launch_next_core),

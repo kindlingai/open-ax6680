@@ -54,7 +54,7 @@ fn a_fused_kernel_saves_the_other_launches() {
         }
         let module = kernel.module().expect("generate");
         let together = time(&write_axmodel(&module).expect("assemble"));
-        let launches = 2.0 * Costs::MAIX2027.launch(cores as usize, 0);
+        let launches = 2.0 * Costs::MAIX2027.launch(0);
         assert!(together < apart - launches, "{cores}: {together} {apart}");
         // The scales of each stage are in the kernel one time.
         let scales = 2 * SQUARE_CONSTANT_BYTES;
