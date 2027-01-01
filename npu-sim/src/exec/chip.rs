@@ -3,6 +3,7 @@
 use super::conv::Conv;
 use super::dau;
 use super::dram::{add_range, AddressSpace, Dram, KERNEL_MEMORY};
+use super::order::{program_thread, stream_thread, Access, Clock, Order};
 use super::teng::Teng;
 use super::transfer::{ocm_range, Fifo, Transfer, BEAT};
 use crate::timing::unit::{
@@ -176,6 +177,7 @@ impl<'a> Launch<'a> {
                 code: &image.code,
                 gprs: first_gprs(),
                 ocm,
+                order: Order::new(OCM_BYTES, table.len()),
                 sync: SyncRegisters::new(),
                 programs: programs.iter().map(|p| Dispatcher::new(p)).collect(),
             });
@@ -220,6 +222,7 @@ struct Core<'a> {
     /// The programs of a core use the same registers.
     gprs: Gprs,
     ocm: Vec<u8>,
+    order: Order,
     sync: SyncRegisters,
     programs: Vec<Dispatcher<'a>>,
 }
@@ -227,6 +230,7 @@ struct Core<'a> {
 /// What a stream can use outside of its unit.
 struct Outside<'a, 'm> {
     ocm: &'a mut [u8],
+    order: &'a mut Order,
     sync: &'a mut SyncRegisters,
     shared: &'a mut SyncRegisters,
     memory: &'a mut AddressSpace<'m>,
@@ -251,15 +255,22 @@ impl Core<'_> {
                     progress = true;
                 }
             }
+            for index in 0..self.programs.len() {
+                for other in 0..self.programs.len() {
+                    self.order
+                        .follow(program_thread(index), program_thread(other));
+                }
+            }
         }
         let mut outside = Outside {
             ocm: &mut self.ocm,
+            order: &mut self.order,
             sync: &mut self.sync,
             shared,
             memory,
         };
         for (index, program) in self.programs.iter_mut().enumerate() {
-            let step = program.run(self.code, &mut self.gprs, &mut outside);
+            let step = program.run(index, self.code, &mut self.gprs, &mut outside);
             progress |= step.map_err(|e| format!("program {index} at {}: {e}", program.pc))?;
             for (eu, unit) in &mut program.units {
                 let step = unit.step(&mut outside);
@@ -291,7 +302,7 @@ impl Core<'_> {
     }
 }
 
-fn eu_name(eu: u8) -> &'static str {
+pub fn eu_name(eu: u8) -> &'static str {
     EuId::from_index(eu).map_or("unknown unit", EuId::name)
 }
 
@@ -338,14 +349,17 @@ fn add(gprs: &mut Gprs, kind: u8, x: u8, y: u8, imm: u32) -> Result<(), String> 
 
 fn load(
     gprs: &mut Gprs,
-    ocm: &[u8],
+    thread: usize,
+    outside: &mut Outside,
     (first, base): (u8, u8),
     count_m1: u8,
     offset_4b: u32,
 ) -> Result<(), String> {
     let start = gpr(gprs, base)?.wrapping_add(offset_4b.wrapping_mul(4));
-    let range = ocm_range(ocm, start, 4 * (count_m1 as usize + 1))?;
-    for (index, word) in ocm[range].chunks_exact(4).enumerate() {
+    let range = ocm_range(outside.ocm, start, 4 * (count_m1 as usize + 1))?;
+    outside.order.tick(thread)?;
+    outside.order.access(thread, Access::Read, &range)?;
+    for (index, word) in outside.ocm[range].chunks_exact(4).enumerate() {
         let value = u32::from_le_bytes(word.try_into().expect("4 bytes"));
         let slot = gprs.get_mut(first as usize + index);
         *slot.ok_or("LDM writes too many registers")? = Some(value);
@@ -354,7 +368,7 @@ fn load(
 }
 
 /// Do a SYNC. Gives false if it must wait.
-fn sync(op: &SyncOp, gprs: &Gprs, outside: &mut Outside) -> Result<bool, String> {
+fn sync(op: &SyncOp, gprs: &Gprs, thread: usize, outside: &mut Outside) -> Result<bool, String> {
     if op.value_from_gpr {
         return Err("SYNC with a value from a register is not supported".into());
     }
@@ -364,10 +378,21 @@ fn sync(op: &SyncOp, gprs: &Gprs, outside: &mut Outside) -> Result<bool, String>
         _ => return Err("SYNC with this base register is not supported".into()),
     };
     let register = base + u32::from(op.reg);
+    let is_shared = op.group == SyncOp::SHARED_GROUP;
     if op.wait {
-        return Ok(registers.get(&register).is_some_and(|&now| now >= op.value));
+        let done = registers.get(&register).is_some_and(|&now| now >= op.value);
+        match (done, is_shared) {
+            (false, _) => {}
+            // Another core can wait for any program of this core.
+            (true, true) => outside.order.follow_all(thread),
+            (true, false) => outside.order.awaited(thread, register, op.value),
+        }
+        return Ok(done);
     }
     registers.insert(register, op.value);
+    if !is_shared {
+        outside.order.post(thread, register, op.value);
+    }
     Ok(true)
 }
 
@@ -395,7 +420,14 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Run until the program must wait. Gives whether it ran an instruction.
-    fn run(&mut self, code: &[u8], gprs: &mut Gprs, outside: &mut Outside) -> Result<bool, String> {
+    fn run(
+        &mut self,
+        index: usize,
+        code: &[u8],
+        gprs: &mut Gprs,
+        outside: &mut Outside,
+    ) -> Result<bool, String> {
+        let thread = program_thread(index);
         let mut progress = false;
         while self.state == State::Running {
             let inst = *self.insts.get(self.pc).ok_or("the program has no EXIT")?;
@@ -410,6 +442,13 @@ impl<'a> Dispatcher<'a> {
                     let idle = self.units.iter().all(|(_, unit)| unit.is_idle());
                     if disable & IGNORE_UNITS == 0 && !idle {
                         return Ok(progress);
+                    }
+                    if disable & IGNORE_UNITS == 0 {
+                        for (eu, unit) in &self.units {
+                            for slot in 0..unit.streams.len() {
+                                outside.order.follow(thread, stream_thread(*eu, slot));
+                            }
+                        }
                     }
                 }
                 Decoded::Barrier => self.state = State::Barrier,
@@ -438,6 +477,9 @@ impl<'a> Dispatcher<'a> {
                         self.copy_microcode(code, outside.ocm)?;
                     } else if eu != 0 && addr == unit::DOORBELL {
                         self.start_streams(eu, value, outside.ocm)?;
+                        for slot in (0..32).filter(|slot| value & (1 << slot) != 0) {
+                            outside.order.follow(stream_thread(eu, slot), thread);
+                        }
                     }
                 }
                 Decoded::Ldm {
@@ -449,10 +491,10 @@ impl<'a> Dispatcher<'a> {
                     ..
                 } => {
                     let registers = (gpr_start, base_gpr);
-                    load(gprs, outside.ocm, registers, count_m1, offset_4b)?;
+                    load(gprs, thread, outside, registers, count_m1, offset_4b)?;
                 }
                 Decoded::Sync(op) => {
-                    if !sync(&op, gprs, outside)? {
+                    if !sync(&op, gprs, thread, outside)? {
                         return Ok(progress);
                     }
                 }
@@ -547,7 +589,7 @@ impl<'a> Dispatcher<'a> {
             Some(index) => index,
             None if (eu as usize) < UNITS => {
                 self.units
-                    .push((eu, Unit::new(UnitKind::of(EuId::from_index(eu)?)?)));
+                    .push((eu, Unit::new(eu, UnitKind::of(EuId::from_index(eu)?)?)));
                 self.units.len() - 1
             }
             None => return Err(format!("there is no unit {eu}")),
@@ -605,6 +647,8 @@ struct Job {
     /// Stream, bytes, and the data until now.
     reads: Vec<(usize, usize, Vec<u8>)>,
     write: Option<(usize, usize)>,
+    /// The accesses that come before the job.
+    after: Clock,
 }
 
 enum Values {
@@ -621,10 +665,13 @@ struct Unit {
     streams: Vec<Stream>,
     lanes: [VecDeque<Job>; LANES],
     values: Values,
+    eu: u8,
+    /// The accesses of the jobs that are complete.
+    done: Clock,
 }
 
 impl Unit {
-    fn new(kind: UnitKind) -> Self {
+    fn new(eu: u8, kind: UnitKind) -> Self {
         let streams = kind.streams().iter().map(|(_, port)| Stream {
             port: *port,
             queue: VecDeque::new(),
@@ -644,6 +691,8 @@ impl Unit {
                 UnitKind::Sdma => Values::Sdma,
                 UnitKind::Dau => Values::Dau,
             },
+            eu,
+            done: Clock::new(),
         }
     }
 
@@ -663,9 +712,10 @@ impl Unit {
         for lane in 0..LANES {
             progress |= self.run_job(lane, outside)?;
         }
-        for stream in &mut self.streams {
+        for (slot, stream) in self.streams.iter_mut().enumerate() {
             while let Some(write) = stream.writes.front_mut() {
-                progress |= write.write(outside.ocm, outside.memory, &mut stream.data)?;
+                let order = (&mut *outside.order, stream_thread(self.eu, slot));
+                progress |= write.write(outside.ocm, order, outside.memory, &mut stream.data)?;
                 if !write.is_done() {
                     break;
                 }
@@ -696,6 +746,7 @@ impl Unit {
 
     /// Run a stream until it must wait.
     fn run_stream(&mut self, index: usize, outside: &mut Outside) -> Result<bool, String> {
+        let thread = stream_thread(self.eu, index);
         let mut progress = false;
         while let Some(&inst) = self.streams[index].queue.front() {
             match inst {
@@ -733,16 +784,26 @@ impl Unit {
                     ..
                 } => {
                     let registers = (gpr_start, base_gpr);
-                    load(&mut self.gprs, outside.ocm, registers, count_m1, offset_4b)?;
+                    load(
+                        &mut self.gprs,
+                        thread,
+                        outside,
+                        registers,
+                        count_m1,
+                        offset_4b,
+                    )?;
                 }
                 Decoded::Sync(op) => {
-                    if !sync(&op, &self.gprs, outside)? {
+                    if !sync(&op, &self.gprs, thread, outside)? {
                         return Ok(progress);
                     }
                 }
                 Decoded::Wait { disable: 0 } => {
                     if !self.wait_is_done(index)? {
                         return Ok(progress);
+                    }
+                    if self.streams[index].port == Port::Core {
+                        outside.order.clock(thread).join(&self.done);
                     }
                 }
                 other => return Err(format!("{other:?} is not supported")),
@@ -754,6 +815,7 @@ impl Unit {
     }
 
     fn start(&mut self, index: usize, value: u32, outside: &mut Outside) -> Result<(), String> {
+        let thread = stream_thread(self.eu, index);
         let stream = &mut self.streams[index];
         if stream.port != Port::Core && is_selected(stream.port, value, &stream.regs)? {
             stream.selected += 1;
@@ -762,7 +824,8 @@ impl Unit {
         match stream.port {
             Port::ReadOcm | Port::ReadSystem => {
                 let transfer = Transfer::new(stream.port, &stream.regs)?;
-                transfer.read(outside.ocm, outside.memory, &mut stream.data)?;
+                let order = (&mut *outside.order, thread);
+                transfer.read(outside.ocm, order, outside.memory, &mut stream.data)?;
             }
             Port::WriteOcm | Port::WriteSystem => {
                 let transfer = Transfer::new(stream.port, &stream.regs)?;
@@ -785,6 +848,7 @@ impl Unit {
                     regs,
                     reads,
                     write,
+                    after: outside.order.clock(thread).clone(),
                 });
             }
         }
@@ -801,7 +865,7 @@ impl Unit {
         for (slot, bytes, data) in &mut job.reads {
             let fifo = &mut self.streams[*slot].data;
             let count = fifo.len().min(*bytes - data.len());
-            data.extend_from_slice(fifo.take(count));
+            data.extend_from_slice(fifo.take(count, &mut job.after));
             progress |= count > 0;
             ready &= data.len() == *bytes;
         }
@@ -809,15 +873,21 @@ impl Unit {
             UnitKind::Sdma => Select::from_flags(job.regs.get(sdma_core::FLAGS)?),
             _ => None,
         };
+        let mut system = None;
         if let Some(select) = selects {
             let port = match select {
                 Select::Gather => Port::ReadSystem,
                 Select::Scatter => Port::WriteSystem,
             };
-            let selected = |s: &&mut Stream| s.port == port && s.selected > 0;
-            let stream = self.streams.iter_mut().find(selected);
-            match stream {
-                Some(stream) if ready => stream.selected -= 1,
+            let selected = |s: &Stream| s.port == port && s.selected > 0;
+            match self.streams.iter().position(selected) {
+                Some(slot) if ready => {
+                    self.streams[slot].selected -= 1;
+                    let stream = stream_thread(self.eu, slot);
+                    outside.order.clock(stream).join(&job.after);
+                    outside.order.tick(stream)?;
+                    system = Some(stream);
+                }
                 _ => return Ok(progress),
             }
         }
@@ -827,6 +897,8 @@ impl Unit {
         let Some(job) = self.lanes[lane].pop_front() else {
             return Ok(progress);
         };
+        // A product uses the weights of the loads before it.
+        self.done.join(&job.after);
         let mut inputs: [Vec<u8>; 3] = Default::default();
         for (slot, _, data) in job.reads {
             inputs[slot] = data;
@@ -839,7 +911,11 @@ impl Unit {
             Values::Conv(conv) => conv.compute(&job.regs, &inputs[0], &inputs[1]),
             Values::Teng(teng) => teng.run(&job.regs, &inputs),
             Values::Sdma => match selects {
-                Some(select) => copy_rows(select, &job.regs, &inputs, outside.memory),
+                Some(select) => {
+                    let stream = system.ok_or("no stream has the selected rows")?;
+                    let order = (&mut *outside.order, stream);
+                    copy_rows(select, &job.regs, &inputs, order, outside.memory)
+                }
                 None => copy(&job.regs, inputs),
             },
             Values::Dau => dau::run(&job.regs, &inputs[0]),
@@ -854,6 +930,7 @@ impl Unit {
         }
         if let Some((slot, _)) = job.write {
             self.streams[slot].data.push(&output);
+            self.streams[slot].data.made_after(&self.done);
         }
         Ok(true)
     }
@@ -864,6 +941,7 @@ fn copy_rows(
     select: Select,
     regs: &Regs,
     [from_system, from_ocm, _]: &[Vec<u8>; 3],
+    checked: (&mut Order, usize),
     memory: &mut AddressSpace,
 ) -> Result<Vec<u8>, String> {
     use npu_tinyc::regs::sdma_core::*;
@@ -907,8 +985,10 @@ fn copy_rows(
         add_range(&mut ranges, address, row);
     }
     match data {
-        None => memory.read(ranges),
-        Some(data) => memory.write(ranges, data.clone()).map(|()| Vec::new()),
+        None => memory.load(checked, ranges),
+        Some(data) => memory
+            .store(checked, ranges, data.clone())
+            .map(|()| Vec::new()),
     }
 }
 

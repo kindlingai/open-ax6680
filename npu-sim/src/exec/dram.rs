@@ -1,5 +1,6 @@
 //! The DRAM that a kernel uses while it runs.
 
+use super::order::{Access, Order, DRAM_BEAT};
 use npu_client::protocol::Range;
 use npu_client::Memory;
 
@@ -41,14 +42,50 @@ impl AddressSpace<'_> {
         ranges.first().is_some_and(|r| r.address >= KERNEL_MEMORY)
     }
 
-    pub fn read(&mut self, ranges: Vec<Range>) -> Result<Vec<u8>, String> {
+    fn read(&mut self, ranges: Vec<Range>) -> Result<Vec<u8>, String> {
         match Self::is_in_kernel(&ranges) {
             true => self.kernel.read_all(&ranges),
             false => self.tensors.read(ranges),
         }
     }
 
-    pub fn write(&mut self, ranges: Vec<Range>, data: Vec<u8>) -> Result<(), String> {
+    /// A load must wait for the stores to its bytes.
+    pub fn load(
+        &mut self,
+        (order, thread): (&mut Order, usize),
+        ranges: Vec<Range>,
+    ) -> Result<Vec<u8>, String> {
+        match order.dram(thread, Access::Read, &ranges).first() {
+            Some(conflict) => Err(conflict.error()),
+            None => self.read(ranges),
+        }
+    }
+
+    /// A store must wait for other stores to its bytes, if they have other values.
+    pub fn store(
+        &mut self,
+        (order, thread): (&mut Order, usize),
+        ranges: Vec<Range>,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        for conflict in order.dram(thread, Access::Write, &ranges) {
+            let mut at = 0;
+            for range in &ranges {
+                let offset = conflict.address.checked_sub(range.address);
+                if let Some(offset) = offset.filter(|&offset| offset < range.bytes) {
+                    at += offset as usize;
+                    break;
+                }
+                at += range.bytes as usize;
+            }
+            let beat = Range {
+                address: conflict.address,
+                bytes: DRAM_BEAT,
+            };
+            if self.read(vec![beat])? != data[at..at + DRAM_BEAT as usize] {
+                return Err(conflict.error());
+            }
+        }
         match Self::is_in_kernel(&ranges) {
             true => self.kernel.write_all(&ranges, &data),
             false => self.tensors.write(ranges, data),

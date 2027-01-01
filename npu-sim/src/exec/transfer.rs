@@ -1,10 +1,13 @@
 //! Transfers of the DMA streams, and the data between a stream and its unit.
 
 use super::dram::{add_range, AddressSpace};
+use super::order::{Access, Clock, Order};
 use crate::timing::unit::{uses_dram, Port, Regs};
 use npu_client::ADDRESS_UNIT;
 use npu_tinyc::axmodel::crc32_mpeg2;
 use npu_tinyc::regs::{ocm_dma, system_dma};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub const BEAT: usize = 32;
 const LOOPS: usize = 4;
@@ -14,6 +17,10 @@ const LOOPS: usize = 4;
 pub struct Fifo {
     data: Vec<u8>,
     start: usize,
+    pushed: usize,
+    taken: usize,
+    /// The accesses that made the data, with the position after the data.
+    sources: VecDeque<(usize, Arc<Clock>)>,
 }
 
 impl Fifo {
@@ -24,9 +31,29 @@ impl Fifo {
     pub fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         self.data.resize(self.data.len().next_multiple_of(BEAT), 0);
+        self.pushed += bytes.len().next_multiple_of(BEAT);
     }
 
-    pub fn take(&mut self, bytes: usize) -> &[u8] {
+    /// Set the accesses that made the data since the last call.
+    pub fn made_after(&mut self, clock: &Clock) {
+        self.sources
+            .push_back((self.pushed, Arc::new(clock.clone())));
+    }
+
+    /// Take data. `clock` gets the accesses that made it.
+    pub fn take(&mut self, bytes: usize, clock: &mut Clock) -> &[u8] {
+        self.taken += bytes;
+        while let Some((end, source)) = self.sources.front().filter(|_| bytes > 0) {
+            clock.join(source);
+            let left = end.saturating_sub(self.taken);
+            let is_last = *end >= self.taken;
+            if left == 0 {
+                self.sources.pop_front();
+            }
+            if is_last {
+                break;
+            }
+        }
         if self.start > self.data.len() / 2 {
             self.data.drain(..self.start);
             self.start = 0;
@@ -121,9 +148,11 @@ impl Transfer {
     pub fn read(
         mut self,
         ocm: &[u8],
+        (order, thread): (&mut Order, usize),
         memory: &mut AddressSpace,
         fifo: &mut Fifo,
     ) -> Result<(), String> {
+        order.tick(thread)?;
         let mut data = Vec::new();
         let mut ranges = Vec::new();
         while self.done < self.lines {
@@ -133,12 +162,16 @@ impl Transfer {
                     let address = base.wrapping_add(address.into());
                     add_range(&mut ranges, address, self.line_bytes as u64);
                 }
-                None => data.extend_from_slice(&ocm[ocm_range(ocm, address, self.line_bytes)?]),
+                None => {
+                    let range = ocm_range(ocm, address, self.line_bytes)?;
+                    order.access(thread, Access::Read, &range)?;
+                    data.extend_from_slice(&ocm[range]);
+                }
             }
             self.done += 1;
         }
         if self.dram.is_some() {
-            data = memory.read(ranges)?;
+            data = memory.load((&mut *order, thread), ranges)?;
         }
         let mut all = Vec::new();
         for line in data.chunks_exact(self.line_bytes) {
@@ -149,6 +182,7 @@ impl Transfer {
                 all.resize(all.len().next_multiple_of(BEAT), 0);
             }
         }
+        fifo.made_after(order.clock(thread));
         if self.crc != 0 && crc32_mpeg2(&all) != self.crc {
             return Err("the data does not have the CRC of the transfer".into());
         }
@@ -159,6 +193,7 @@ impl Transfer {
     pub fn write(
         &mut self,
         ocm: &mut [u8],
+        (order, thread): (&mut Order, usize),
         memory: &mut AddressSpace,
         fifo: &mut Fifo,
     ) -> Result<bool, String> {
@@ -167,7 +202,8 @@ impl Transfer {
         let (mut ranges, mut data) = (Vec::new(), Vec::new());
         while self.done < self.lines && fifo.len() >= padded {
             let address = self.next_address();
-            let line = &fifo.take(padded)[..self.line_bytes];
+            order.tick(thread)?;
+            let line = &fifo.take(padded, order.clock(thread))[..self.line_bytes];
             match (self.dram, self.combine) {
                 (Some(base), _) => {
                     let address = base.wrapping_add(address.into());
@@ -176,17 +212,19 @@ impl Transfer {
                 }
                 (None, Combine::Replace) => {
                     let range = ocm_range(ocm, address, self.line_bytes)?;
+                    order.write(thread, &range, [&ocm[range.clone()], line])?;
                     ocm[range].copy_from_slice(line);
                 }
                 (None, Combine::AddFp32) => {
                     let range = ocm_range(ocm, address, self.line_bytes)?;
+                    order.access(thread, Access::Write, &range)?;
                     add_fp32(&mut ocm[range], line);
                 }
             }
             self.done += 1;
         }
         if !ranges.is_empty() {
-            memory.write(ranges, data)?;
+            memory.store((&mut *order, thread), ranges, data)?;
         }
         Ok(self.done > before)
     }
