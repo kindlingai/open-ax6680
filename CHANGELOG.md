@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.8.1](https://github.com/kindlingai/open-npu/compare/v0.8.0...v0.8.1) (2027-01-01)
+
+
+### Features
+
+* **npu-bench:** replay saved launches and compare their output ([#99](https://github.com/kindlingai/open-npu/issues/99)) ([0b957d8](https://github.com/kindlingai/open-npu/commit/0b957d8457bc7c398c58f7059e9e5330acbd3958))
+* **npu-sim:** check the order of accesses to the same bytes ([#102](https://github.com/kindlingai/open-npu/issues/102)) ([a2d4ee1](https://github.com/kindlingai/open-npu/commit/a2d4ee10eae30df14b5c00a5ea10cd5a43875303))
+* **npu-sim:** match the arithmetic and the times of the chip ([#103](https://github.com/kindlingai/open-npu/issues/103)) ([6152338](https://github.com/kindlingai/open-npu/commit/61523386caec135651f58f7bb93d1be01e50f740))
+* **npu-tinyc:** let a resident command set program_bytes ([#96](https://github.com/kindlingai/open-npu/issues/96)) ([8951c03](https://github.com/kindlingai/open-npu/commit/8951c03cd8d9d1d8c8bf5e8cdf14d1bc54791cbf))
+
+
+### Bug Fixes
+
+* let a tensor have more than 4 GB ([#104](https://github.com/kindlingai/open-npu/issues/104)) ([ab46ecc](https://github.com/kindlingai/open-npu/commit/ab46ecc5d2f6ad8eb60c81165056dc64bcfd5128))
+* **npu-sim:** charge the measured time for a taken jump ([#94](https://github.com/kindlingai/open-npu/issues/94)) ([27df03c](https://github.com/kindlingai/open-npu/commit/27df03c8299a02495a3a851ef43973a6fc132a0f))
+* **npu-sim:** model DRAM banks and the start of each core ([#105](https://github.com/kindlingai/open-npu/issues/105)) ([0680b9b](https://github.com/kindlingai/open-npu/commit/0680b9bedf25766963bbb7cf2429413dc18a7ce7))
+* **npu-sim:** order -0 before +0 in min and max on all hosts ([#97](https://github.com/kindlingai/open-npu/issues/97)) ([5e7e7fb](https://github.com/kindlingai/open-npu/commit/5e7e7fbb317421854efec03df921ca8595ad519c))
+* **npu-tinyc:** order writes of two units to the same bytes ([#101](https://github.com/kindlingai/open-npu/issues/101)) ([f9f7c18](https://github.com/kindlingai/open-npu/commit/f9f7c18bfe82798ddf7a5b262d80664e2a902891))
+* **npu-tinyc:** write the lines of a pack one by one ([#100](https://github.com/kindlingai/open-npu/issues/100)) ([44d84a9](https://github.com/kindlingai/open-npu/commit/44d84a9a9196441de267ffe738bf42a57aeca5c6))
+
 ## [0.8.0](https://github.com/kindlingai/open-npu/compare/v0.7.2...v0.8.0) (2026-12-31)
 
 
