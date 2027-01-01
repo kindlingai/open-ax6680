@@ -246,6 +246,10 @@ fn conv_job(value: u32, regs: &Regs, costs: &Costs) -> Result<Job, String> {
 fn teng_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
     const FIRST_INPUT: u32 = 5;
     const OUTPUT: u32 = 1 << 8;
+    const REDUCE: u32 = 0x3;
+    const FP: u32 = 0x4;
+    const FUNCTION: u32 = 0x3c0;
+    const EXP2: u32 = 0x1c0;
     let flags = regs.get(teng_core::FLAGS)?;
     let mut ports = Vec::new();
     let mut cycles = 0u64;
@@ -261,9 +265,16 @@ fn teng_job(regs: &Regs, costs: &Costs) -> Result<Job, String> {
         ports.push((4, beats));
         cycles = cycles.max(beats);
     }
+    let beat = if flags & REDUCE == REDUCE {
+        costs.teng_reduce
+    } else if flags & FP != 0 && regs.get(teng_core::FP_OP)? & FUNCTION == EXP2 {
+        costs.teng_exp2
+    } else {
+        1.0
+    };
     Ok(Job {
         ports,
-        cycles: cycles as f64,
+        cycles: cycles as f64 * beat,
         latency: costs.unit,
         lane: LANE_COMPUTE,
         selected: None,

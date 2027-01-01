@@ -6,6 +6,7 @@
 //! The order in which a CONV unit adds products in fp32 is not known. The simulator adds them in
 //! f64, so a bf16 result can be the value next to the result of the device. S8 results are equal.
 
+mod approx;
 mod chip;
 mod conv;
 mod dau;

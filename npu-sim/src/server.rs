@@ -5,10 +5,12 @@
 //! write to that memory while a kernel runs.
 
 use crate::exec::{Chip, Dram, Kernel};
+use crate::timing::{simulate_path, Branches, Costs};
 use npu_client::protocol::{Answer, Connection, Contents, Loaded, Range, Region, Request, Tensor};
 use npu_tinyc::asm::{read_arguments, Argument};
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
@@ -28,7 +30,27 @@ struct Session {
 #[derive(Default)]
 struct Kernels {
     last: u32,
-    by_number: HashMap<u32, Arc<Kernel>>,
+    by_number: HashMap<u32, Arc<Source>>,
+}
+
+/// A kernel, and the file that it is from if it has the description of its tensors.
+struct Source {
+    kernel: Kernel,
+    axmodel: Option<Vec<u8>>,
+}
+
+/// A file that gets the predicted time of each run.
+pub struct Times {
+    pub file: File,
+    pub costs: Costs,
+}
+
+impl Times {
+    fn add(&mut self, name: &str, axmodel: &[u8], branches: &Branches) -> Result<(), String> {
+        let report = simulate_path(axmodel, &self.costs, branches)?;
+        let line = writeln!(self.file, "{name}\t{:.1}", report.total / 1e3);
+        line.map_err(|error| format!("the file of the times: {error}"))
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +105,7 @@ impl Dram for Remote<'_> {
 }
 
 impl Session {
-    fn load(&self, kernel: Kernel, declared: [Vec<Argument>; 2]) -> Loaded {
+    fn load(&self, source: Source, declared: [Vec<Argument>; 2]) -> Loaded {
         let regions = |regions: &[npu_tinyc::asm::Region]| -> Vec<Region> {
             let region = |r: &npu_tinyc::asm::Region| Region {
                 name: r.name.clone(),
@@ -103,44 +125,63 @@ impl Session {
         kernels.last += 1;
         let loaded = Loaded {
             kernel: kernels.last,
-            inputs: regions(kernel.inputs()),
-            outputs: regions(kernel.outputs()),
+            inputs: regions(source.kernel.inputs()),
+            outputs: regions(source.kernel.outputs()),
             declared_inputs,
             declared_outputs,
         };
-        kernels.by_number.insert(loaded.kernel, Arc::new(kernel));
+        kernels.by_number.insert(loaded.kernel, Arc::new(source));
         loaded
     }
 
-    fn answer(&self, request: Request, connection: &mut Connection) -> Result<Answer, String> {
+    fn answer(
+        &self,
+        request: Request,
+        connection: &mut Connection,
+        times: Option<&Mutex<Times>>,
+    ) -> Result<Answer, String> {
         const NO_KERNEL: &str = "the server does not have the kernel";
         match request {
             Request::LoadAxmodel(axmodel) => {
                 let kernel = Kernel::from_axmodel(&axmodel)?;
                 let (inputs, outputs) = read_arguments(&axmodel)?;
-                Ok(Answer::Loaded(self.load(kernel, [inputs, outputs])))
+                let axmodel = times.map(|_| axmodel);
+                let source = Source { kernel, axmodel };
+                Ok(Answer::Loaded(self.load(source, [inputs, outputs])))
             }
             Request::LoadNeu(neu) => {
                 let kernel = Kernel::new(&neu)?;
-                Ok(Answer::Loaded(self.load(kernel, Default::default())))
+                let axmodel = None;
+                let source = Source { kernel, axmodel };
+                Ok(Answer::Loaded(self.load(source, Default::default())))
             }
             Request::Unload(number) => {
                 let kernel = lock(&self.kernels).by_number.remove(&number);
                 kernel.map(|_| Answer::Done).ok_or_else(|| NO_KERNEL.into())
             }
             Request::Run { kernel, arguments } => {
-                let kernel = lock(&self.kernels).by_number.get(&kernel).cloned();
-                let kernel = kernel.ok_or(NO_KERNEL)?;
-                let result = lock(&self.chip).run(&kernel, &arguments, &mut Remote(connection));
-                let result = result.map_err(|e| format!("{}: {e}", kernel.name()));
-                result.map(|()| Answer::Done)
+                let source = lock(&self.kernels).by_number.get(&kernel).cloned();
+                let source = source.ok_or(NO_KERNEL)?;
+                let Source { kernel, axmodel } = &*source;
+                let error = |e| format!("{}: {e}", kernel.name());
+                let result = lock(&self.chip).run(kernel, &arguments, &mut Remote(connection));
+                let branches = result.map_err(error)?;
+                if let (Some(times), Some(axmodel)) = (times, axmodel) {
+                    let added = lock(times).add(kernel.name(), axmodel, &branches);
+                    added.map_err(error)?;
+                }
+                Ok(Answer::Done)
             }
         }
     }
 }
 
 /// Answer the requests of a connection until the client closes it.
-fn work(stream: TcpStream, sessions: &Mutex<Sessions>) -> io::Result<()> {
+fn work(
+    stream: TcpStream,
+    sessions: &Mutex<Sessions>,
+    times: Option<&Mutex<Times>>,
+) -> io::Result<()> {
     let mut connection = Connection::new(stream)?;
     let Some(session) = connection.accept(|number| lock(sessions).find(number))? else {
         return Ok(());
@@ -150,21 +191,22 @@ fn work(stream: TcpStream, sessions: &Mutex<Sessions>) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             request => request?,
         };
-        let answer = session.answer(request, &mut connection);
+        let answer = session.answer(request, &mut connection, times);
         connection.send(&answer.unwrap_or_else(Answer::Failed))?;
     }
 }
 
 /// Serve programs until the listener fails.
-pub fn serve(listener: &TcpListener) -> io::Result<()> {
+pub fn serve(listener: &TcpListener, times: Option<Times>) -> io::Result<()> {
+    let times = Arc::new(times.map(Mutex::new));
     let sessions = Arc::new(Mutex::new(Sessions::default()));
     loop {
         let (stream, client) = listener.accept()?;
-        let sessions = sessions.clone();
+        let (sessions, times) = (sessions.clone(), times.clone());
         thread::Builder::new()
             .name(format!("client {client}"))
             .spawn(move || {
-                if let Err(error) = work(stream, &sessions) {
+                if let Err(error) = work(stream, &sessions, times.as_ref().as_ref()) {
                     eprintln!("npu-sim: client {client}: {error}");
                 }
             })?;
