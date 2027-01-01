@@ -81,6 +81,39 @@ fn the_simulator_finds_a_write_without_an_order() {
     simulator.run();
 }
 
+/// These rules are from measurements on a maix2027.
+#[test]
+fn sums_round_as_on_the_chip() {
+    const SOURCE: &str = "kernel k
+input x fp32[4, 8]
+output y fp32[4, 8]
+segment {
+    a = load x
+    buffer r fp32[4, 8]
+    r[..1, :] = teng.mul_sub(a[..1, :], a[..1, :], a[1..2, :])
+    r[1..2, :] = teng.max(a[3.., :], a[..1, :])
+    buffer total fp32[2, 1]
+    total[:] = teng.sum(a[2.., :])
+    r[2..3, :] = teng.mul(a[..1, :], total[..1, :])
+    r[3.., :] = teng.min(a[3.., :], a[..1, :])
+    y[:] = store r
+}";
+    let a = 1.0 + 1.0 / 4096.0;
+    let mut x = vec![0.0; 32];
+    x[..8].fill(1.0);
+    (x[0], x[8]) = (a, 1.0 + 1.0 / 2048.0);
+    x[16..20].copy_from_slice(&[16_777_216.0, 1.0, 1.0, 1.0]);
+    (x[24], x[25]) = (f32::NAN.copysign(1.0), f32::NAN.copysign(-1.0));
+    let y = run_fp32(SOURCE, &x);
+    // The product rounds before the sum.
+    assert_eq!(y[0], 0.0);
+    // Each row has four sums.
+    assert_eq!(y[17], 16_777_218.0);
+    // A NaN is an infinity with the same sign.
+    assert_eq!((y[8], y[9]), (f32::INFINITY, 1.0));
+    assert_eq!((y[24], y[25]), (a, f32::NEG_INFINITY));
+}
+
 /// The type of the results, a call in the language, and the function.
 type Function = (&'static str, &'static str, fn(f64) -> f64);
 

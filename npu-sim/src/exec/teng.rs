@@ -110,7 +110,7 @@ impl Teng {
         for start in (0..rows * elements).step_by(elements) {
             for at in start..start + elements {
                 let value = |port: usize| ports[port].get(at).copied().unwrap_or(0.0);
-                let result = op.value([value(0), value(1), value(2)].map(unit_value))?;
+                let result = op.value([value(0), value(1), value(2)].map(input_value))?;
                 float.write(unit_value(result).into(), &mut out);
             }
             out.resize(out.len().next_multiple_of(BEAT), 0);
@@ -129,7 +129,16 @@ fn float(element: u32) -> Result<Float, String> {
     }
 }
 
-/// The value that the unit uses. It has no NaN and no subnormal values.
+/// The value that the unit uses for an input. A NaN is an infinity with the same sign.
+fn input_value(value: f32) -> f32 {
+    if value.is_nan() {
+        f32::INFINITY.copysign(value)
+    } else {
+        unit_value(value)
+    }
+}
+
+/// The value that the unit gives. It has no NaN and no subnormal values.
 fn unit_value(value: f32) -> f32 {
     if value.is_nan() {
         f32::INFINITY
@@ -317,11 +326,9 @@ impl<'a> Op<'a> {
         Ok(match self {
             Self::Arithmetic { multiply, join } => {
                 let factor = if *multiply { b } else { 1.0 };
+                // The unit rounds the product before the sum.
                 match join {
                     None => a * factor,
-                    // One rounding for the product and the sum.
-                    Some(Join::Add) => a.mul_add(factor, c),
-                    Some(Join::Subtract) => a.mul_add(factor, -c),
                     Some(join) => join.values(unit_value(a * factor).into(), c.into()) as f32,
                 }
             }
@@ -478,19 +485,32 @@ fn join_rows(regs: &Regs, input: &[u8]) -> Result<Vec<u8>, String> {
     if input.len() != rows * elements * 4 || !(1..=BEAT_ELEMENTS).contains(&rows) {
         return Err(format!("TENG adds {rows} rows of {elements} elements"));
     }
-    let mut sums = vec![None; rows];
+    // Each row has a sum of every fourth element.
+    const LANES: usize = 4;
+    // One zero in a row of zeros with the other sign does not change the result.
+    let keeps = matches!(join, Join::Minimum | Join::Maximum);
+    let values = |a: f32, b: f32| match keeps && a == b {
+        true => a,
+        false => unit_value(join.values(a.into(), b.into()) as f32),
+    };
+    let mut sums = vec![[None; LANES]; rows];
     for (index, beat) in input.chunks_exact(BEAT).enumerate() {
-        for value in Float::Fp32.read(beat) {
-            let value = f64::from(unit_value(value));
-            let value = if squares { value * value } else { value };
-            let sum = &mut sums[index % rows];
-            *sum = Some(sum.map_or(value, |sum| join.values(sum, value)));
+        for (i, value) in Float::Fp32.read(beat).into_iter().enumerate() {
+            let value = input_value(value);
+            let value = if squares {
+                unit_value(value * value)
+            } else {
+                value
+            };
+            let sum = &mut sums[index % rows][i % LANES];
+            *sum = Some(sum.map_or(value, |sum| values(sum, value)));
         }
     }
     let float = float(regs.get(teng_core::OUT_TYPE)?)?;
     let mut out = Vec::new();
-    for sum in sums.into_iter().flatten() {
-        float.write(sum, &mut out);
+    for lanes in sums {
+        let [a, b, c, d] = lanes.map(|sum| sum.expect("a row has a beat or more"));
+        float.write(values(values(a, c), values(b, d)).into(), &mut out);
     }
     out.resize(BEAT, 0);
     Ok(out)
