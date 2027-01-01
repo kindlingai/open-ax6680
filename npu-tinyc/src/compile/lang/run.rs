@@ -1034,14 +1034,15 @@ impl<'a> Machine<'a> {
     }
 
     pub fn allocate(&mut self, element: Element, shape: &[u32], keep: bool) -> Result<Slice> {
-        let elements: u32 = shape.iter().product();
-        let bits = elements * element.bits();
+        let elements: u64 = shape.iter().map(|&n| u64::from(n)).product();
+        let bits = elements * u64::from(element.bits());
         if bits == 0 || !bits.is_multiple_of(8) {
             return Err("a tensor must have one full byte or more".into());
         }
+        let bytes = u32::try_from(bits / 8).map_err(|_| "the tensor is too large for OCM")?;
         let tensor = match keep {
-            true => self.kernel.kept_tensor(bits / 8)?,
-            false => self.kernel.tensor(bits / 8)?,
+            true => self.kernel.kept_tensor(bytes)?,
+            false => self.kernel.tensor(bytes)?,
         };
         Ok(Slice {
             place: Place::Ocm(tensor.id),
@@ -1054,13 +1055,13 @@ impl<'a> Machine<'a> {
     fn shape(&mut self, shape: &Type) -> Result<Vec<u32>> {
         let sizes = shape.shape.iter().map(|size| self.eval(size)?.size());
         let sizes = sizes.collect::<Result<Vec<u32>>>()?;
-        let elements = sizes.iter().try_fold(1, |all: u32, &n| all.checked_mul(n));
-        let bits = u64::from(elements.unwrap_or(0)) * u64::from(shape.element.bits());
-        // Registers have 32 bits for a distance in bytes.
-        if sizes.is_empty() || bits == 0 || bits / 8 > u32::MAX.into() {
-            return Err("a tensor needs a size from 1 element to 4 GB".into());
+        let all = [shape.element.bits()].into_iter().chain(sizes.clone());
+        let bits = all.fold(Some(1), |bits: Option<u64>, n| bits?.checked_mul(n.into()));
+        match bits {
+            Some(1..) if !sizes.is_empty() => Ok(sizes),
+            Some(_) => Err("a tensor needs 1 element or more".into()),
+            None => Err("the number of bits of a tensor must be less than 2^64".into()),
         }
-        Ok(sizes)
     }
 
     /// The tensor that a job makes, or a tensor that exists.
@@ -1139,10 +1140,11 @@ impl<'a> Machine<'a> {
                 call(name, &values.collect::<Result<Vec<i64>>>()?).map(Value::Int)
             }
             ExprKind::Bytes(shape) => {
-                let elements: u32 = self.shape(shape)?.iter().product();
-                Ok(Value::Int(
-                    (elements * shape.element.bits()).div_ceil(8).into(),
-                ))
+                let sizes = self.shape(shape)?;
+                let elements: u64 = sizes.iter().map(|&n| u64::from(n)).product();
+                let bytes = (elements * u64::from(shape.element.bits())).div_ceil(8);
+                let bytes = i64::try_from(bytes).expect("fewer than 2^61 bytes");
+                Ok(Value::Int(bytes))
             }
             ExprKind::Index(value, items) => {
                 let value = self.eval(value)?;
@@ -1230,7 +1232,8 @@ impl<'a> Machine<'a> {
                 Value::Int(at) => (at, at + 1),
                 Value::Range(start, end) => (start, end),
                 Value::Tensor(order) if dims.is_empty() && selection.is_none() => {
-                    let count = order.elements();
+                    let count = u32::try_from(order.elements())
+                        .map_err(|_| "the list is too large for OCM")?;
                     dims.push(super::value::Dim { count, ..*dim });
                     selection = Some((order, dim.count));
                     continue;
