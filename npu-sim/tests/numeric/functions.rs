@@ -332,7 +332,11 @@ segment {
 }
 ";
     let x: Vec<f32> = (0..ROWS * COLUMNS).map(|i| (i * 7 % 33) as f32).collect();
-    let results = run(source, &x, &["turned", "running", "all"]);
+    let names = ["turned", "running", "all"];
+    let results = run(source, &x, &names);
+    // The address of the weights does not change the results.
+    let small = source.replace("kernel k\n", "kernel k\nprogram_bytes 65536\n");
+    assert_eq!(run(&small, &x, &names), results);
     let [turned, running, all] = results.as_slice() else {
         panic!("three outputs");
     };
