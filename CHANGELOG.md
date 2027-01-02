@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.2](https://github.com/kindlingai/open-npu/compare/v0.8.1...v0.8.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **tinyc:** accept bf16 weights before the default start of the tensors ([#108](https://github.com/kindlingai/open-npu/issues/108)) ([fae68d7](https://github.com/kindlingai/open-npu/commit/fae68d78a88d3886bd26330edf8bde9fc3cc2504))
+* **tinyc:** release the kept tensors of each pass of a for loop ([#106](https://github.com/kindlingai/open-npu/issues/106)) ([332f297](https://github.com/kindlingai/open-npu/commit/332f297497c1ab26663184f24300088980c4e082))
+
+
+### Performance
+
+* **tinyc:** find matches from a table of their first bytes ([#109](https://github.com/kindlingai/open-npu/issues/109)) ([de0e9d2](https://github.com/kindlingai/open-npu/commit/de0e9d2e306229f698147ef80ce068046ef2fba9))
+
 ## [0.8.1](https://github.com/kindlingai/open-npu/compare/v0.8.0...v0.8.1) (2027-01-01)
 
 
