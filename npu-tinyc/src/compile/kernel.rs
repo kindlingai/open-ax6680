@@ -312,10 +312,12 @@ pub enum Job {
         source: View,
         to: Write,
     },
+    /// The store starts when `after` is complete.
     Store {
         from: Read,
         to: DramAddress,
         offset: Option<TensorId>,
+        after: Option<TensorId>,
         target: View,
     },
     /// Loads the rows in the order of the list, after `after` is complete.
@@ -324,10 +326,11 @@ pub enum Job {
         after: Option<TensorId>,
         to: Write,
     },
-    /// Stores to the rows in the order of the list.
+    /// Stores to the rows in the order of the list, after `after` is complete.
     Scatter {
         from: Read,
         rows: SelectedRows,
+        after: Option<TensorId>,
     },
     Conv(ConvJob),
     Lookup(LookupJob),
@@ -420,6 +423,7 @@ pub struct Kernel {
     /// Channels that run after this number of segments.
     channels: BTreeMap<usize, Vec<Handshake>>,
     stored: bool,
+    late_copy: bool,
     tensors: usize,
     small_used: u32,
     main_used: u32,
@@ -445,6 +449,7 @@ impl Default for Kernel {
             when: Vec::new(),
             channels: BTreeMap::new(),
             stored: false,
+            late_copy: false,
             tensors: 0,
             small_used: 0,
             main_used: 0,
@@ -509,6 +514,15 @@ impl Kernel {
 
     pub fn set_stored(&mut self, stored: bool) {
         self.stored = stored;
+    }
+
+    /// Whether the copy of the microcode of a segment starts only after the segment before it.
+    pub fn late_copy(&self) -> bool {
+        self.late_copy
+    }
+
+    pub fn set_late_copy(&mut self, late: bool) {
+        self.late_copy = late;
     }
 
     /// Run the last segment again until the value at the OCM address `word` is not 0.

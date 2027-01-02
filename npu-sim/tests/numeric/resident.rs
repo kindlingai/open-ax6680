@@ -5,6 +5,7 @@ use npu_tinyc::asm::{pointer_names, print, PARAMS};
 use npu_tinyc::compile::Source;
 use npu_tinyc::isa::Decoded;
 use npu_tinyc::regs::system_dma;
+use std::collections::HashSet;
 
 const RESIDENT: &str = "kernel k
 param rows = 4 in [4, 8]
@@ -259,4 +260,118 @@ fn the_kernel_starts_the_next_command() {
     let factor = f32::from(1u8 << COMMANDS);
     let want: Vec<f32> = data.iter().map(|v| factor * v).collect();
     assert_eq!(simulator.read(rows[COMMANDS], 2 * VALUES), bf16(&want));
+}
+
+/// `y = w - x`. Each part has jobs of its own.
+const SUBTRACT: &str = "kernel subtract
+param n_cores = 4 in [1, 4]
+param parts = 1 in [1, 32]
+cores n_cores
+program_bytes 8192
+input x fp32[128, 8]
+input w fp32[128, 8]
+output y fp32[128, 8]
+segment {
+    let rows = 128 / cores / parts
+    for part in 0..parts {
+        let own = (core * parts + part) * rows..+rows
+        a = load x[own, :]
+        b = load w[own, :]
+        buffer c fp32[rows, 8]
+        c[:] = teng.sub(b, a)
+        y[own, :] = store c
+    }
+}
+";
+
+#[test]
+fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
+    let one_core = SUBTRACT.replace("n_cores = 4", "n_cores = 1");
+    check_choices([SUBTRACT, SUBTRACT, &one_core, SUBTRACT]);
+    // One core has no exchange between the commands.
+    check_choices([&one_core; 4]);
+    // The microcode of all commands does not fit in OCM, so each command copies its own.
+    let large = SUBTRACT.replace("parts = 1", "parts = 32");
+    check_choices([&large; 4]);
+}
+
+fn check_choices(texts: [&str; 4]) {
+    const VALUES: usize = 128 * 8;
+    let count = texts.len();
+    let bytes =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let kernels = texts.map(|text| Source::parse(text).expect("a source"));
+    let block = Source::resident("k", &kernels.each_ref()).expect("a source");
+    let mut all = HashSet::new();
+    let choices: [&[&str]; 4] = [
+        &[],
+        &["command_merge=0"],
+        &["early_copy=0"],
+        &["early_copy=0", "command_merge=0"],
+    ];
+    for settings in choices {
+        let definitions = [&["command_chain=1"], settings].concat();
+        let commands = block.commands(&definitions).expect("commands");
+        let module = block.module(&definitions).expect("a module");
+        let text = print(&module).expect("a text");
+        assert_eq!(npu_tinyc::asm::parse(&text).expect("a module"), module);
+        assert!(all.insert(text), "{settings:?} has no effect");
+
+        let mut simulator = Simulator::new(&module);
+        let weights: Vec<u64> = (0..count)
+            .map(|kernel| {
+                let address = simulator.alloc(4 * VALUES as u64);
+                let data: Vec<f32> = (0..VALUES).map(|i| (i % 7 + 10 * kernel) as f32).collect();
+                simulator.write(address, &bytes(&data));
+                address
+            })
+            .collect();
+        // Each pass runs one choice of the commands. Each command uses the output of the last one.
+        let passes = 1usize << count;
+        let next = commands.next.expect("the address of the next command");
+        let record = 4 * u64::from(commands.words);
+        let records: Vec<u64> = (0..passes).map(|_| simulator.alloc(record)).collect();
+        let mut x = simulator.alloc(4 * VALUES as u64);
+        simulator.write(x, &bytes(&vec![0.0; VALUES]));
+        let mut want = vec![0.0f32; VALUES];
+        let mut first = Vec::new();
+        for choice in 0..passes {
+            let mut words = vec![0u32; commands.words as usize];
+            (words[0], words[1]) = (1, u32::from(choice + 1 < passes));
+            let mut set_address = |at: u32, address: u64| {
+                let row = address / ADDRESS_UNIT;
+                words[at as usize] = row as u32;
+                words[at as usize + 1] = (row >> 32) as u32;
+            };
+            set_address(next, records[(choice + 1) % passes]);
+            let mut selected: Vec<u32> = Vec::new();
+            for (kernel, command) in commands.commands.iter().enumerate() {
+                if choice >> kernel & 1 == 0 {
+                    continue;
+                }
+                let y = simulator.alloc(4 * VALUES as u64);
+                let rows = [x, weights[kernel], y, 0].map(|address| address / ADDRESS_UNIT);
+                let table = simulator.alloc(8 * u64::from(command.rows));
+                simulator.write(table, &rows.map(u64::to_le_bytes).concat());
+                set_address(command.table, table);
+                selected.extend(&command.select);
+                for (i, value) in want.iter_mut().enumerate() {
+                    *value = (i % 7 + 10 * kernel) as f32 - *value;
+                }
+                x = y;
+            }
+            for word in selected {
+                words[word as usize] = 1;
+            }
+            let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            simulator.write(records[choice], &words);
+            first = match choice {
+                0 => words,
+                _ => first,
+            };
+        }
+        simulator.set("command", &first);
+        simulator.run();
+        assert_eq!(simulator.read(x, 4 * VALUES), bytes(&want), "{settings:?}");
+    }
 }

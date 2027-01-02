@@ -134,6 +134,8 @@ pub enum StmtKind {
     Cores(Expr),
     /// Whether the microcode in the file is compressed.
     Compress(Expr),
+    /// Whether a core can copy the microcode of a segment during the segment before it.
+    EarlyCopy(Expr),
     /// OCM bytes for the compute microcode of one segment.
     ProgramBytes(Expr),
     /// Run all segments again, up to `times` times, while the first element of `flag` is not 0.
@@ -647,6 +649,7 @@ impl Parser {
             }
             "cores" => StmtKind::Cores(self.binary(0)?),
             "compress" => StmtKind::Compress(self.binary(0)?),
+            "early_copy" => StmtKind::EarlyCopy(self.binary(0)?),
             "program_bytes" => StmtKind::ProgramBytes(self.binary(0)?),
             "repeat" => {
                 let times = self.binary(0)?;

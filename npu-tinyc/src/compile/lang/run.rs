@@ -325,6 +325,11 @@ pub(super) struct Machine<'a> {
     pub agreed: HashSet<TensorId>,
     /// Outputs that this segment has stored.
     pub stored: HashSet<usize>,
+    /// The next segment continues the last one, if it is not in a `when` of its kernel. The last
+    /// one has only an exchange and loads of kept tensors.
+    pub continues: bool,
+    /// The segment continues one with an exchange, so its own first exchange has no more effect.
+    first_exchange: bool,
     pub channels: Channels,
 }
 
@@ -443,6 +448,8 @@ impl<'a> Machine<'a> {
             exchanged: None,
             agreed: HashSet::new(),
             stored: HashSet::new(),
+            continues: false,
+            first_exchange: false,
             channels: Channels::default(),
         }
     }
@@ -595,15 +602,13 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             StmtKind::Compress(value) => {
-                if self.bound.is_some() {
-                    return Err("a command cannot select the compression".into());
-                }
-                let stored = match self.eval(value)?.int()? {
-                    0 => true,
-                    1 => false,
-                    other => return Err(format!("compress has the value {other}: use 0 or 1")),
-                };
-                self.kernel.set_stored(stored);
+                let compress = self.switch("compress", value)?;
+                self.kernel.set_stored(!compress);
+                Ok(())
+            }
+            StmtKind::EarlyCopy(value) => {
+                let early = self.switch("early_copy", value)?;
+                self.kernel.set_late_copy(!early);
                 Ok(())
             }
             StmtKind::ProgramBytes(bytes) => {
@@ -920,6 +925,18 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// The value of a setting of the full kernel.
+    fn switch(&mut self, name: &str, value: &Expr) -> Result<bool> {
+        if self.bound.is_some() {
+            return Err(format!("a command cannot set {name}"));
+        }
+        match self.eval(value)?.int()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("{name} has the value {other}: use 0 or 1")),
+        }
+    }
+
     fn segment(&mut self, until: Option<&Expr>, body: &[Stmt]) -> Result<()> {
         if self.kernel.repeat().is_some() {
             return Err("all segments must be before the repeat".into());
@@ -927,11 +944,19 @@ impl<'a> Machine<'a> {
         if self.module.is_none() {
             return self.define_kept(body);
         }
-        self.kernel.next_segment();
+        let segments = self.kernel.segments().len();
+        let continues = std::mem::take(&mut self.continues)
+            && self.whens == 0
+            && until.is_none()
+            && !self.kernel.channels().contains_key(&segments);
+        if !continues {
+            self.kernel.next_segment();
+            self.exchanged = None;
+        }
+        self.first_exchange = continues && self.exchanged.is_some();
         self.in_segment = true;
         self.placed.clear();
         self.turns.clear();
-        self.exchanged = None;
         self.stored.clear();
         let exchanges = self.exchanges;
         self.segment_scope = Some(self.innermost());
@@ -973,6 +998,7 @@ impl<'a> Machine<'a> {
     ) -> Result<()> {
         let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
         let positions = self.channels.positions();
+        self.continues = false;
         self.whens += 1;
         let result = self.inner(body);
         self.whens -= 1;
@@ -1022,8 +1048,12 @@ impl<'a> Machine<'a> {
         if cores == 1 {
             return Err("a kernel with one core has no exchange".into());
         }
-        if !self.stored.is_empty() || self.exchanged.is_some() {
+        let first = std::mem::take(&mut self.first_exchange);
+        if !self.stored.is_empty() || self.exchanged.is_some() && !first {
             return Err("an exchange must be before the stores of its segment".into());
+        }
+        if first {
+            return Ok(());
         }
         self.exchanges += 1;
         let done = exchange(&mut self.kernel, module, self.core, cores, self.exchanges)?;

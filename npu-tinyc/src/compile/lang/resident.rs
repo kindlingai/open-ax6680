@@ -284,6 +284,10 @@ impl Machine<'_> {
         let count = selected.len() as u32;
         let group = self.block_param("command_group", root_ceil(count), 1..=count)?;
         let chain = self.block_param("command_chain", 0, 0..=1)? > 0;
+        let merge = self.block_param("command_merge", 1, 0..=1)? > 0;
+        let early = u32::from(!self.kernel.late_copy());
+        let early = self.block_param("early_copy", early, 0..=1)? > 0;
+        self.kernel.set_late_copy(!early);
         let commands = match self.commands {
             Some(commands) => commands.clone(),
             None => {
@@ -310,7 +314,7 @@ impl Machine<'_> {
                 let (_, first) = some[0];
                 let run = |machine: &mut Self| {
                     for (one, command) in some {
-                        machine.run_command(one, command)?;
+                        machine.run_command(one, command, merge)?;
                     }
                     Ok(())
                 };
@@ -339,17 +343,22 @@ impl Machine<'_> {
         self.when(|machine| machine.command_word(word), run)
     }
 
-    fn run_command(&mut self, selected: &Selected, command: &Command) -> Result<()> {
+    fn run_command(&mut self, selected: &Selected, command: &Command, merge: bool) -> Result<()> {
         let word = command.select.last().ok_or("a command has no element")?;
         self.when_word(*word, |machine| {
             let scope = machine.innermost();
             for (name, value) in [
                 ("command_rows", command.rows),
                 ("command_address", command.table),
+                ("command_cores", command.cores),
             ] {
                 machine.define(name, Value::Int(value.into()), scope)?;
             }
             machine.fixed_block(COMMAND)?;
+            let positions = machine.channels.positions();
+            if machine.core >= command.cores {
+                return machine.channels.end_command(&positions, command.table);
+            }
             let table = machine.find("command_table").cloned();
             let table = table.ok_or("the command has no table")?.tensor()?;
             let mut flags = machine.command_word(0)?;
@@ -361,16 +370,15 @@ impl Machine<'_> {
             if let Some(first) = command.flags.first() {
                 flags.start_bits += u64::from(first.word * u32::BITS);
             }
-            let positions = machine.channels.positions();
             let bound = Bound {
                 table,
                 flags,
                 arguments: command.inputs.len() + command.outputs.len(),
                 remote: command.remote.clone(),
             };
-            if machine.core < command.cores {
-                machine.run_selected(selected, Some(bound))?;
-            }
+            machine.continues = merge;
+            machine.run_selected(selected, Some(bound))?;
+            machine.continues = false;
             machine.channels.end_command(&positions, command.table)
         })
     }
