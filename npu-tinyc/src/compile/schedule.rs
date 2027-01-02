@@ -2,9 +2,9 @@
 
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
-    Pass, Read, Repeat, SelectedRows, TensorId, VectorJob, View, When, Write,
+    Pass, Read, Repeat, SelectedRows, TensorId, VectorJob, View, When, Write, POINTER_BYTES,
+    PROGRAMS_START,
 };
-use super::kernel::{POINTER_BYTES, PROGRAMS_START};
 use super::matmul::{Format, Group, ScaleType, Weights};
 use super::stream::Stream;
 use super::vector::{function_core, vector_core};
@@ -305,11 +305,15 @@ impl Scheduler {
                 from,
                 to,
                 offset,
+                after,
                 target,
             } => {
                 self.read(eu, SDMA_OCM_SOURCE, from)?;
                 self.sdma_read(eu, from.tensor);
                 sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &from.view, target)?;
+                if let Some(after) = after {
+                    self.await_tensor(eu, SDMA_TARGET, *after)?;
+                }
                 self.dram((eu, SDMA_TARGET), to, *offset, target)
             }
             Job::Gather { rows, after, to } => {
@@ -324,8 +328,8 @@ impl Scheduler {
                 self.end_read(eu, rows.order.tensor, count);
                 Ok(())
             }
-            Job::Scatter { from, rows } => {
-                self.prepare_rows(eu, rows, None)?;
+            Job::Scatter { from, rows, after } => {
+                self.prepare_rows(eu, rows, *after)?;
                 self.await_tensor(eu, SDMA_SOURCE, rows.order.tensor)?;
                 let order = &rows.order.view;
                 self.stream(eu, SDMA_SOURCE).system_ocm_transfer(order)?;
@@ -825,9 +829,22 @@ fn code_bytes(code: &Code) -> u32 {
     (lines * LINE_BYTES) as u32
 }
 
+fn segment_bytes(segment: &Segment) -> u32 {
+    segment
+        .io
+        .iter()
+        .chain(&segment.compute)
+        .map(code_bytes)
+        .sum()
+}
+
+fn overlap(a: &Range<u32>, b: &Range<u32>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 /// Give the segments the same two addresses: one for the IO microcode, and one for the compute
 /// microcode. The second one is higher than `PROGRAMS_START` if a segment has more IO microcode.
-fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
+fn place_at_start(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
     let most = |codes: fn(&Segment) -> &Vec<Code>| {
         let sizes = segments.iter().flat_map(codes).map(code_bytes);
         sizes.fold(0, u32::max)
@@ -835,10 +852,7 @@ fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), Stri
     let (io, compute) = (most(|s| &s.io), most(|s| &s.compute));
     let compute_start = PROGRAMS_START.max(range.start + io);
     if compute_start + compute > range.end {
-        return Err(format!(
-            "a segment has {io} bytes of io microcode, and one has {compute} bytes of compute \
-             microcode, but they have the OCM range {range:#x?}. program_bytes sets the size"
-        ));
+        return Err(no_place([io, compute], &range));
     }
     for segment in segments {
         for code in &mut segment.io {
@@ -849,6 +863,59 @@ fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+fn no_place([io, compute]: [u32; 2], range: &Range<u32>) -> String {
+    format!(
+        "a segment has {io} bytes of io microcode, and one has {compute} bytes of compute \
+         microcode, but they have the OCM range {range:#x?}. program_bytes sets the size"
+    )
+}
+
+/// Give each segment one address for its microcode. A core can copy the microcode of a segment
+/// while it runs the segment before it, if the two do not overlap. `cyclic` is for a kernel that
+/// starts the first segment again after the last one. Gives the segments for which this is so.
+fn place_in_turn(
+    segments: &mut [Segment],
+    range: Range<u32>,
+    cyclic: bool,
+) -> Result<Vec<bool>, String> {
+    let sizes: Vec<u32> = segments.iter().map(segment_bytes).collect();
+    if let Some(at) = sizes.iter().position(|&s| s > range.end - range.start) {
+        let bytes = |codes: &[Code]| codes.iter().map(code_bytes).sum::<u32>();
+        let Segment { io, compute, .. } = &segments[at];
+        return Err(no_place([bytes(io), bytes(compute)], &range));
+    }
+    let mut places: Vec<Range<u32>> = Vec::new();
+    for (index, &size) in sizes.iter().enumerate() {
+        let mut others: Vec<Range<u32>> = places.last().cloned().into_iter().collect();
+        if cyclic && index + 1 == sizes.len() {
+            others.extend(places.first().cloned());
+        }
+        let after_first = places.first().map_or(range.start, |first| first.end);
+        let starts = [range.start, after_first, range.end - size];
+        let free = starts.into_iter().map(|start| start..start + size);
+        let free = free.filter(|place| place.end <= range.end);
+        let best = free.min_by_key(|place| others.iter().filter(|o| overlap(o, place)).count());
+        places.push(best.ok_or("a segment has no place for its microcode")?);
+    }
+    let mut early = Vec::new();
+    for (index, place) in places.iter().enumerate() {
+        let before = match index {
+            0 if cyclic => places.last(),
+            0 => None,
+            _ => places.get(index - 1),
+        };
+        early.push(before.is_some_and(|before| !overlap(before, place)));
+    }
+    for (segment, place) in segments.iter_mut().zip(places) {
+        let mut next = place.start;
+        for code in segment.io.iter_mut().chain(&mut segment.compute) {
+            code.ocm = vec![next];
+            next += code_bytes(code);
+        }
+    }
+    Ok(early)
 }
 
 /// Copy a section of compressed microcode to OCM.
@@ -900,6 +967,10 @@ struct ProgramCode<'a> {
     before_streams: Option<Inst>,
     /// Each segment has OCM of its own for its microcode, so the core copies it only once.
     stays: bool,
+    /// The copy of the microcode of a segment starts only after the segment before it.
+    late: bool,
+    /// The core can copy the microcode of these segments while the segment before runs.
+    early: &'a [bool],
     repeat: Option<Repeat>,
     until: &'a BTreeMap<usize, u32>,
     when: &'a [When],
@@ -1019,23 +1090,112 @@ fn until(code: &ProgramCode, segment: usize, word: u32, streams: String) -> Vec<
     statements
 }
 
-/// The end of segments that do not always run. Later jobs can wait for the counts of these
-/// segments, so the sync registers get the same values in both cases.
-fn end_when(code: &ProgramCode, index: usize, when: &When) -> Vec<Statement> {
-    let Range { start, end } = when.segments;
-    let done = format!("done{index}");
-    let mut statements = vec![branch(ZERO_GPR, done.clone())];
-    statements.push(with_label(
-        Inst::wait_idle(WAIT_UNITS),
-        format!("skip{index}"),
-    ));
-    statements.extend(code.set_counts(start, end));
-    statements.push(with_label(Inst::barrier(), done));
-    statements
-}
-
 const WAIT_IDMA: u8 = 1;
 const WAIT_UNITS: u8 = 2;
+
+impl ProgramCode<'_> {
+    /// Copy the microcode of a segment. No unit uses its place.
+    fn copy_segment(&self, segment: usize) -> Vec<Statement> {
+        let sections = self.segments[segment].iter();
+        sections.flat_map(copy).collect()
+    }
+
+    /// A copy when the microcode of a different segment can be on its way to the same place.
+    fn copy_late(&self, segment: usize) -> Vec<Statement> {
+        let mut statements = vec![Inst::wait_idle(WAIT_IDMA).into(), Inst::barrier().into()];
+        statements.extend(self.copy_segment(segment));
+        statements
+    }
+
+    /// Whether the core copies the microcode of a segment while the segment before runs.
+    fn is_early(&self, segment: usize) -> bool {
+        self.early.get(segment).is_some_and(|&early| early)
+    }
+
+    /// The segment that can run after this one without a jump over segments.
+    fn after(&self, segment: usize) -> Option<usize> {
+        match segment + 1 {
+            next if next < self.segments.len() => Some(next),
+            _ => self.repeat.map(|_| 0),
+        }
+    }
+
+    /// Run the channels before a segment, and go past the segment if its flag is 0. All units are
+    /// idle here.
+    fn test(&self, segment: usize) -> Vec<Statement> {
+        let mut statements = self.run_channels(segment);
+        let mut tested = false;
+        for (index, when) in self.when.iter().enumerate().rev() {
+            if when.segments.start == segment {
+                // Both programs must read the register before the next test changes it.
+                if tested {
+                    statements.push(Inst::barrier().into());
+                }
+                tested = true;
+                statements.extend(self.go_if_zero(when.word, format!("skip{index}")));
+            }
+        }
+        statements
+    }
+
+    /// Go from the segments before `segment` to this one, or past it if its flag is 0. `ran` shows
+    /// that the segment before it ran.
+    fn arrive(&self, segment: usize, ran: bool) -> Vec<Statement> {
+        let mut statements = self.test(segment);
+        let next = match segment {
+            0 => Some(0),
+            _ => self.after(segment - 1),
+        };
+        let Some(next) = next.filter(|&next| !self.stays && next < self.segments.len()) else {
+            return statements;
+        };
+        if !(ran && self.is_early(next)) {
+            statements.extend(self.copy_late(next));
+        }
+        statements
+    }
+
+    /// The start of a segment after segments that do not always run. Later jobs can wait for the
+    /// counts of these segments, so the sync registers get the same values in both cases.
+    fn join(&self, segment: usize) -> Vec<Statement> {
+        let whens = self.when.iter().enumerate();
+        let ends: Vec<_> = whens.filter(|(_, w)| w.segments.end == segment).collect();
+        if ends.is_empty() {
+            return self.arrive(segment, segment > 0);
+        }
+        let (skipped, joined) = (format!("skipped{segment}"), format!("joined{segment}"));
+        let mut statements = self.arrive(segment, true);
+        statements.push(branch(ZERO_GPR, joined.clone()));
+        for (at, (index, when)) in ends.iter().enumerate() {
+            let label = format!("skip{index}");
+            statements.push(with_label(Inst::wait_idle(WAIT_UNITS), label));
+            statements.extend(self.set_counts(when.segments.start, when.segments.end));
+            if at + 1 < ends.len() {
+                statements.push(branch(ZERO_GPR, skipped.clone()));
+            }
+        }
+        statements.push(with_label(Inst::barrier(), skipped));
+        statements.extend(self.arrive(segment, false));
+        statements.push(with_label(Inst::barrier(), joined));
+        statements
+    }
+
+    /// The end of segments that do not always run, if each segment copies its own microcode.
+    fn end_whens(&self, segment: usize) -> Vec<Statement> {
+        let mut statements = Vec::new();
+        for (index, when) in self.when.iter().enumerate() {
+            if when.segments.end == segment {
+                let done = format!("done{index}");
+                statements.push(branch(ZERO_GPR, done.clone()));
+                let label = format!("skip{index}");
+                statements.push(with_label(Inst::wait_idle(WAIT_UNITS), label));
+                statements.extend(self.set_counts(when.segments.start, segment));
+                statements.push(with_label(Inst::barrier(), done));
+            }
+        }
+        statements
+    }
+}
 
 fn program(code: &ProgramCode) -> Program {
     // Both programs of a core must have the same number of barriers.
@@ -1052,42 +1212,30 @@ fn program(code: &ProgramCode) -> Program {
             statements.push(Inst::wait_idle(WAIT_IDMA).into());
         }
     }
-    // The microcode of a single segment also stays in OCM.
-    let copy_again = !code.stays && code.segments.len() > 1;
-    let mut loop_start = code.repeat.map(|_| LOOP_START.to_string());
+    let count = code.segments.len();
     let mut before_streams = code.before_streams;
     for (number, sections) in code.segments.iter().enumerate() {
-        statements.extend(code.run_channels(number));
-        let whens = code.when.iter().enumerate();
-        let mut tested = false;
-        for (index, when) in whens.clone().rev() {
-            if when.segments.start == number {
-                // Both programs must read the register before the next test changes it.
-                if tested {
-                    statements.push(Inst::barrier().into());
-                }
-                tested = true;
-                statements.extend(code.go_if_zero(when.word, format!("skip{index}")));
-            }
-        }
-        let segment_start = statements.len();
+        statements.extend(match code.late {
+            true => code.test(number),
+            false => code.join(number),
+        });
+        let mut loop_start = statements.len();
         if !code.stays {
-            for (index, section) in sections.iter().enumerate() {
-                if index > 0 {
-                    statements.push(Inst::wait_idle(WAIT_IDMA).into());
-                }
-                statements.extend(copy(section));
-                if index == 0 {
-                    statements.push(Inst::barrier().into());
-                }
-            }
-            if sections.is_empty() {
+            if code.late {
+                statements.extend(code.copy_segment(number));
                 statements.push(Inst::barrier().into());
             }
             statements.push(Inst::wait_idle(WAIT_IDMA).into());
         }
         statements.extend(before_streams.take().map(Statement::from));
+        let next = code.after(number);
+        if let Some(next) = next.filter(|&next| code.is_early(next)) {
+            statements.extend(code.copy_segment(next));
+        }
         let streams_start = statements.len();
+        if code.late && (code.stays || count == 1) {
+            loop_start = streams_start;
+        }
         let mut enabled = 0u16;
         for stream in sections.iter().flat_map(|s| &s.streams) {
             enabled |= 1 << (stream.eu as u8 - 1);
@@ -1102,15 +1250,10 @@ fn program(code: &ProgramCode) -> Program {
             }
             statements.extend(start(stream, 14 + code.vnpu));
         }
-        // The next segment replaces the microcode and the tensors of both programs.
+        // The next segment can use the tensors of both programs.
         statements.extend([Inst::wait_idle(WAIT_UNITS).into(), Inst::barrier().into()]);
-        if loop_start.is_some() {
-            let start = if copy_again {
-                segment_start
-            } else {
-                streams_start
-            };
-            statements[start].label = loop_start.take();
+        if number == 0 && code.repeat.is_some() {
+            statements[loop_start].label = Some(LOOP_START.into());
         }
         if let Some(&word) = code.until.get(&number) {
             let label = &mut statements[streams_start].label;
@@ -1118,19 +1261,24 @@ fn program(code: &ProgramCode) -> Program {
             let streams = streams.clone();
             statements.extend(until(code, number, word, streams));
         }
-        for (index, when) in whens {
-            if when.segments.end == number + 1 {
-                statements.extend(end_when(code, index, when));
-            }
+        if code.late {
+            statements.extend(code.end_whens(number + 1));
         }
     }
-    statements.extend(code.run_channels(code.segments.len()));
+    statements.extend(match code.late {
+        true => code.run_channels(count),
+        false => code.join(count),
+    });
     if let Some(looped) = code.repeat {
         statements.extend(repeat(code, looped));
     }
-    let mut end = Statement::from(Inst::barrier());
-    end.label = code.repeat.map(|_| LOOP_END.to_string());
-    statements.push(end);
+    let end = statements.len();
+    if !code.late {
+        // A copy for a segment that does not run can be on its way.
+        statements.push(Inst::wait_idle(WAIT_IDMA).into());
+    }
+    statements.push(Inst::barrier().into());
+    statements[end].label = code.repeat.map(|_| LOOP_END.to_string());
     if code.vnpu == IO {
         statements.push(Inst::interrupt().into());
     }
@@ -1218,10 +1366,15 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
         counts.push(done.collect::<Result<_, String>>()?);
     }
-    let loops = kernel.repeat().is_some() && segments.len() > 1;
-    let stays = loops && place_all(&mut segments, code_range.clone());
-    if !stays {
-        place_in_turn(&mut segments, code_range)?;
+    let loops = kernel.repeat().is_some();
+    let late = kernel.late_copy();
+    let copies_again = loops && !(late && segments.len() == 1);
+    let stays = copies_again && place_all(&mut segments, code_range.clone());
+    let mut early = Vec::new();
+    if !stays && late {
+        place_at_start(&mut segments, code_range)?;
+    } else if !stays {
+        early = place_in_turn(&mut segments, code_range, loops)?;
     }
     // A shared register keeps its value from the last kernel.
     let clear = |register| {
@@ -1250,6 +1403,8 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             first,
             before_streams: None,
             stays,
+            late,
+            early: &early,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
@@ -1262,6 +1417,8 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             first: Vec::new(),
             before_streams: Some(traffic),
             stays,
+            late,
+            early: &early,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),

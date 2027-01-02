@@ -337,13 +337,16 @@ impl Machine<'_> {
         let from = read(from, source)?;
         let job = if let Place::Selected(selection) = target.place {
             let rows = self.selected_rows(&target, selection)?;
-            Job::Scatter { from, rows }
+            let after = self.exchanged;
+            Job::Scatter { from, rows, after }
         } else {
             let (address, offset, _) = self.dram_address(&target)?;
             Job::Store {
                 from,
                 to: address,
                 offset,
+                // Another core can still load the data that this replaces.
+                after: self.exchanged,
                 target: view,
             }
         };

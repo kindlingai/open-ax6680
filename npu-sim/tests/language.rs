@@ -389,21 +389,21 @@ segment {
 
 #[test]
 fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
-    let build = |bytes: &str, tensor: &str| {
+    let build = |bytes: &str, tensor: &str, adds: u32| {
         let source = format!(
             "kernel k\nprogram_bytes {bytes}\ninput x bf16[{tensor}]\noutput y bf16[{tensor}]\n\
-             segment {{\n a = load x\n for i in 0..8 {{\n  a[:] = teng.add(a, a)\n }}\n \
+             segment {{\n a = load x\n for i in 0..{adds} {{\n  a[:] = teng.add(a, a)\n }}\n \
              y[:] = store a\n}}"
         );
         Source::parse(&source)?.module(&[]).map(|m| m.ocm.start)
     };
     assert_eq!(
-        build("480 * 1024", "4096, 512").expect("more code"),
+        build("480 * 1024", "4096, 512", 8).expect("more code"),
         0x83c00
     );
-    let error = build("16", "64").expect_err("no space for the microcode");
+    let error = build("16", "64", 800).expect_err("no space for the microcode");
     assert!(error.contains("program_bytes sets the size"), "{error}");
-    let error = build("4 << 20", "4096, 512").expect_err("no space for the tensor");
+    let error = build("4 << 20", "4096, 512", 8).expect_err("no space for the tensor");
     assert!(error.contains("bytes of OCM"), "{error}");
 }
 
