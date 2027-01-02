@@ -151,8 +151,9 @@ impl Stream {
             return Err("the weights do not end at the end of a beat".into());
         }
         let low = |value: u32| value & ((1 << ORDER_BITS) - 1);
-        let distance = ((end - OCM_START) / BEAT_BYTES).wrapping_neg();
         let end = end / BEAT_BYTES;
+        // The tensors can start before `OCM_START` if the programs are small.
+        let distance = (OCM_START / BEAT_BYTES).wrapping_sub(end);
         self.set(ocm_dma::ORDER0, WIDE_ORDER[0] | (end >> ORDER_BITS));
         self.set(ocm_dma::ORDER1, WIDE_ORDER[1] | low(end));
         self.set(ocm_dma::ORDER2, low(distance >> ORDER_BITS));
