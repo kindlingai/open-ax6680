@@ -93,45 +93,81 @@ pub fn stored_bytes(raw: usize) -> usize {
     raw + raw.div_ceil(MAX_LIT_LEN)
 }
 
+/// Earlier positions in `input`, by a hash of the bytes that start there.
+struct Starts<'a> {
+    input: &'a [u8],
+    last: Vec<Option<usize>>,
+    before: Vec<Option<usize>>,
+}
+
+impl<'a> Starts<'a> {
+    const BITS: u32 = 12;
+
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            input,
+            last: vec![None; 1 << Self::BITS],
+            before: Vec::with_capacity(input.len()),
+        }
+    }
+
+    fn bucket(&self, at: usize) -> Option<usize> {
+        let bytes = self.input.get(at..at + MIN_USED_MATCH_LEN)?;
+        let word = u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+        Some((word.wrapping_mul(0x9e37_79b1) >> (u32::BITS - Self::BITS)) as usize)
+    }
+
+    /// Adds the positions before `end`.
+    fn add_to(&mut self, end: usize) {
+        for at in self.before.len()..end {
+            let bucket = self.bucket(at);
+            self.before
+                .push(bucket.and_then(|b| self.last[b].replace(at)));
+        }
+    }
+
+    /// The length and distance of the longest match at `pos`. The nearest one wins.
+    fn longest(&self, pos: usize, max_len: usize) -> (usize, usize) {
+        let (mut best_len, mut best_dist) = (0, 0);
+        let here = &self.input[pos..pos + max_len];
+        let mut next = self.bucket(pos).and_then(|b| self.last[b]);
+        while let Some(start) = next.filter(|&start| pos - start <= MAX_DIST) {
+            next = self.before[start];
+            let there = &self.input[start..start + max_len];
+            if pos - start < MIN_DIST || there[best_len] != here[best_len] {
+                continue;
+            }
+            let same = there.iter().zip(here).take_while(|(a, b)| a == b).count();
+            if same > best_len {
+                (best_len, best_dist) = (same, pos - start);
+                if same == max_len {
+                    break;
+                }
+            }
+        }
+        (best_len, best_dist)
+    }
+}
+
 /// Compress raw bytes with a greedy longest match. `history` is the decoder window contents.
 pub fn compress(raw: &[u8], history: &[u8]) -> Vec<u8> {
     let input: &[u8] = &[history, raw].concat();
+    let mut starts = Starts::new(input);
     let mut out = Vec::with_capacity(raw.len());
     let mut pos = history.len();
     let mut lit_start = pos;
 
     while pos < input.len() {
-        let max_d = pos.min(MAX_DIST);
         let left = input.len() - pos;
         let max_l = match left {
             LAST_MATCH_START.. => (left - LAST_LITERALS).min(MAX_MATCH_LEN),
             _ => 0,
         };
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-
-        if max_l >= MIN_USED_MATCH_LEN {
-            for d in MIN_DIST..=max_d {
-                let s = pos - d;
-                if input[s] != input[pos]
-                    || input[s + 1] != input[pos + 1]
-                    || input[s + 2] != input[pos + 2]
-                {
-                    continue;
-                }
-                let mut l = MIN_MATCH_LEN;
-                while l < max_l && input[s + l] == input[pos + l] {
-                    l += 1;
-                }
-                if l > best_len {
-                    best_len = l;
-                    best_dist = d;
-                    if l == MAX_MATCH_LEN {
-                        break;
-                    }
-                }
-            }
-        }
+        starts.add_to(pos);
+        let (best_len, best_dist) = match max_l {
+            MIN_USED_MATCH_LEN.. => starts.longest(pos, max_l),
+            _ => (0, 0),
+        };
 
         if best_len >= MIN_USED_MATCH_LEN {
             push_literals(&mut out, &input[lit_start..pos]);
